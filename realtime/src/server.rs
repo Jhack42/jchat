@@ -1,0 +1,324 @@
+use crate::{
+    auth::{Principal, TokenValidator},
+    config::Settings,
+    connection::{ConnectionManager, Deduplicator, DeliveryTracker},
+    protocol::{ClientEvent, ServerEvent},
+};
+use axum::{
+    Router,
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::mpsc, time::Instant};
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct AppState {
+    settings: Arc<Settings>,
+    validator: TokenValidator,
+    connections: Arc<ConnectionManager>,
+    deduplicator: Arc<Deduplicator>,
+    deliveries: Arc<DeliveryTracker>,
+}
+
+pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std::io::Error> {
+    let validator = TokenValidator::new(
+        &settings.jwt_public_key,
+        settings.jwt_issuer.clone(),
+        settings.jwt_audience.clone(),
+        settings.jwt_key_id.clone(),
+    )
+    .map_err(|_| std::io::Error::other("invalid RS256 public key configuration"))?;
+    let state = AppState {
+        settings: Arc::new(settings),
+        validator,
+        connections: Arc::new(ConnectionManager::default()),
+        deduplicator: Arc::new(Deduplicator::default()),
+        deliveries: Arc::new(DeliveryTracker::default()),
+    };
+    let app = Router::new()
+        .route("/health/live", get(|| async { "ok" }))
+        .route("/health/ready", get(|| async { "ready" }))
+        .route("/ws", get(websocket))
+        .with_state(state)
+        .layer(TraceLayer::new_for_http());
+    axum::serve(listener, app).await
+}
+
+async fn websocket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let principal = match state.validator.validate(&token) {
+        Ok(principal) => principal,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if state
+        .connections
+        .connections_for_device(principal.identity_id, principal.device_id)
+        >= state.settings.max_connections_per_device
+    {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let connection_id = Uuid::new_v4();
+    let state_on_upgrade = state.clone();
+    upgrade
+        .max_message_size(state.settings.max_message_bytes)
+        .protocols(["jchat.v1"])
+        .on_upgrade(move |socket| handle_socket(socket, state_on_upgrade, principal, connection_id))
+        .into_response()
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some((scheme, token)) = value.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+                return Some(token.trim().to_owned());
+            }
+        }
+    }
+    headers
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|protocols| {
+            protocols
+                .split(',')
+                .map(str::trim)
+                .find_map(|protocol| protocol.strip_prefix("jchat.auth."))
+        })
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    principal: Principal,
+    connection_id: Uuid,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (outbound, mut incoming) = mpsc::channel::<String>(state.settings.outbound_queue_capacity);
+    if !state.connections.register(
+        principal.identity_id,
+        principal.device_id,
+        connection_id,
+        outbound.clone(),
+        state.settings.max_connections_per_device,
+    ) {
+        let _ = sink.send(Message::Close(None)).await;
+        return;
+    }
+    let connected = ServerEvent::Connected {
+        connection_id,
+        identity_id: principal.identity_id,
+        device_id: principal.device_id,
+    };
+    let _ = outbound.try_send(connected.json());
+
+    let mut heartbeat =
+        tokio::time::interval(Duration::from_secs(state.settings.heartbeat_seconds));
+    heartbeat.tick().await;
+    let mut last_pong = Instant::now();
+    loop {
+        tokio::select! {
+            maybe_message = stream.next() => {
+                let Some(Ok(message)) = maybe_message else { break };
+                match message {
+                    Message::Text(text) => {
+                        if text.len() > state.settings.max_message_bytes {
+                            send_error(&outbound, "frame_too_large", "El paquete supera el tamaño permitido");
+                            break;
+                        }
+                        if handle_client_event(&state, &principal, text.as_str(), &outbound).is_err() {
+                            send_error(&outbound, "invalid_event", "Evento de protocolo inválido");
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() { break; }
+                    }
+                    Message::Pong(_) => last_pong = Instant::now(),
+                    Message::Close(_) => break,
+                    Message::Binary(_) => {
+                        send_error(&outbound, "binary_not_supported", "Use paquetes JSON de texto");
+                    }
+                }
+            }
+            maybe_outbound = incoming.recv() => {
+                let Some(text) = maybe_outbound else { break };
+                if sink.send(Message::Text(text.into())).await.is_err() { break; }
+            }
+            _ = heartbeat.tick() => {
+                if last_pong.elapsed() > Duration::from_secs(state.settings.heartbeat_timeout_seconds) {
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+        }
+    }
+
+    state
+        .connections
+        .unregister(principal.identity_id, principal.device_id, connection_id);
+    let _ = sink.close().await;
+}
+
+fn handle_client_event(
+    state: &AppState,
+    principal: &Principal,
+    raw: &str,
+    outbound: &mpsc::Sender<String>,
+) -> Result<(), ()> {
+    let event: ClientEvent = serde_json::from_str(raw).map_err(|_| ())?;
+    match event {
+        ClientEvent::Send {
+            message_id,
+            recipient_identity_id,
+            recipient_device_id,
+            encrypted_payload,
+        } => {
+            if !principal.can_send {
+                send_error(outbound, "forbidden", "El token no permite enviar paquetes");
+                return Ok(());
+            }
+            if encrypted_payload.is_empty()
+                || encrypted_payload.len() > state.settings.max_message_bytes
+                || !state.deduplicator.claim(principal.identity_id, message_id)
+            {
+                send_ack(outbound, message_id, principal, "duplicate_or_invalid");
+                return Ok(());
+            }
+            let delivery = ServerEvent::Delivery {
+                message_id,
+                sender_identity_id: principal.identity_id,
+                sender_device_id: principal.device_id,
+                encrypted_payload,
+            }
+            .json();
+            if !state.deliveries.record(
+                principal.identity_id,
+                principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
+                message_id,
+            ) {
+                state
+                    .deduplicator
+                    .release(principal.identity_id, message_id);
+                send_ack(outbound, message_id, principal, "duplicate_or_invalid");
+                return Ok(());
+            }
+            let delivered =
+                state
+                    .connections
+                    .deliver(recipient_identity_id, recipient_device_id, &delivery);
+            if delivered == 0 {
+                state.deliveries.release(
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    message_id,
+                );
+                state
+                    .deduplicator
+                    .release(principal.identity_id, message_id);
+                send_ack(outbound, message_id, principal, "recipient_offline");
+            } else {
+                send_ack(outbound, message_id, principal, "accepted");
+            }
+        }
+        ClientEvent::Acknowledgment {
+            message_id,
+            sender_identity_id,
+            sender_device_id,
+        } => {
+            if !state.deliveries.acknowledge(
+                sender_identity_id,
+                sender_device_id,
+                principal.identity_id,
+                principal.device_id,
+                message_id,
+            ) {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "No existe una entrega pendiente para este paquete",
+                );
+                return Ok(());
+            }
+            let ack = ServerEvent::Acknowledgment {
+                message_id,
+                recipient_identity_id: principal.identity_id,
+                recipient_device_id: principal.device_id,
+                status: "delivered",
+            }
+            .json();
+            let delivered = state
+                .connections
+                .deliver(sender_identity_id, sender_device_id, &ack);
+            if delivered == 0 {
+                send_ack(outbound, message_id, principal, "sender_offline");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn send_ack(
+    outbound: &mpsc::Sender<String>,
+    message_id: Uuid,
+    principal: &Principal,
+    status: &'static str,
+) {
+    let _ = outbound.try_send(
+        ServerEvent::Acknowledgment {
+            message_id,
+            recipient_identity_id: principal.identity_id,
+            recipient_device_id: principal.device_id,
+            status,
+        }
+        .json(),
+    );
+}
+
+fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'static str) {
+    let _ = outbound.try_send(ServerEvent::Error { code, message }.json());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bearer_token;
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    #[test]
+    fn reads_bearer_header_and_browser_subprotocol_without_echoing_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc.def"),
+        );
+        assert_eq!(bearer_token(&headers).as_deref(), Some("abc.def"));
+
+        headers.remove(header::AUTHORIZATION);
+        headers.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("jchat.v1, jchat.auth.abc.def"),
+        );
+        assert_eq!(bearer_token(&headers).as_deref(), Some("abc.def"));
+    }
+}

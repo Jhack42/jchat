@@ -1,0 +1,105 @@
+
+realtime/
+│
+├── src/
+│   │
+│   ├── main.rs                     # Punto de entrada
+│   ├── lib.rs                      # Inicialización de módulos
+│   │
+│   ├── config/                     # Configuración
+│   │   ├── mod.rs
+│   │   ├── settings.rs             # Variables de entorno
+│   │   └── constants.rs            # Constantes
+│   │
+│   ├── server/                     # Servidor HTTP/WebSocket
+│   │   ├── mod.rs
+│   │   ├── http.rs                 # Servidor HTTP
+│   │   ├── websocket.rs            # Upgrade WebSocket
+│   │   ├── middleware.rs           # Middleware
+│   │   └── routes.rs               # Rutas
+│   │
+│   ├── connection/                 # Gestión de conexiones
+│   │   ├── mod.rs
+│   │   ├── manager.rs              # Administrador de conexiones
+│   │   ├── client.rs               # Conexión individual
+│   │   ├── registry.rs             # Registro local de conexiones
+│   │   ├── heartbeat.rs            # Ping/Pong
+│   │   └── lifecycle.rs            # Conectar/desconectar
+│   │
+│   ├── session/                    # Sesiones de usuario
+│   │   ├── mod.rs
+│   │   ├── session.rs
+│   │   ├── validator.rs
+│   │   └── token.rs
+│   │
+│   ├── auth/                       # Autenticación
+│   │   ├── mod.rs
+│   │   ├── authenticator.rs
+│   │   └── permissions.rs
+│   │
+│   ├── protocol/                   # Protocolo de comunicación
+│   │   ├── mod.rs
+│   │   ├── envelope.rs             # Estructura de eventos
+│   │   ├── client_event.rs         # Eventos del cliente
+│   │   ├── server_event.rs         # Eventos del servidor
+│   │   ├── message.rs              # Mensajes
+│   │   ├── acknowledgment.rs       # Confirmaciones
+│   │   ├── error.rs                # Errores
+│   │   └── codec.rs                # Serialización
+│   │
+│   ├── messaging/                  # Distribución de mensajes
+│   │   ├── mod.rs
+│   │   ├── handler.rs              # Procesamiento de eventos
+│   │   ├── dispatcher.rs           # Distribución
+│   │   ├── router.rs               # Enrutamiento
+│   │   ├── delivery.rs             # Entrega
+│   │   └── deduplication.rs        # Evitar duplicados
+│   │
+│   ├── presence/                   # Estado de usuarios
+│   │   ├── mod.rs
+│   │   ├── manager.rs
+│   │   ├── status.rs
+│   │   └── publisher.rs
+│   │
+│   ├── broker/                     # Integración NATS
+│   │   ├── mod.rs
+│   │   ├── client.rs
+│   │   ├── publisher.rs
+│   │   ├── subscriber.rs
+│   │   └── subjects.rs
+│   │
+│   ├── infrastructure/             # Servicios externos
+│   │   ├── mod.rs
+│   │   ├── redis.rs
+│   │   ├── quarkus.rs              # Comunicación con backend
+│   │   └── health.rs
+│   │
+│   ├── metrics/                    # Monitorización
+│   │   ├── mod.rs
+│   │   ├── prometheus.rs
+│   │   ├── counters.rs
+│   │   └── tracing.rs
+│   │
+│   └── error/                      # Manejo de errores
+│       ├── mod.rs
+│       └── app_error.rs
+│
+├── tests/
+│   ├── websocket_test.rs
+│   ├── connection_test.rs
+│   ├── messaging_test.rs
+│   ├── presence_test.rs
+│   └── authentication_test.rs
+│
+├── benches/                        # Pruebas de rendimiento
+│   └── connection_bench.rs
+│
+├── examples/
+│   └── websocket_client.rs
+│
+├── Cargo.toml
+├── Cargo.lock
+├── Dockerfile
+├── .dockerignore
+├── .env.example
+└── README.md

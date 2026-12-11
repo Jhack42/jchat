@@ -1,0 +1,488 @@
+package org.benchmark.identity;
+
+import jakarta.inject.Inject;
+import jakarta.persistence.EntityManager;
+import jakarta.transaction.Transactional;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import org.benchmark.auth.AuthService;
+import org.benchmark.auth.UserAccount;
+import org.benchmark.controller.login.AuthControllerSupport;
+
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+@Path("/api/identities")
+@Consumes(MediaType.APPLICATION_JSON)
+@Produces(MediaType.APPLICATION_JSON)
+public class IdentityResource {
+    private static final long CHALLENGE_TTL_SECONDS = 300;
+    private static final List<String> DEVICE_TYPES = List.of("ANDROID", "IOS", "WEB", "DESKTOP", "UNKNOWN");
+
+    @Inject
+    EntityManager entityManager;
+
+    @Inject
+    AuthService auth;
+
+    @Inject
+    AuthControllerSupport authControllerSupport;
+
+    @Inject
+    RealtimeJwtService realtimeJwtService;
+
+    @POST
+    @Path("/bootstrap-challenges")
+    @Transactional
+    public BootstrapChallenge bootstrapChallenge(@Context HttpHeaders headers) throws Exception {
+        UserAccount user = authenticatedVerifiedUser(headers);
+        if (entityManager.find(UserIdentityLink.class, user.id) != null) {
+            throw error(409, "La cuenta ya está vinculada a una identidad");
+        }
+        entityManager.createQuery(
+                        "DELETE FROM IdentityEnrollmentChallenge c WHERE c.expiresAt < :now OR c.consumedAt IS NOT NULL")
+                .setParameter("now", Instant.now())
+                .executeUpdate();
+        UUID challengeId = UUID.randomUUID();
+        UUID identityId = UUID.randomUUID();
+        byte[] nonce = new byte[32];
+        new SecureRandom().nextBytes(nonce);
+        IdentityEnrollmentChallenge challenge = new IdentityEnrollmentChallenge();
+        challenge.id = challengeId;
+        challenge.userId = user.id;
+        challenge.identityId = identityId;
+        challenge.nonceHash = IdentityCrypto.sha256(nonce);
+        challenge.expiresAt = Instant.now().plusSeconds(CHALLENGE_TTL_SECONDS);
+        entityManager.persist(challenge);
+        return new BootstrapChallenge(challengeId, identityId, IdentityCrypto.encode(nonce),
+                challenge.expiresAt.getEpochSecond());
+    }
+
+    @POST
+    @Path("/bootstrap")
+    @Transactional
+    public Map<String, Object> bootstrap(@Context HttpHeaders headers, BootstrapRequest request) throws Exception {
+        UserAccount user = authenticatedVerifiedUser(headers);
+        require(request != null && request.challengeId() != null, 400, "Identificador de desafío requerido");
+        IdentityEnrollmentChallenge challenge = entityManager.find(
+                IdentityEnrollmentChallenge.class, request.challengeId());
+        require(challenge != null && challenge.userId.equals(user.id), 404, "Desafío no encontrado");
+        require(challenge.consumedAt == null && challenge.expiresAt.isAfter(Instant.now()),
+                410, "El desafío expiró o ya fue utilizado");
+        require(entityManager.find(UserIdentityLink.class, user.id) == null, 409,
+                "La cuenta ya está vinculada a una identidad");
+
+        byte[] nonce = decodeNonce(request.nonce());
+        require(MessageDigest.isEqual(challenge.nonceHash, IdentityCrypto.sha256(nonce)),
+                400, "Desafío inválido");
+        byte[] identityPublicKey = decodeKey(request.identityPublicKey());
+        byte[] devicePublicKey = decodeKey(request.deviceSigningPublicKey());
+        byte[] encryptionPublicKey = decodeOptionalKey(request.deviceEncryptionPublicKey());
+        UUID identityId = challenge.identityId;
+        require(identityIdentityKeyIsUnused(identityPublicKey), 409, "La clave de identidad ya está registrada");
+        require(deviceKeyIsUnused(identityId, devicePublicKey), 409, "La clave de dispositivo ya está registrada");
+        String message = "JCHAT_IDENTITY_BOOTSTRAP_V1\n" + user.id + "\n" + identityId + "\n"
+                + challenge.id + "\n" + request.nonce() + "\n" + request.identityPublicKey() + "\n"
+                + request.deviceSigningPublicKey() + "\n" + optionalEncoded(request.deviceEncryptionPublicKey());
+        require(IdentityCrypto.verify(identityPublicKey, IdentityCrypto.message(message),
+                        decodeSignature(request.identityProof())),
+                401, "Prueba de posesión de identidad inválida");
+        require(IdentityCrypto.verify(devicePublicKey, IdentityCrypto.message(message),
+                        decodeSignature(request.deviceProof())),
+                401, "Prueba de posesión del dispositivo inválida");
+
+        Identity identity = new Identity();
+        identity.id = identityId;
+        identity.publicKey = identityPublicKey;
+        identity.fingerprint = IdentityCrypto.sha256(identityPublicKey);
+        identity.displayName = boundedText(request.displayName(), 80);
+        identity.status = "ACTIVE";
+        identity.createdAt = Instant.now();
+        identity.updatedAt = identity.createdAt;
+        entityManager.persist(identity);
+
+        UserIdentityLink link = new UserIdentityLink();
+        link.userId = user.id;
+        link.identityId = identityId;
+        link.linkedAt = Instant.now();
+        entityManager.persist(link);
+
+        IdentityEmail email = new IdentityEmail();
+        email.id = UUID.randomUUID();
+        email.identityId = identityId;
+        email.email = user.email;
+        email.normalizedEmail = user.email.trim().toLowerCase(java.util.Locale.ROOT);
+        email.primary = true;
+        email.verifiedAt = email.addedAt = Instant.now();
+        entityManager.persist(email);
+
+        IdentityDevice device = new IdentityDevice();
+        device.id = UUID.randomUUID();
+        device.identityId = identityId;
+        device.signingPublicKey = devicePublicKey;
+        device.encryptionPublicKey = encryptionPublicKey;
+        device.name = boundedText(request.deviceName(), 120);
+        device.type = deviceType(request.deviceType());
+        device.status = "ACTIVE";
+        device.authorizedAt = device.createdAt = Instant.now();
+        entityManager.persist(device);
+
+        challenge.consumedAt = Instant.now();
+        entityManager.merge(challenge);
+        return Map.of("identityId", identityId, "deviceId", device.id, "status", device.status);
+    }
+
+    @POST
+    @Path("/devices/requests")
+    @Transactional
+    public DeviceChallenge requestDevice(@Context HttpHeaders headers, DeviceRequest request) throws Exception {
+        Identity identity = identityFor(authenticatedVerifiedUser(headers));
+        require(request != null, 400, "Solicitud incompleta");
+        byte[] signingKey = decodeKey(request.deviceSigningPublicKey());
+        byte[] encryptionKey = decodeOptionalKey(request.deviceEncryptionPublicKey());
+        require(deviceKeyIsUnused(identity.id, signingKey), 409, "La clave de dispositivo ya está registrada");
+        byte[] nonce = new byte[32];
+        new SecureRandom().nextBytes(nonce);
+
+        DeviceAuthorizationRequest authorization = new DeviceAuthorizationRequest();
+        authorization.id = UUID.randomUUID();
+        authorization.identityId = identity.id;
+        authorization.requestingSigningPublicKey = signingKey;
+        authorization.requestingEncryptionPublicKey = encryptionKey;
+        authorization.deviceName = boundedText(request.deviceName(), 120);
+        authorization.deviceType = deviceType(request.deviceType());
+        authorization.challengeNonce = nonce;
+        authorization.challengeHash = IdentityCrypto.sha256(nonce);
+        authorization.createdAt = Instant.now();
+        authorization.expiresAt = authorization.createdAt.plusSeconds(CHALLENGE_TTL_SECONDS);
+        entityManager.persist(authorization);
+
+        IdentityDevice device = new IdentityDevice();
+        device.id = authorization.id;
+        device.identityId = identity.id;
+        device.signingPublicKey = signingKey;
+        device.encryptionPublicKey = encryptionKey;
+        device.name = authorization.deviceName;
+        device.type = authorization.deviceType;
+        device.status = "PENDING";
+        device.createdAt = authorization.createdAt;
+        entityManager.persist(device);
+        return new DeviceChallenge(authorization.id, IdentityCrypto.encode(nonce),
+                authorization.expiresAt.getEpochSecond());
+    }
+
+    @POST
+    @Path("/devices/requests/{requestId}/proof")
+    @Transactional
+    public Response proveDeviceRequest(@Context HttpHeaders headers,
+                                       @PathParam("requestId") UUID requestId,
+                                       DeviceProofRequest request) throws Exception {
+        Identity identity = identityFor(authenticatedVerifiedUser(headers));
+        DeviceAuthorizationRequest pending = entityManager.find(DeviceAuthorizationRequest.class, requestId);
+        require(pending != null && pending.identityId.equals(identity.id), 404, "Solicitud no encontrada");
+        require(request != null, 400, "Solicitud incompleta");
+        require(pending.challengeNonce != null && pending.challengeHash != null, 410,
+                "La solicitud debe crearse nuevamente");
+        require(pending.consumedAt == null && pending.requesterProof == null
+                        && pending.expiresAt.isAfter(Instant.now()),
+                410, "La solicitud expiró o ya fue utilizada");
+        String message = deviceMessage("JCHAT_DEVICE_REQUEST_V1", identity.id, pending,
+                IdentityCrypto.encode(pending.challengeNonce));
+        byte[] proof = decodeSignature(request.requesterProof());
+        require(IdentityCrypto.verify(pending.requestingSigningPublicKey, IdentityCrypto.message(message), proof),
+                401, "Prueba de posesión del dispositivo solicitante inválida");
+        pending.requesterProof = proof;
+        entityManager.merge(pending);
+        return Response.noContent().build();
+    }
+
+    @GET
+    @Path("/devices/requests")
+    @Transactional
+    public List<Map<String, Object>> pendingDeviceRequests(@Context HttpHeaders headers) {
+        Identity identity = identityFor(authenticatedVerifiedUser(headers));
+        List<DeviceAuthorizationRequest> expired = entityManager.createQuery(
+                        "FROM DeviceAuthorizationRequest r WHERE r.identityId = :identityId "
+                                + "AND r.consumedAt IS NULL AND r.expiresAt <= :now",
+                        DeviceAuthorizationRequest.class)
+                .setParameter("identityId", identity.id)
+                .setParameter("now", Instant.now())
+                .getResultList();
+        for (DeviceAuthorizationRequest request : expired) {
+            request.consumedAt = Instant.now();
+            IdentityDevice device = entityManager.find(IdentityDevice.class, request.id);
+            if (device != null && "PENDING".equals(device.status)) {
+                device.status = "EXPIRED";
+                entityManager.merge(device);
+            }
+        }
+        return entityManager.createQuery(
+                        "FROM DeviceAuthorizationRequest r WHERE r.identityId = :identityId "
+                                + "AND r.consumedAt IS NULL AND r.expiresAt > :now ORDER BY r.createdAt",
+                        DeviceAuthorizationRequest.class)
+                .setParameter("identityId", identity.id)
+                .setParameter("now", Instant.now())
+                .getResultList()
+                .stream()
+                .filter(pending -> pending.requesterProof != null)
+                .map(pending -> Map.<String, Object>of(
+                        "requestId", pending.id,
+                        "nonce", IdentityCrypto.encode(pending.challengeNonce),
+                        "deviceSigningPublicKey", IdentityCrypto.encode(pending.requestingSigningPublicKey),
+                        "deviceEncryptionPublicKey", optionalEncoded(pending.requestingEncryptionPublicKey),
+                        "deviceName", pending.deviceName == null ? "" : pending.deviceName,
+                        "deviceType", pending.deviceType,
+                        "requesterProof", IdentityCrypto.encode(pending.requesterProof),
+                        "expiresAt", pending.expiresAt.getEpochSecond()))
+                .toList();
+    }
+
+    @POST
+    @Path("/devices/requests/{requestId}/approve")
+    @Transactional
+    public Map<String, Object> approveDevice(@Context HttpHeaders headers,
+                                              @PathParam("requestId") UUID requestId,
+                                              ApproveDeviceRequest request) throws Exception {
+        UserAccount user = authenticatedVerifiedUser(headers);
+        Identity identity = identityFor(user);
+        DeviceAuthorizationRequest pending = entityManager.find(DeviceAuthorizationRequest.class, requestId);
+        require(pending != null && pending.identityId.equals(identity.id), 404, "Solicitud no encontrada");
+        require(request != null && request.approvingDeviceId() != null,
+                400, "Se requiere un dispositivo aprobador");
+        require(pending.challengeNonce != null && pending.challengeHash != null, 410,
+                "La solicitud debe crearse nuevamente");
+        require(pending.consumedAt == null && pending.requesterProof != null
+                        && pending.expiresAt.isAfter(Instant.now()),
+                410, "La solicitud expiró o ya fue utilizada");
+
+        require(MessageDigest.isEqual(pending.challengeHash, IdentityCrypto.sha256(pending.challengeNonce)),
+                400, "Desafío inválido");
+
+        IdentityDevice approver = entityManager.find(IdentityDevice.class, request.approvingDeviceId());
+        require(approver != null && approver.identityId.equals(identity.id)
+                        && "ACTIVE".equals(approver.status),
+                403, "El dispositivo aprobador no está autorizado");
+        String approvalMessage = deviceMessage("JCHAT_DEVICE_APPROVAL_V1", identity.id, pending,
+                IdentityCrypto.encode(pending.challengeNonce));
+        require(IdentityCrypto.verify(approver.signingPublicKey, IdentityCrypto.message(approvalMessage),
+                        decodeSignature(request.approvalSignature())),
+                401, "Firma de autorización inválida");
+
+        IdentityDevice device = entityManager.find(IdentityDevice.class, pending.id);
+        require(device != null && device.identityId.equals(identity.id) && "PENDING".equals(device.status),
+                409, "El dispositivo ya no está pendiente");
+        device.status = "ACTIVE";
+        device.authorizedByDeviceId = approver.id;
+        device.authorizedAt = Instant.now();
+        pending.approvedByDeviceId = approver.id;
+        pending.approvedAt = pending.consumedAt = Instant.now();
+        entityManager.merge(pending);
+        entityManager.merge(device);
+        return Map.of("identityId", identity.id, "deviceId", device.id, "status", device.status);
+    }
+
+    @GET
+    @Path("/devices")
+    @Transactional
+    public List<Map<String, Object>> devices(@Context HttpHeaders headers) {
+        Identity identity = identityFor(authenticatedVerifiedUser(headers));
+        return entityManager.createQuery(
+                        "FROM IdentityDevice d WHERE d.identityId = :identityId ORDER BY d.createdAt",
+                        IdentityDevice.class)
+                .setParameter("identityId", identity.id)
+                .getResultList()
+                .stream()
+                .map(device -> Map.<String, Object>of(
+                        "deviceId", device.id,
+                        "name", device.name == null ? "" : device.name,
+                        "type", device.type,
+                        "status", device.status,
+                        "createdAt", device.createdAt.toString(),
+                        "authorizedAt", device.authorizedAt == null ? "" : device.authorizedAt.toString()))
+                .toList();
+    }
+
+    @POST
+    @Path("/devices/{deviceId}/realtime-token")
+    @Transactional
+    public Map<String, Object> realtimeToken(@Context HttpHeaders headers,
+                                             @PathParam("deviceId") UUID deviceId) {
+        UserAccount user = authenticatedVerifiedUser(headers);
+        Identity identity = identityFor(user);
+        IdentityDevice device = entityManager.find(IdentityDevice.class, deviceId);
+        require(device != null && device.identityId.equals(identity.id)
+                        && "ACTIVE".equals(device.status),
+                403, "El dispositivo no está autorizado");
+        RealtimeJwtService.IssuedToken token = realtimeJwtService.issue(
+                identity.id, device.id, auth.rolesFor(user.id));
+        return Map.of("accessToken", token.token(), "tokenType", "Bearer", "expiresAt", token.expiresAt());
+    }
+
+    @DELETE
+    @Path("/devices/{deviceId}")
+    @Transactional
+    public Response revokeDevice(@Context HttpHeaders headers, @PathParam("deviceId") UUID deviceId) {
+        Identity identity = identityFor(authenticatedVerifiedUser(headers));
+        IdentityDevice device = entityManager.find(IdentityDevice.class, deviceId);
+        require(device != null && device.identityId.equals(identity.id), 404, "Dispositivo no encontrado");
+        if (!"REVOKED".equals(device.status)) {
+            long activeDevices = entityManager.createQuery(
+                            "SELECT COUNT(d) FROM IdentityDevice d WHERE d.identityId = :identityId "
+                                    + "AND d.status = 'ACTIVE'",
+                            Long.class)
+                    .setParameter("identityId", identity.id)
+                    .getSingleResult();
+            require(activeDevices > 1, 409, "No se puede revocar el último dispositivo autorizado");
+            device.status = "REVOKED";
+            device.revokedAt = Instant.now();
+            entityManager.merge(device);
+        }
+        return Response.noContent().build();
+    }
+
+    private UserAccount authenticatedVerifiedUser(HttpHeaders headers) {
+        String token = authControllerSupport.tokenFrom(headers);
+        UserAccount user = auth.currentUser(token).orElseThrow(() -> error(401, "Autenticación requerida"));
+        require(user.emailVerified, 403, "Verifica el correo antes de administrar una identidad");
+        return user;
+    }
+
+    private Identity identityFor(UserAccount user) {
+        UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
+        require(link != null, 409, "La cuenta todavía no tiene una identidad vinculada");
+        Identity identity = entityManager.find(Identity.class, link.identityId);
+        require(identity != null && "ACTIVE".equals(identity.status), 403, "La identidad no está activa");
+        return identity;
+    }
+
+    private boolean identityIdentityKeyIsUnused(byte[] publicKey) throws Exception {
+        return entityManager.createQuery(
+                        "SELECT COUNT(i) FROM Identity i WHERE i.publicKey = :key OR i.fingerprint = :fingerprint",
+                        Long.class)
+                .setParameter("key", publicKey)
+                .setParameter("fingerprint", IdentityCrypto.sha256(publicKey))
+                .getSingleResult() == 0;
+    }
+
+    private boolean deviceKeyIsUnused(UUID identityId, byte[] publicKey) {
+        return entityManager.createQuery(
+                        "SELECT COUNT(d) FROM IdentityDevice d WHERE d.identityId = :identityId "
+                                + "AND d.signingPublicKey = :key",
+                        Long.class)
+                .setParameter("identityId", identityId)
+                .setParameter("key", publicKey)
+                .getSingleResult() == 0;
+    }
+
+    private static byte[] decodeKey(String encoded) {
+        try {
+            return IdentityCrypto.decodeKey(encoded);
+        } catch (IllegalArgumentException e) {
+            throw error(400, "Clave pública Ed25519 inválida");
+        }
+    }
+
+    private static byte[] decodeSignature(String encoded) {
+        try {
+            return IdentityCrypto.decodeSignature(encoded);
+        } catch (IllegalArgumentException e) {
+            throw error(400, "Firma Ed25519 inválida");
+        }
+    }
+
+    private static byte[] decodeNonce(String encoded) {
+        try {
+            return IdentityCrypto.decodeNonce(encoded);
+        } catch (IllegalArgumentException e) {
+            throw error(400, "Desafío inválido");
+        }
+    }
+
+    private static String deviceMessage(String domain, UUID identityId,
+                                         DeviceAuthorizationRequest request, String nonce) {
+        return domain + "\n" + identityId + "\n" + request.id + "\n" + nonce + "\n"
+                + IdentityCrypto.encode(request.requestingSigningPublicKey) + "\n"
+                + optionalEncoded(request.requestingEncryptionPublicKey) + "\n"
+                + (request.deviceName == null ? "" : request.deviceName) + "\n" + request.deviceType;
+    }
+
+    private static byte[] decodeOptionalKey(String encoded) {
+        if (encoded == null || encoded.isBlank()) {
+            return null;
+        }
+        return decodeKey(encoded);
+    }
+
+    private static String optionalEncoded(String encoded) {
+        return encoded == null ? "" : encoded;
+    }
+
+    private static String optionalEncoded(byte[] encoded) {
+        return encoded == null ? "" : IdentityCrypto.encode(encoded);
+    }
+
+    private static String boundedText(String value, int maxLength) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        String trimmed = value.trim();
+        require(trimmed.length() <= maxLength, 400, "Texto demasiado largo");
+        require(trimmed.matches("[\\p{L}\\p{N} ._()\\-]+"), 400, "Texto contiene caracteres no permitidos");
+        return trimmed;
+    }
+
+    private static String deviceType(String type) {
+        String normalized = type == null || type.isBlank() ? "UNKNOWN" : type.toUpperCase(java.util.Locale.ROOT);
+        require(DEVICE_TYPES.contains(normalized), 400, "Tipo de dispositivo inválido");
+        return normalized;
+    }
+
+    private static void require(boolean condition, int status, String message) {
+        if (!condition) {
+            throw error(status, message);
+        }
+    }
+
+    private static WebApplicationException error(int status, String message) {
+        return new WebApplicationException(Response.status(status)
+                .entity(Map.of("success", false, "message", message))
+                .type(MediaType.APPLICATION_JSON)
+                .build());
+    }
+
+    public record BootstrapChallenge(UUID challengeId, UUID identityId, String nonce, long expiresAt) {
+    }
+
+    public record BootstrapRequest(UUID challengeId, String nonce, String identityPublicKey,
+                                   String identityProof, String deviceSigningPublicKey, String deviceProof,
+                                   String deviceEncryptionPublicKey, String displayName,
+                                   String deviceName, String deviceType) {
+    }
+
+    public record DeviceRequest(String deviceSigningPublicKey, String deviceEncryptionPublicKey,
+                                String deviceName, String deviceType) {
+    }
+
+    public record DeviceChallenge(UUID requestId, String nonce, long expiresAt) {
+    }
+
+    public record DeviceProofRequest(String requesterProof) {
+    }
+
+    public record ApproveDeviceRequest(UUID approvingDeviceId, String approvalSignature) {
+    }
+}
