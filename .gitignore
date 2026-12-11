@@ -1,0 +1,37 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+
+# Local configuration and secrets
+**/local.properties
+**/.env
+**/.env.*
+!**/.env.example
+
+# Gradle, Android, and JVM build output
+**/.gradle/
+**/build/
+**/captures/
+**/.externalNativeBuild/
+**/.cxx/
+*.class
+*.log
+*.log.*
+
+# Quarkus local output
+**/.quarkus/
+backend/logs/
+
+# Rust build output
+realtime/target/
+
+# Node.js and Next.js
+**/node_modules/
+web/.next/
+web/out/
+web/coverage/
+web/.vercel/
+*.tsbuildinfo
