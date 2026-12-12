@@ -12,6 +12,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import org.benchmark.auth.AuthService;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
@@ -62,7 +63,10 @@ public class FederationAlliancesAdminResource {
     @Path("/propose")
     @Consumes(MediaType.APPLICATION_JSON)
     @Blocking
-    public Response propose(ProposeRequest request, @Context HttpHeaders headers) {
+    public Response propose(
+            ProposeRequest request,
+            @Context HttpHeaders headers,
+            @Context UriInfo uriInfo) {
         Authorization authorization = authorize(headers);
         if (authorization.error() != null) return authorization.error();
         if (request == null || request.origin() == null || request.origin().isBlank()) {
@@ -70,7 +74,12 @@ public class FederationAlliancesAdminResource {
         }
         try {
             FederationRemoteServerClient.RemoteServer remote = remoteServers.discover(request.origin());
-            FederationServerProfileService.PublicDescriptor sender = profiles.publicDescriptor();
+            String backendOrigin = headers.getHeaderString("X-JChat-Backend-Origin");
+            if (backendOrigin == null || backendOrigin.isBlank()) {
+                backendOrigin = uriInfo.getBaseUri().toString();
+            }
+            FederationServerProfileService.PublicDescriptor sender =
+                    profiles.publicDescriptor(backendOrigin);
             FederationAllianceService.OutgoingProposal proposal = alliances.createOutgoingProposal(remote);
             String body = remoteServers.serialize(Map.of(
                     "document", proposal.document(),

@@ -167,6 +167,9 @@ CREATE TABLE servidor_instancia_endpoints (
     UNIQUE (servidor_id, url_base)
 );
 
+COMMENT ON TABLE servidor_instancia_endpoints IS
+'Direcciones públicas de API backend que sirven a una misma identidad estable; pueden variar en dominio y puerto sin cambiar el servidor_id ni su clave de firma.';
+
 INSERT INTO servidor_instancia (instancia_unica, servidor_id, federacion_habilitada)
 VALUES (TRUE, gen_random_uuid(), FALSE)
 ON CONFLICT (instancia_unica) DO NOTHING;

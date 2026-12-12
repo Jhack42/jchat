@@ -14,13 +14,17 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 @ApplicationScoped
 public class FederationServerProfileImageStore {
     public static final String FILE_NAME = "server-profile.png";
+    private static final String FILE_PREFIX = "server-profile.";
     private static final int MAX_INPUT_BYTES = 2 * 1024 * 1024;
     private static final long MAX_IMAGE_PIXELS = 4_194_304L;
     private static final int MAX_OUTPUT_BYTES = 12 * 1024 * 1024;
@@ -78,11 +82,11 @@ public class FederationServerProfileImageStore {
         writeNormalized(normalize(source, expectedFormat));
     }
 
-    public void restorePng(byte[] source) {
+    public void restoreImage(byte[] source) {
         if (source == null || source.length == 0 || source.length > MAX_OUTPUT_BYTES) {
             throw new ImageException(413, "La imagen restaurada del servidor excede el tamaño permitido.");
         }
-        writeNormalized(normalize(source, "png"));
+        writeNormalized(normalize(source, null));
     }
 
     private void writeNormalized(byte[] normalized) {
@@ -102,6 +106,7 @@ public class FederationServerProfileImageStore {
             } catch (AtomicMoveNotSupportedException exception) {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            deleteAlternateImages(directory, target);
         } catch (IOException exception) {
             throw new ImageException(500, "No se pudo guardar la imagen del servidor.");
         } finally {
@@ -116,22 +121,81 @@ public class FederationServerProfileImageStore {
     }
 
     public Optional<byte[]> read() {
-        Path image = resolvedDirectory().resolve(FILE_NAME);
-        if (!Files.isRegularFile(image)) return Optional.empty();
+        Optional<Path> image = findExistingImage();
+        if (image.isEmpty()) return Optional.empty();
         try {
-            long size = Files.size(image);
+            long size = Files.size(image.get());
             if (size <= 0 || size > MAX_OUTPUT_BYTES) {
                 throw new ImageException(500, "La imagen guardada del servidor no es válida.");
             }
-            return Optional.of(Files.readAllBytes(image));
+            return Optional.of(normalize(Files.readAllBytes(image.get()), null));
         } catch (IOException exception) {
             throw new ImageException(500, "No se pudo leer la imagen del servidor.");
         }
     }
 
+    public boolean hasImage() {
+        return findExistingImage().isPresent();
+    }
+
     public void delete() {
+        Path directory = resolvedDirectory();
+        if (!Files.isDirectory(directory)) return;
+        ArrayList<Path> images;
+        try (Stream<Path> paths = Files.list(directory)) {
+            images = paths
+                    .filter(path -> path.getFileName().toString().startsWith(FILE_PREFIX))
+                    .filter(path -> path.getFileName().toString().length() > FILE_PREFIX.length())
+                    .filter(path -> Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo eliminar la imagen anterior del servidor.");
+        }
         try {
-            Files.deleteIfExists(resolvedDirectory().resolve(FILE_NAME));
+            for (Path image : images) Files.deleteIfExists(image);
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo eliminar la imagen anterior del servidor.");
+        }
+    }
+
+    private Optional<Path> findExistingImage() {
+        Path directory = resolvedDirectory();
+        if (!Files.isDirectory(directory)) return Optional.empty();
+        try (Stream<Path> paths = Files.list(directory)) {
+            ArrayList<Path> candidates = paths
+                    .filter(path -> path.getFileName().toString().startsWith(FILE_PREFIX))
+                    .filter(path -> path.getFileName().toString().length() > FILE_PREFIX.length())
+                    .filter(path -> Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+            Path newest = null;
+            FileTime newestModified = null;
+            for (Path candidate : candidates) {
+                FileTime modified = Files.getLastModifiedTime(
+                        candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if (newestModified == null || modified.compareTo(newestModified) > 0) {
+                    newest = candidate;
+                    newestModified = modified;
+                }
+            }
+            return Optional.ofNullable(newest);
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo localizar la imagen del servidor.");
+        }
+    }
+
+    private void deleteAlternateImages(Path directory, Path target) {
+        ArrayList<Path> alternates;
+        try (Stream<Path> paths = Files.list(directory)) {
+            alternates = paths
+                    .filter(candidate -> !candidate.equals(target))
+                    .filter(candidate -> candidate.getFileName().toString().startsWith(FILE_PREFIX))
+                    .filter(candidate -> Files.isRegularFile(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo eliminar la imagen anterior del servidor.");
+        }
+        try {
+            for (Path path : alternates) Files.deleteIfExists(path);
         } catch (IOException exception) {
             throw new ImageException(500, "No se pudo eliminar la imagen anterior del servidor.");
         }
@@ -163,7 +227,8 @@ public class FederationServerProfileImageStore {
             try {
                 reader.setInput(imageInput, true, true);
                 String actualFormat = reader.getFormatName().toLowerCase(Locale.ROOT);
-                if (!expectedFormat.equals(actualFormat)
+                if (expectedFormat != null
+                        && !expectedFormat.equals(actualFormat)
                         && !("jpeg".equals(expectedFormat) && "jpg".equals(actualFormat))) {
                     throw new ImageException(400, "El formato del archivo no coincide con su contenido.");
                 }
@@ -190,7 +255,7 @@ public class FederationServerProfileImageStore {
                 reader.dispose();
             }
         } catch (IOException exception) {
-            throw new ImageException(400, "No se pudo leer la imagen seleccionada.");
+            throw new ImageException(400, "No se pudo leer una imagen compatible.");
         }
     }
 }

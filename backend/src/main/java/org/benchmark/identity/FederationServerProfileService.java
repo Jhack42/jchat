@@ -7,9 +7,11 @@ import jakarta.transaction.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @ApplicationScoped
 public class FederationServerProfileService {
@@ -28,7 +30,6 @@ public class FederationServerProfileService {
     FederationServerProfileImageStore imageStore;
 
     public record ProfileSettings(
-            String origin,
             String title,
             String description,
             String imageUrl,
@@ -36,7 +37,10 @@ public class FederationServerProfileService {
             boolean publishDescription,
             boolean publishImage,
             boolean publishUserCount,
-            String updatedAt) {
+            String updatedAt,
+            String serverId,
+            boolean federationEnabled,
+            String signingKeyId) {
     }
 
     public record DescriptorSignature(String algorithm, String keyId, String value) {
@@ -71,16 +75,12 @@ public class FederationServerProfileService {
     public ProfileSettings getSettings() {
         @SuppressWarnings("unchecked")
         List<Object[]> rows = entityManager.createNativeQuery("""
-                SELECT (SELECT endpoint.url_base
-                        FROM public.servidor_instancia_endpoints endpoint
-                        WHERE endpoint.servidor_id = local.servidor_id
-                          AND endpoint.activo = TRUE
-                        ORDER BY endpoint.fecha_ultimo_contacto DESC
-                        LIMIT 1),
-                       profile.titulo, profile.descripcion,
-                       profile.imagen_url, profile.publicar_titulo,
+                SELECT profile.titulo, profile.descripcion,
+                       profile.publicar_titulo,
                        profile.publicar_descripcion, profile.publicar_imagen,
-                       profile.publicar_cantidad_usuarios, profile.fecha_actualizacion
+                       profile.publicar_cantidad_usuarios, profile.fecha_actualizacion,
+                       local.servidor_id, local.federacion_habilitada,
+                       local.identificador_clave_actual
                 FROM public.servidor_instancia local
                 LEFT JOIN public.perfil_servidor profile
                   ON profile.servidor_id = local.servidor_id
@@ -90,20 +90,119 @@ public class FederationServerProfileService {
             throw new ProfileException(503, "La identidad de este servidor no está configurada.");
         }
         Object[] row = rows.get(0);
-        String storedImage = stringValue(row[3]);
-        String origin = stringValue(row[0]);
         return new ProfileSettings(
-                origin == null ? "" : origin,
+                stringValue(row[0]),
                 stringValue(row[1]),
-                stringValue(row[2]),
-                FederationServerProfileImageStore.FILE_NAME.equals(storedImage)
-                        ? publicImageUrl(origin)
+                imageStore.hasImage()
+                        ? "/api/federation/v1/profile-image"
                         : null,
+                Boolean.TRUE.equals(row[2]),
+                Boolean.TRUE.equals(row[3]),
                 Boolean.TRUE.equals(row[4]),
                 Boolean.TRUE.equals(row[5]),
-                Boolean.TRUE.equals(row[6]),
-                Boolean.TRUE.equals(row[7]),
-                row[8] == null ? null : row[8].toString());
+                row[6] == null ? null : row[6].toString(),
+                stringValue(row[7]),
+                Boolean.TRUE.equals(row[8]),
+                stringValue(row[9]));
+    }
+
+    @Transactional
+    public ProfileSettings enableFederation() {
+        @SuppressWarnings("unchecked")
+        List<Object[]> rows = entityManager.createNativeQuery("""
+                SELECT servidor_id, clave_publica_firma, identificador_clave_actual,
+                       federacion_habilitada
+                FROM public.servidor_instancia
+                WHERE instancia_unica = TRUE
+                FOR UPDATE
+                """).getResultList();
+        if (rows.isEmpty()) {
+            throw new ProfileException(503, "La identidad de este servidor no está configurada.");
+        }
+
+        Object[] local = rows.get(0);
+        UUID serverId = UUID.fromString(local[0].toString());
+        byte[] publicKey = local[1] instanceof byte[] value ? value : null;
+        String keyId = stringValue(local[2]);
+        boolean hasIdentity = publicKey != null || keyId != null;
+        if (hasIdentity) {
+            if (publicKey == null || keyId == null || keyId.isBlank()
+                    || !serverSigning.configuredPrivateKeyMatches(serverId.toString(), publicKey)) {
+                throw new ProfileException(
+                        409,
+                        "Ya existe una identidad de firma, pero su clave privada no está instalada o no coincide.");
+            }
+            enableLocalFederation(serverId);
+            return getSettings();
+        }
+
+        if (Boolean.TRUE.equals(local[3])) {
+            throw new ProfileException(409, "La federación está activa sin una identidad de firma válida.");
+        }
+
+        FederationServerSigningService.PreparedIdentity prepared =
+                serverSigning.prepareLocalIdentity(serverId.toString());
+        Path stagedPrivateKey = prepared.stagedPrivateKey();
+        try {
+            int updated = entityManager.createNativeQuery("""
+                    UPDATE public.servidor_instancia
+                    SET algoritmo_firma = 'Ed25519',
+                        clave_publica_firma = :publicKey,
+                        identificador_clave_actual = :keyId,
+                        fecha_actualizacion = now()
+                    WHERE servidor_id = :serverId
+                      AND clave_publica_firma IS NULL
+                      AND identificador_clave_actual IS NULL
+                      AND federacion_habilitada = FALSE
+                    """)
+                    .setParameter("publicKey", prepared.publicKey())
+                    .setParameter("keyId", prepared.keyId())
+                    .setParameter("serverId", serverId)
+                    .executeUpdate();
+            if (updated != 1) {
+                throw new ProfileException(409, "La identidad de este servidor cambió durante la configuración.");
+            }
+
+            entityManager.createNativeQuery("""
+                    INSERT INTO public.servidor_claves_firma (
+                        servidor_id, identificador_clave, algoritmo,
+                        clave_publica, huella, estado, fecha_activacion)
+                    VALUES (
+                        :serverId, :keyId, 'Ed25519',
+                        :publicKey, :fingerprint, 'ACTIVE', now())
+                    """)
+                    .setParameter("serverId", serverId)
+                    .setParameter("keyId", prepared.keyId())
+                    .setParameter("publicKey", prepared.publicKey())
+                    .setParameter("fingerprint", prepared.fingerprint())
+                    .executeUpdate();
+
+            serverSigning.activateGeneratedPrivateKey(stagedPrivateKey);
+            stagedPrivateKey = null;
+            enableLocalFederation(serverId);
+        } finally {
+            if (stagedPrivateKey != null) {
+                serverSigning.discardStagedPrivateKey(stagedPrivateKey);
+            }
+        }
+        return getSettings();
+    }
+
+    private void enableLocalFederation(UUID serverId) {
+        int updated = entityManager.createNativeQuery("""
+                UPDATE public.servidor_instancia
+                SET federacion_habilitada = TRUE,
+                    fecha_actualizacion = now()
+                WHERE servidor_id = :serverId
+                  AND clave_publica_firma IS NOT NULL
+                  AND identificador_clave_actual IS NOT NULL
+                """)
+                .setParameter("serverId", serverId)
+                .executeUpdate();
+        if (updated != 1) {
+            throw new ProfileException(
+                    503, "No se pudo habilitar la federación: falta la identidad o clave pública del servidor.");
+        }
     }
 
     @Transactional
@@ -113,7 +212,7 @@ public class FederationServerProfileService {
         }
         String title = normalizeText(update.title(), 120, "El título");
         String description = normalizeText(update.description(), 1000, "La descripción");
-        String serverId = localServerId();
+        UUID serverId = localServerId();
 
         entityManager.createNativeQuery("""
                 INSERT INTO public.perfil_servidor (
@@ -147,7 +246,7 @@ public class FederationServerProfileService {
     @Transactional
     public ProfileSettings uploadImage(String dataUrl) {
         imageStore.saveDataUrl(dataUrl);
-        String serverId = localServerId();
+        UUID serverId = localServerId();
         entityManager.createNativeQuery("""
                 INSERT INTO public.perfil_servidor (servidor_id, imagen_url, fecha_actualizacion)
                 VALUES (:serverId, :imageName, now())
@@ -162,7 +261,14 @@ public class FederationServerProfileService {
     }
 
     @Transactional
-    public PublicDescriptor publicDescriptor() {
+    public PublicDescriptor publicDescriptor(String requestedOrigin) {
+        URI origin;
+        try {
+            origin = FederationRemoteServerClient.canonicalOrigin(requestedOrigin);
+        } catch (FederationRemoteServerClient.RemoteServerException exception) {
+            throw new ProfileException(exception.status(), exception.getMessage());
+        }
+
         @SuppressWarnings("unchecked")
         List<Object[]> rows = entityManager.createNativeQuery("""
                 SELECT servidor_id, clave_publica_firma,
@@ -179,9 +285,6 @@ public class FederationServerProfileService {
             throw new ProfileException(503, "La clave pública de firma de este servidor no está configurada.");
         }
         ProfileSettings settings = getSettings();
-        if (settings.origin().isBlank()) {
-            throw new ProfileException(503, "Este servidor no tiene direcciones activas para federación.");
-        }
         Map<String, Object> profile = new LinkedHashMap<>();
         if (settings.publishTitle() && settings.title() != null && !settings.title().isBlank()) {
             profile.put("title", settings.title());
@@ -192,7 +295,7 @@ public class FederationServerProfileService {
             profile.put("description", settings.description());
         }
         if (settings.publishImage() && settings.imageUrl() != null) {
-            profile.put("imageUrl", settings.imageUrl());
+            profile.put("imageUrl", publicImageUrl(origin.toString()));
         }
         if (settings.publishUserCount()) {
             Number count = (Number) entityManager.createNativeQuery("""
@@ -205,7 +308,7 @@ public class FederationServerProfileService {
         Map<String, Object> descriptor = new LinkedHashMap<>();
         descriptor.put("schema", "jchat.server-descriptor-v1");
         descriptor.put("serverId", row[0].toString());
-        descriptor.put("origin", settings.origin());
+        descriptor.put("origin", origin.toString());
         descriptor.put("keyId", row[2].toString());
         descriptor.put("publicKey", IdentityCrypto.encode((byte[]) row[1]));
         descriptor.put("profile", profile);
@@ -217,7 +320,7 @@ public class FederationServerProfileService {
                 new DescriptorSignature("Ed25519", signed.keyId(), IdentityCrypto.encode(signed.signature())));
     }
 
-    private String localServerId() {
+    private UUID localServerId() {
         @SuppressWarnings("unchecked")
         List<?> ids = entityManager.createNativeQuery(
                         "SELECT servidor_id FROM public.servidor_instancia WHERE instancia_unica = TRUE")
@@ -225,7 +328,7 @@ public class FederationServerProfileService {
         if (ids.isEmpty()) {
             throw new ProfileException(503, "La identidad de este servidor no está configurada.");
         }
-        return ids.get(0).toString();
+        return UUID.fromString(ids.get(0).toString());
     }
 
     private static String normalizeText(String value, int maximumLength, String label) {

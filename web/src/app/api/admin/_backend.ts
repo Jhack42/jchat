@@ -97,6 +97,9 @@ export async function proxyAdminRequest(
     Accept: "application/json",
     Cookie: request.headers.get("cookie") ?? "",
   };
+  if (path === "/api/admin/federation/alliances/propose") {
+    headers["X-JChat-Backend-Origin"] = backendUrl.origin;
+  }
   if (payload !== undefined) {
     headers["Content-Type"] = "application/json";
   }

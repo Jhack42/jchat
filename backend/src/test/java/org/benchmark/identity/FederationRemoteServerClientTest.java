@@ -44,6 +44,23 @@ class FederationRemoteServerClientTest {
     }
 
     @Test
+    void acceptsMultipleOriginsForTheSameSignedServerIdentity() throws Exception {
+        FederationRemoteServerClient client = client();
+        KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        String serverId = UUID.randomUUID().toString();
+        var first = client.verifyDescriptor(
+                signedDescriptor("https://chat.example.com", serverId, keyPair));
+        var second = client.verifyDescriptor(
+                signedDescriptor("https://chat.example.net:8443", serverId, keyPair));
+
+        assertEquals(first.serverId(), second.serverId());
+        assertEquals(first.keyId(), second.keyId());
+        assertEquals("https://chat.example.com", first.origin().toString());
+        assertEquals("https://chat.example.net:8443", second.origin().toString());
+        assertTrue(java.security.MessageDigest.isEqual(first.publicKey(), second.publicKey()));
+    }
+
+    @Test
     void refusesLoopbackTargetsBeforeConnecting() {
         assertThrows(
                 FederationRemoteServerClient.RemoteServerException.class,
@@ -75,13 +92,20 @@ class FederationRemoteServerClientTest {
     private FederationServerProfileService.PublicDescriptor signedDescriptor() throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("Ed25519");
         KeyPair keyPair = generator.generateKeyPair();
+        return signedDescriptor("http://192.168.1.43:9016/", UUID.randomUUID().toString(), keyPair);
+    }
+
+    private FederationServerProfileService.PublicDescriptor signedDescriptor(
+            String origin,
+            String serverId,
+            KeyPair keyPair) throws Exception {
         byte[] encodedKey = keyPair.getPublic().getEncoded();
         byte[] rawKey = Arrays.copyOfRange(encodedKey, encodedKey.length - 32, encodedKey.length);
         String keyId = "test-key";
         Map<String, Object> descriptor = new LinkedHashMap<>();
         descriptor.put("schema", "jchat.server-descriptor-v1");
-        descriptor.put("serverId", UUID.randomUUID().toString());
-        descriptor.put("origin", "http://192.168.1.43:9016/");
+        descriptor.put("serverId", serverId);
+        descriptor.put("origin", origin);
         descriptor.put("keyId", keyId);
         descriptor.put("publicKey", IdentityCrypto.encode(rawKey));
         descriptor.put("profile", Map.of(

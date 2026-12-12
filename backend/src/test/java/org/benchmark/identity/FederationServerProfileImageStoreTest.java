@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -35,6 +36,34 @@ class FederationServerProfileImageStoreTest {
     }
 
     @Test
+    void readsAnExistingImageWithAnAlternateExtension(@TempDir Path temporaryDirectory) throws Exception {
+        FederationServerProfileImageStore store = storeAt(temporaryDirectory);
+        BufferedImage source = new BufferedImage(4, 3, BufferedImage.TYPE_INT_RGB);
+        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(source, "jpeg", encoded));
+        Files.write(temporaryDirectory.resolve("server-profile.jpeg"), encoded.toByteArray());
+
+        assertTrue(store.hasImage());
+        BufferedImage image = ImageIO.read(new ByteArrayInputStream(store.read().orElseThrow()));
+        assertEquals(4, image.getWidth());
+        assertEquals(3, image.getHeight());
+    }
+
+    @Test
+    void replacingImageRemovesFilesWithThePreviousExtension(@TempDir Path temporaryDirectory) throws Exception {
+        FederationServerProfileImageStore store = storeAt(temporaryDirectory);
+        Files.write(temporaryDirectory.resolve("server-profile.jpg"), new byte[] {1, 2, 3});
+        BufferedImage replacement = new BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB);
+        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(replacement, "png", encoded));
+
+        store.saveDataUrl("data:image/png;base64," + Base64.getEncoder().encodeToString(encoded.toByteArray()));
+
+        assertTrue(Files.isRegularFile(temporaryDirectory.resolve(FederationServerProfileImageStore.FILE_NAME)));
+        assertTrue(Files.notExists(temporaryDirectory.resolve("server-profile.jpg")));
+    }
+
+    @Test
     void rejectsMismatchedAndInvalidImageData(@TempDir Path temporaryDirectory) {
         FederationServerProfileImageStore store = storeAt(temporaryDirectory);
 
@@ -62,7 +91,7 @@ class FederationServerProfileImageStoreTest {
 
         byte[] backupImage = sourceStore.read().orElseThrow();
         FederationServerProfileImageStore restoredStore = storeAt(temporaryDirectory.resolve("restored"));
-        restoredStore.restorePng(backupImage);
+        restoredStore.restoreImage(backupImage);
 
         assertArrayEquals(backupImage, restoredStore.read().orElseThrow());
         BufferedImage restored = ImageIO.read(

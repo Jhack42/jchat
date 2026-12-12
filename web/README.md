@@ -12,6 +12,10 @@ BACKEND_API_URL=http://192.168.1.43:9016
 ```
 
 La variable se usa desde el servidor Next.js y no se expone al navegador.
+Para federación, configura `BACKEND_API_URL` con una dirección directa del
+backend a la que también puedan conectarse los servidores pares; no uses aquí
+el dominio del frontend. La web administra el backend, pero las conexiones de
+federación se realizan directamente entre backends.
 El Route Handler `/api/auth/login` reenvía las credenciales a
 `/api/auth/login` del backend y conserva la cookie HttpOnly de sesión.
 El registro se envía desde `/register` a `/api/auth/register`; la asignación del

@@ -74,6 +74,27 @@ public class FederationServerProfileAdminResource {
     }
 
     @POST
+    @Path("/identity")
+    @Blocking
+    public Response setupIdentity(
+            @Context HttpHeaders headers) {
+        Authorization authorization = authorize(headers);
+        if (authorization.error() != null) return authorization.error();
+        try {
+            return Response.ok(Map.of(
+                            "success", true,
+                            "message", "Identidad de firma del servidor configurada.",
+                            "profile", profiles.enableFederation()))
+                    .header("Cache-Control", "no-store")
+                    .build();
+        } catch (FederationServerProfileService.ProfileException exception) {
+            return authSupport.error(exception.status(), exception.getMessage());
+        } catch (IllegalStateException exception) {
+            return authSupport.error(503, exception.getMessage());
+        }
+    }
+
+    @POST
     @Path("/image")
     @Consumes(MediaType.APPLICATION_JSON)
     @Blocking

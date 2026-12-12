@@ -36,6 +36,7 @@ public class FederationRemoteServerClient {
     private static final Set<String> PROFILE_FIELDS =
             Set.of("title", "description", "imageUrl", "userCount");
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
@@ -210,9 +211,12 @@ public class FederationRemoteServerClient {
         HttpResponse<InputStream> response = send(request);
         try (InputStream body = response.body()) {
             if (response.statusCode() != 200) {
+                String remoteMessage = errorMessage(readBounded(body));
                 throw new RemoteServerException(
                         response.statusCode() >= 500 ? 502 : 400,
-                        "La dirección no respondió como un servidor JChat con federación habilitada.");
+                        remoteMessage == null || remoteMessage.isBlank()
+                                ? "La dirección no respondió como un servidor JChat con federación habilitada."
+                                : remoteMessage);
             }
             String contentType = response.headers().firstValue("Content-Type").orElse("");
             if (!contentType.toLowerCase(java.util.Locale.ROOT).startsWith("application/json")) {

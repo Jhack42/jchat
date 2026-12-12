@@ -12,12 +12,16 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
 import java.util.List;
+import java.util.UUID;
 
 @ApplicationScoped
 public class FederationServerSigningService {
@@ -28,6 +32,13 @@ public class FederationServerSigningService {
     String privateKeyPath;
 
     public record SignedValue(String serverId, String keyId, byte[] signature) {
+    }
+
+    public record PreparedIdentity(
+            String keyId,
+            byte[] publicKey,
+            byte[] fingerprint,
+            Path stagedPrivateKey) {
     }
 
     public String privateKeyForBackup(String serverId, byte[] publicKey) {
@@ -53,10 +64,6 @@ public class FederationServerSigningService {
     }
 
     public boolean configuredPrivateKeyMatches(String serverId, byte[] publicKey) {
-        if (privateKeyPath == null || privateKeyPath.isBlank()
-                || "__not_configured__".equals(privateKeyPath)) {
-            return false;
-        }
         Path path = configuredPrivateKeyPath();
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(path)) {
             return false;
@@ -66,6 +73,35 @@ public class FederationServerSigningService {
             return privateKeyMatches(Files.readString(path, StandardCharsets.UTF_8), serverId, publicKey);
         } catch (Exception exception) {
             throw new IllegalStateException("No se pudo validar la clave privada de federación.", exception);
+        }
+    }
+
+    public PreparedIdentity prepareLocalIdentity(String serverId) {
+        Path target = configuredPrivateKeyPath();
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalStateException(
+                    "Ya existe un archivo de firma; no se sobrescribió para proteger la identidad.");
+        }
+
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("Ed25519");
+            KeyPair keyPair = generator.generateKeyPair();
+            byte[] encodedPublicKey = keyPair.getPublic().getEncoded();
+            if (encodedPublicKey.length != 44) {
+                throw new IllegalStateException("El proveedor criptográfico devolvió una clave Ed25519 inválida.");
+            }
+            byte[] publicKey = java.util.Arrays.copyOfRange(encodedPublicKey, 12, encodedPublicKey.length);
+            byte[] fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(publicKey);
+            String keyId = UUID.randomUUID().toString();
+            String encodedPrivateKey = Base64.getMimeEncoder(64, new byte[] { '\n' })
+                    .encodeToString(keyPair.getPrivate().getEncoded());
+            String pem = "-----BEGIN PRIVATE KEY-----\n"
+                    + encodedPrivateKey
+                    + "\n-----END PRIVATE KEY-----\n";
+            Path staged = stagePrivateKey(pem, serverId, publicKey);
+            return new PreparedIdentity(keyId, publicKey, fingerprint, staged);
+        } catch (GeneralSecurityException exception) {
+            throw new IllegalStateException("No se pudo generar la identidad Ed25519 del servidor.", exception);
         }
     }
 
@@ -121,6 +157,23 @@ public class FederationServerSigningService {
         }
     }
 
+    public void activateGeneratedPrivateKey(Path staged) {
+        Path target = configuredPrivateKeyPath();
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(target)) {
+            throw new IllegalStateException(
+                    "Ya existe un archivo de firma; no se sobrescribió para proteger la identidad.");
+        }
+        try {
+            try {
+                Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException exception) {
+                Files.move(staged, target);
+            }
+        } catch (Exception exception) {
+            throw new IllegalStateException("No se pudo instalar la clave privada de federación.", exception);
+        }
+    }
+
     public void discardStagedPrivateKey(Path staged) {
         if (staged == null) return;
         try {
@@ -164,13 +217,8 @@ public class FederationServerSigningService {
         if (keyId == null || keyId.isBlank()) {
             throw new IllegalStateException("Falta configurar la clave pública de firma del servidor.");
         }
-        if (privateKeyPath == null || privateKeyPath.isBlank()
-                || "__not_configured__".equals(privateKeyPath)) {
-            throw new IllegalStateException("Configura FEDERATION_SIGNING_PRIVATE_KEY_PATH.");
-        }
-
         try {
-            String pem = Files.readString(Path.of(privateKeyPath));
+            String pem = Files.readString(configuredPrivateKeyPath());
             PrivateKey privateKey = parsePrivateKey(pem);
             byte[] publicKey = (byte[]) local[1];
             byte[] proof = "JCHAT_SERVER_SIGNING_KEY_CHECK_V1\n"
@@ -198,7 +246,14 @@ public class FederationServerSigningService {
     private Path configuredPrivateKeyPath() {
         if (privateKeyPath == null || privateKeyPath.isBlank()
                 || "__not_configured__".equals(privateKeyPath)) {
-            throw new IllegalStateException("Configura FEDERATION_SIGNING_PRIVATE_KEY_PATH.");
+            String userHome = System.getProperty("user.home");
+            if (userHome == null || userHome.isBlank()) {
+                throw new IllegalStateException(
+                        "Configura FEDERATION_SIGNING_PRIVATE_KEY_PATH para guardar la clave fuera de la base de datos.");
+            }
+            return Path.of(userHome, ".jchat", "federation-signing-key.pem")
+                    .toAbsolutePath()
+                    .normalize();
         }
         return Path.of(privateKeyPath).toAbsolutePath().normalize();
     }

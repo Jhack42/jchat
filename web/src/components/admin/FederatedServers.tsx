@@ -445,8 +445,9 @@ export function FederatedServers() {
                   Solicitar alianza con otro servidor
                 </h2>
                 <p className="mt-1 text-sm leading-5 text-slate-600 dark:text-[#aebac1]">
-                  Escribe su dominio o IP con puerto. Se comprobará automáticamente
-                  por HTTPS y, si no está disponible, por HTTP.
+                  Escribe la dirección directa de la API del backend remoto. La
+                  conexión federada es backend a backend; el frontend solo muestra
+                  el perfil y no actúa como puente. Se probará HTTPS y luego HTTP.
                 </p>
               </div>
             </div>
@@ -460,7 +461,7 @@ export function FederatedServers() {
                   setRemoteAddress(event.target.value);
                   setRemotePreview(null);
                 }}
-                placeholder="https://chat.ejemplo.com o 192.168.1.43:9016"
+                placeholder="https://api.chat.ejemplo.com o http://192.168.1.43:9016"
                 spellCheck={false}
                 type="text"
                 value={remoteAddress}
@@ -497,7 +498,7 @@ export function FederatedServers() {
                       {remotePreview.profile.title || "Servidor JChat reconocido"}
                     </h3>
                     <p className="mt-1 break-all text-xs text-slate-500 dark:text-[#8696a0]">
-                      {remotePreview.origin}
+                      Backend conectado: {remotePreview.origin}
                     </p>
                     {remotePreview.profile.description && (
                       <p className="mt-3 whitespace-pre-wrap text-sm leading-5 text-slate-600 dark:text-[#aebac1]">

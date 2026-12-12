@@ -474,7 +474,7 @@ public class ConfigurationBackupRestorer {
             return;
         }
         try {
-            imageStore.restorePng(java.util.Base64.getDecoder().decode(imageBase64));
+            imageStore.restoreImage(java.util.Base64.getDecoder().decode(imageBase64));
         } catch (IllegalArgumentException exception) {
             throw new ConfigurationBackupCrypto.BackupException(
                     400, "La imagen del servidor del respaldo no es válida.", exception);

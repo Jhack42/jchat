@@ -197,7 +197,10 @@ The migrated endpoints are:
   `/api/federation/v1/descriptor` and proposals are sent to
   `/api/federation/v1/alliances/proposals`.
 - Admin-only `GET/PUT /api/admin/federation/profile` manages which server
-  profile fields appear in the signed public descriptor.
+  profile fields appear in the signed public descriptor. Admin-only
+  `POST /api/admin/federation/profile/identity` creates the signing identity
+  once, verifies the private key, and enables federation without requiring
+  endpoint registration.
 - Admin-only `POST /api/admin/configuration-backup/export` and
   `POST /api/admin/configuration-backup/import` create and restore encrypted
   configuration backups. The archive covers accounts and their single role,
@@ -241,12 +244,21 @@ For server descriptors and alliance operations, configure
 active public key and key ID in `servidor_instancia`. The private key remains
 outside PostgreSQL. The server verifies the key pair before signing; federation
 descriptors and alliance operations are unavailable when it is missing or does
-not match.
+not match. If unset, the server profile's identity setup stores the generated
+key at `${user.home}/.jchat/federation-signing-key.pem`; keep this file private
+and include it in a protected backup. One server identity may be reachable at
+multiple backend domains and ports; each descriptor uses the direct backend
+origin that received the request. When an alliance is initiated from the web
+admin, the local backend origin advertised to the peer comes from
+`BACKEND_API_URL` in the web server configuration. That URL must be a backend
+address reachable by peer servers, not the frontend URL.
 
-On an existing database, run `backend/doc/ajustar.sql` once on each JChat server.
-It creates the profile visibility table, adds endpoint lists, and seeds a
-stable local server UUID if one is missing. Federation remains disabled until
-the operator configures its signing key and active endpoint. Once enabled, the
+On an existing database, apply the schema changes required for the federation
+tables and a stable local server UUID before enabling federation. In Dashboard
+→ Perfil del servidor, use “Generar firma y habilitar federación” once to create
+the Ed25519 identity; no backend address needs to be entered there. The server
+UUID and signing key remain stable when the profile name changes; do not delete
+the private key. Once enabled, the
 public descriptor identifies the instance as JChat and only includes the title,
 description, image URL, or total registered account count when that server's
 administrator explicitly enables each field.

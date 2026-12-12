@@ -10,10 +10,18 @@ import {
 } from "lucide-react";
 import Image from "next/image";
 import { sileo } from "sileo";
-import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  useEffect,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 
 type ServerProfile = {
-  origin: string;
+  serverId: string;
+  federationEnabled: boolean;
+  signingKeyId: string | null;
   title: string | null;
   description: string | null;
   imageUrl: string | null;
@@ -25,7 +33,9 @@ type ServerProfile = {
 };
 
 const emptyProfile: ServerProfile = {
-  origin: "",
+  serverId: "",
+  federationEnabled: false,
+  signingKeyId: null,
   title: "",
   description: "",
   imageUrl: "",
@@ -43,7 +53,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isServerProfile(value: unknown): value is ServerProfile {
   return (
     isRecord(value) &&
-    typeof value.origin === "string" &&
+    typeof value.serverId === "string" &&
+    typeof value.federationEnabled === "boolean" &&
+    (typeof value.signingKeyId === "string" || value.signingKeyId === null) &&
     (typeof value.title === "string" || value.title === null) &&
     (typeof value.description === "string" || value.description === null) &&
     (typeof value.imageUrl === "string" || value.imageUrl === null) &&
@@ -86,6 +98,8 @@ export function ServerProfileSettings() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [isSettingUpIdentity, setIsSettingUpIdentity] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
@@ -101,7 +115,9 @@ export function ServerProfileSettings() {
         if (!response.ok || !isRecord(result.body) || !isServerProfile(result.body.profile)) {
           throw new Error(responseMessage(result, response));
         }
-        if (active) setProfile(result.body.profile);
+        if (active) {
+          setProfile(result.body.profile);
+        }
       } catch (error) {
         if (active) {
           setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -151,14 +167,41 @@ export function ServerProfileSettings() {
     }
   }
 
+  async function setupIdentity() {
+    const identityAlreadyEnabled = profile.federationEnabled;
+    setIsSettingUpIdentity(true);
+    setErrorMessage("");
+    try {
+      const response = await fetch("/api/admin/federation/profile/identity", {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const result = await readBackendResponse(response);
+      if (!response.ok || !isRecord(result.body) || result.body.success !== true ||
+          !isServerProfile(result.body.profile)) {
+        throw new Error(responseMessage(result, response));
+      }
+      setProfile(result.body.profile);
+      sileo.success({
+        title: identityAlreadyEnabled
+          ? "Firma verificada"
+          : "Identidad de firma del servidor configurada",
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setErrorMessage(message);
+      sileo.error({ title: "No se pudo configurar la firma", description: message });
+    } finally {
+      setIsSettingUpIdentity(false);
+    }
+  }
+
   function update<K extends keyof ServerProfile>(key: K, value: ServerProfile[K]) {
     setProfile((current) => ({ ...current, [key]: value }));
   }
 
-  async function uploadImage(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
+  async function uploadImageFile(file: File | undefined) {
+    if (!file || isUploadingImage || isSaving) return;
     if (file.type !== "image/png" && file.type !== "image/jpeg") {
       setErrorMessage("Selecciona una imagen PNG o JPEG.");
       return;
@@ -198,6 +241,18 @@ export function ServerProfileSettings() {
     }
   }
 
+  function uploadImage(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    void uploadImageFile(file);
+  }
+
+  function handleImageDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsDraggingImage(false);
+    void uploadImageFile(event.dataTransfer.files[0]);
+  }
+
   return (
     <div className="p-4 sm:p-7 lg:p-10">
       <section className="mx-auto max-w-4xl rounded-3xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-[#26343b] dark:bg-[#111b21] sm:p-9">
@@ -229,6 +284,53 @@ export function ServerProfileSettings() {
           </div>
         ) : (
           <form className="mt-8 space-y-6" onSubmit={saveProfile}>
+            <section className="space-y-4 rounded-2xl border border-indigo-100 bg-indigo-50/60 p-5 dark:border-indigo-900/50 dark:bg-indigo-950/20">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-[#e9edef]">
+                  Identidad y firma del servidor
+                </h2>
+                <p className="mt-1 text-sm leading-5 text-slate-600 dark:text-[#aebac1]">
+                  La identidad criptográfica es el DNI de esta instancia: no cambia
+                  al cambiar el nombre del perfil. La clave privada se guarda en
+                  este servidor, no en la base de datos. Los dominios y puertos
+                  son rutas de acceso: no cambian ni definen esta identidad.
+                </p>
+              </div>
+              {profile.serverId && (
+                <div className="space-y-1 text-xs text-slate-600 dark:text-[#aebac1]">
+                  <p className="break-all">
+                    <span className="font-semibold">ID estable:</span> {profile.serverId}
+                  </p>
+                  {profile.signingKeyId && (
+                    <p className="break-all">
+                      <span className="font-semibold">Clave activa:</span> {profile.signingKeyId}
+                    </p>
+                  )}
+                  <p>
+                    Estado: {profile.federationEnabled ? "Federación habilitada" : "Federación deshabilitada"}
+                  </p>
+                </div>
+              )}
+              <button
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-indigo-600 px-5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                disabled={isSettingUpIdentity || isSaving || isUploadingImage}
+                onClick={() => void setupIdentity()}
+                type="button"
+              >
+                {isSettingUpIdentity ? (
+                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                ) : (
+                  <ShieldCheck aria-hidden="true" className="size-4" />
+                )}
+                {isSettingUpIdentity
+                  ? "Configurando identidad…"
+                  : profile.federationEnabled
+                    ? "Verificar firma"
+                    : profile.signingKeyId
+                      ? "Verificar firma y habilitar federación"
+                      : "Generar firma y habilitar federación"}
+              </button>
+            </section>
             <div className="grid gap-5">
               <label className="block space-y-2">
                 <span className="text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
@@ -258,39 +360,59 @@ export function ServerProfileSettings() {
                 <span className="block text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
                   Imagen del servidor
                 </span>
-                <div className="flex flex-wrap items-center gap-4">
-                  {profile.imageUrl ? (
-                    <Image
-                      alt="Imagen actual del servidor"
-                      className="size-20 rounded-2xl border border-slate-200 object-cover dark:border-[#374248]"
-                      height={80}
-                      src={profile.imageUrl}
-                      unoptimized
-                      width={80}
-                    />
-                  ) : (
-                    <div className="flex size-20 items-center justify-center rounded-2xl border border-dashed border-slate-300 text-slate-400 dark:border-[#374248] dark:text-[#8696a0]">
-                      <Server aria-hidden="true" className="size-7" />
-                    </div>
-                  )}
-                  <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-[#374248] dark:text-[#e9edef] dark:hover:bg-[#202c33]">
-                    {isUploadingImage ? (
-                      <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                <div
+                  aria-busy={isUploadingImage}
+                  className={`rounded-2xl border-2 border-dashed p-4 transition ${
+                    isDraggingImage
+                      ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/30"
+                      : "border-slate-300 dark:border-[#374248]"
+                  }`}
+                  onDragLeave={() => setIsDraggingImage(false)}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "copy";
+                    setIsDraggingImage(true);
+                  }}
+                  onDrop={handleImageDrop}
+                >
+                  <div className="flex flex-wrap items-center gap-4">
+                    {profile.imageUrl ? (
+                      <Image
+                        alt="Imagen actual del servidor"
+                        className="size-20 rounded-2xl border border-slate-200 object-cover dark:border-[#374248]"
+                        height={80}
+                        src={profile.imageUrl}
+                        unoptimized
+                        width={80}
+                      />
                     ) : (
-                      <ImageUp aria-hidden="true" className="size-4" />
+                      <div className="flex size-20 items-center justify-center rounded-2xl border border-slate-200 text-slate-400 dark:border-[#374248] dark:text-[#8696a0]">
+                        <Server aria-hidden="true" className="size-7" />
+                      </div>
                     )}
-                    {isUploadingImage ? "Subiendo…" : "Subir imagen PNG o JPEG"}
-                    <input
-                      accept="image/png,image/jpeg"
-                      className="sr-only"
-                      disabled={isUploadingImage || isSaving}
-                      onChange={(event) => void uploadImage(event)}
-                      type="file"
-                    />
-                  </label>
+                    <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-[#374248] dark:text-[#e9edef] dark:hover:bg-[#202c33]">
+                      {isUploadingImage ? (
+                        <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                      ) : (
+                        <ImageUp aria-hidden="true" className="size-4" />
+                      )}
+                      {isUploadingImage ? "Subiendo…" : "Elegir otra imagen"}
+                      <input
+                        accept="image/png,image/jpeg"
+                        className="sr-only"
+                        disabled={isUploadingImage || isSaving}
+                        onChange={uploadImage}
+                        type="file"
+                      />
+                    </label>
+                    <p className="text-sm text-slate-600 dark:text-[#aebac1]">
+                      o arrastra y suelta una imagen aquí
+                    </p>
+                  </div>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-[#8696a0]">
-                  Máximo 2 MB y 4 megapíxeles. Se guarda como PNG en el servidor.
+                  PNG o JPEG, máximo 2 MB y 4 megapíxeles. Al cambiarla, la imagen
+                  anterior se reemplaza.
                 </p>
               </div>
             </div>
