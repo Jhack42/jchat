@@ -5,6 +5,11 @@ plugins {
 
 android {
     namespace = "com.example.jchat"
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -19,6 +24,9 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val backendUrl = providers.gradleProperty("jchatBackendUrl")
+            .getOrElse("http://10.0.2.2:9016")
+        buildConfigField("String", "JCHAT_BACKEND_URL", "\"$backendUrl\"")
     }
 
     buildTypes {
@@ -34,9 +42,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    buildFeatures {
-        compose = true
-    }
 }
 
 dependencies {
@@ -45,6 +50,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.kotlinx.coroutines.android)
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)

@@ -10,30 +10,30 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
-import org.eclipse.microprofile.config.inject.ConfigProperty;
+import io.smallrye.common.annotation.Blocking;
 import org.jboss.logging.Logger;
 import org.benchmark.auth.AuthService;
-import org.benchmark.auth.AuthTokenService;
 import org.benchmark.auth.GoogleIdentityClient;
+import org.benchmark.auth.GoogleOAuthConfigurationService;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.net.URI;
-import java.time.Instant;
-import java.util.LinkedHashMap;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
 
 @Path("/api/auth/google")
 public class GoogleOAuth2Controller {
     private static final Logger LOG = Logger.getLogger(GoogleOAuth2Controller.class);
+    private static final String CALLBACK_PATH = "/api/auth/google/callback";
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     @Inject
     AuthService auth;
-
-    @Inject
-    AuthTokenService tokenService;
 
     @Inject
     GoogleIdentityClient googleClient;
@@ -41,14 +41,11 @@ public class GoogleOAuth2Controller {
     @Inject
     AuthControllerSupport support;
 
+    @Inject
+    GoogleOAuthConfigurationService googleConfiguration;
+
     @ConfigProperty(name = "auth.frontend-origin")
     String frontendOrigins;
-
-    @ConfigProperty(name = "auth.google.client-id")
-    String googleClientId;
-
-    @ConfigProperty(name = "auth.google.redirect-uri")
-    String googleRedirectUri;
 
     @POST
     @Path("/prepare")
@@ -58,65 +55,73 @@ public class GoogleOAuth2Controller {
 
     @GET
     @Path("/redirect")
-    public Response getGoogleAuthUrl(@QueryParam("frontend_url") String frontendUrl,
-                                     @QueryParam("app_source") String appSource) {
+    @Blocking
+    public Response getGoogleAuthUrl(@QueryParam("frontend_url") String frontendUrl) {
         if (!isAllowedFrontend(frontendUrl)) {
             return support.error(400, "Frontend URL no permitida");
         }
-        if (googleClientId == null || googleClientId.isBlank() || "not-configured".equals(googleClientId)) {
+        GoogleOAuthConfigurationService.SettingsView settings = googleConfiguration.getSettings();
+        if (!settings.enabled()) {
             return support.error(503, "Google OAuth no está configurado");
         }
-        Map<String, Object> stateClaims = new LinkedHashMap<>();
-        stateClaims.put("iss", tokenService.issuer());
-        stateClaims.put("typ", "oauth-state");
-        stateClaims.put("exp", Instant.now().plusSeconds(600).getEpochSecond());
-        stateClaims.put("frontend", normalizeFrontend(frontendUrl));
-        stateClaims.put("app", appSource == null || appSource.isBlank() ? "luna_market" : appSource);
-        stateClaims.put("nonce", UUID.randomUUID().toString());
-        String state = tokenService.sign(stateClaims);
+        String frontend = normalizeFrontend(frontendUrl);
+        String state = newRandomToken();
+        String nonce = newRandomToken();
+        String redirectUri = frontend + CALLBACK_PATH;
         String authUrl = "https://accounts.google.com/o/oauth2/v2/auth"
-                + "?client_id=" + support.encode(googleClientId)
-                + "&redirect_uri=" + support.encode(googleRedirectUri)
-                + "&response_type=code&scope=" + support.encode("email profile")
+                + "?client_id=" + support.encode(settings.clientId())
+                + "&redirect_uri=" + support.encode(redirectUri)
+                + "&response_type=code&scope=" + support.encode("openid email profile")
                 + "&state=" + support.encode(state)
-                + "&access_type=offline&prompt=consent";
+                + "&nonce=" + support.encode(nonce)
+                + "&prompt=select_account";
         return Response.ok(Map.of("success", true, "redirect_url", authUrl,
                         "message", "Redirigiendo a Google OAuth2"))
                 .header("Set-Cookie", support.stateCookie(state, 600))
+                .header("Set-Cookie", support.oauthNonceCookie(nonce, 600))
+                .header("Set-Cookie", support.oauthFrontendCookie(frontend, 600))
                 .build();
     }
 
     @GET
     @Path("/callback")
     @Produces(MediaType.TEXT_HTML)
+    @Blocking
     public Response handleGoogleCallback(@QueryParam("code") String code,
                                          @QueryParam("state") String state,
                                          @QueryParam("error") String providerError,
                                          @Context HttpHeaders headers) {
         jakarta.ws.rs.core.Cookie stateCookie = headers.getCookies().get("oauth_state");
         String cookieValue = stateCookie == null ? null : stateCookie.getValue();
-        Optional<Map<String, Object>> claims = tokenService.verify(state);
-        if (state == null || !state.equals(cookieValue) || claims.isEmpty()
-                || !"oauth-state".equals(claims.get().get("typ"))
-                || !(claims.get().get("frontend") instanceof String frontend)
-                || !isAllowedFrontend(frontend)) {
-            return Response.status(400).entity("Invalid OAuth state").type(MediaType.TEXT_PLAIN)
-                    .header("Set-Cookie", support.stateCookie("", 0)).build();
+        jakarta.ws.rs.core.Cookie nonceCookie = headers.getCookies().get("oauth_nonce");
+        String nonce = nonceCookie == null ? null : nonceCookie.getValue();
+        String frontend = frontendFromCookie(headers);
+        if (state == null || cookieValue == null
+                || !MessageDigest.isEqual(state.getBytes(StandardCharsets.UTF_8),
+                        cookieValue.getBytes(StandardCharsets.UTF_8))
+                || nonce == null || nonce.isBlank() || !isAllowedFrontend(frontend)) {
+            return clearOAuthCookies(Response.status(400).entity("Invalid OAuth state")
+                    .type(MediaType.TEXT_PLAIN)).build();
         }
         if (providerError != null) {
             return redirectWithError(frontend, providerError);
         }
         if (code == null || code.isBlank()) {
-            return Response.status(400).entity("Authorization code is required").type(MediaType.TEXT_PLAIN)
-                    .header("Set-Cookie", support.stateCookie("", 0)).build();
+            return clearOAuthCookies(Response.status(400).entity("Authorization code is required")
+                    .type(MediaType.TEXT_PLAIN)).build();
         }
         try {
-            Map<String, Object> googleClaims = googleClient.exchangeCode(code);
+            GoogleOAuthConfigurationService.RuntimeSettings settings =
+                    googleConfiguration.getRuntimeSettings();
+            if (!settings.enabled()) {
+                return redirectWithError(frontend, "Google OAuth no está configurado");
+            }
+            Map<String, Object> googleClaims = googleClient.exchangeCode(
+                    code, frontend + CALLBACK_PATH, nonce, settings.clientId(), settings.clientSecret());
             UserAccount user = auth.googleUser(googleClaims);
             String token = auth.createSession(user);
-            return Response.seeOther(URI.create(frontend + "/login?oauth=success"))
-                    .header("Set-Cookie", support.authCookie(token, AuthControllerSupport.TOKEN_TTL_SECONDS))
-                    .header("Set-Cookie", support.stateCookie("", 0))
+            return clearOAuthCookies(Response.seeOther(URI.create(frontend + "/"))
+                    .header("Set-Cookie", support.authCookie(token, AuthControllerSupport.TOKEN_TTL_SECONDS)))
                     .build();
         } catch (AuthService.AuthException e) {
             return redirectWithError(frontend, e.getMessage());
@@ -127,9 +132,32 @@ public class GoogleOAuth2Controller {
     }
 
     private Response redirectWithError(String frontend, String message) {
-        return Response.seeOther(URI.create(frontend + "/login?error=" + support.encode(message)))
-                .header("Set-Cookie", support.stateCookie("", 0))
+        return clearOAuthCookies(
+                Response.seeOther(URI.create(frontend + "/login?error=" + support.encode(message))))
                 .build();
+    }
+
+    private Response.ResponseBuilder clearOAuthCookies(Response.ResponseBuilder response) {
+        return response
+                .header("Set-Cookie", support.stateCookie("", 0))
+                .header("Set-Cookie", support.oauthNonceCookie("", 0))
+                .header("Set-Cookie", support.oauthFrontendCookie("", 0));
+    }
+
+    private String newRandomToken() {
+        byte[] value = new byte[32];
+        RANDOM.nextBytes(value);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(value);
+    }
+
+    private String frontendFromCookie(HttpHeaders headers) {
+        jakarta.ws.rs.core.Cookie cookie = headers.getCookies().get("oauth_frontend");
+        if (cookie == null) return null;
+        try {
+            return new String(Base64.getUrlDecoder().decode(cookie.getValue()), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private boolean isAllowedFrontend(String frontend) {

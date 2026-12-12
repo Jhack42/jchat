@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class AppViewModel : ViewModel() {
-    private val _darkTheme = MutableStateFlow<Boolean?>(null)
+    private val _darkTheme = MutableStateFlow<Boolean?>(true)
     val darkTheme: StateFlow<Boolean?> = _darkTheme.asStateFlow()
     private val _dynamicColors = MutableStateFlow(false)
     val dynamicColors: StateFlow<Boolean> = _dynamicColors.asStateFlow()

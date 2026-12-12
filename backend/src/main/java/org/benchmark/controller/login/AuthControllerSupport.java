@@ -15,13 +15,18 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Base64;
 
 @ApplicationScoped
 public class AuthControllerSupport {
     private static final Logger LOG = Logger.getLogger(AuthControllerSupport.class);
     public static final long TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60L;
+
+    public record VerificationEmailResult(boolean sent, String status, String message) {
+    }
 
     @Inject
     AuthService auth;
@@ -46,31 +51,44 @@ public class AuthControllerSupport {
         return Response.ok(Map.of("authenticated", true, "user", auth.userDto(user.get(), includePicture))).build();
     }
 
-    public Response resendVerification(Map<String, String> request) {
+    public Response resendVerification(Map<String, String> request, String requestFrontendOrigin) {
         String email = request == null ? null : request.get("email");
         try {
             String token = auth.resendVerification(email);
             UserAccount user = auth.userByEmail(email);
-            boolean sent = sendVerification(user.email, user.username, token);
+            VerificationEmailResult delivery =
+                    sendVerification(user.email, user.username, token, auth.isAdministrator(user.id),
+                            frontendOrigin(requestFrontendOrigin));
             Map<String, Object> body = new LinkedHashMap<>();
-            body.put("success", sent);
-            body.put("message", sent ? "Email de verificación enviado" : "No se pudo enviar el email de verificación");
-            if (!sent && exposeDevelopmentTokens) {
+            body.put("success", delivery.sent());
+            body.put("message", delivery.message());
+            body.put("emailSent", delivery.sent());
+            body.put("emailStatus", delivery.status());
+            if (!delivery.sent() && exposeDevelopmentTokens) {
                 body.put("devToken", token);
             }
-            return Response.status(sent || exposeDevelopmentTokens ? 200 : 500).entity(body).build();
+            return Response.status(delivery.sent() || exposeDevelopmentTokens ? 200 : 500)
+                    .entity(body).build();
         } catch (AuthService.AuthException e) {
             return error(e.status(), e.getMessage());
         }
     }
 
-    public boolean sendVerification(String email, String username, String token) {
+    public VerificationEmailResult sendVerification(
+            String email, String username, String token, boolean administrator, String requestFrontendOrigin) {
         try {
-            emailService.sendVerification(email, username, token);
-            return true;
-        } catch (Exception e) {
+            emailService.sendVerification(email, username, token, administrator, requestFrontendOrigin);
+            return new VerificationEmailResult(true, "sent",
+                    "Correo de verificación enviado a " + email
+                            + ". Abre el mensaje y sigue el enlace para activar tu cuenta. "
+                            + "Si no lo ves, revisa la carpeta de spam.");
+        } catch (EmailService.MailConfigurationException e) {
+            LOG.error("Unable to send verification email: SMTP configuration is incomplete", e);
+            return new VerificationEmailResult(false, "failed", e.getMessage());
+        } catch (RuntimeException e) {
             LOG.error("Unable to send verification email", e);
-            return false;
+            return new VerificationEmailResult(false, "unknown",
+                    "SMTP no confirmó la aceptación del correo. Puede haberse enviado; revisa la bandeja de entrada y el spam antes de solicitar otro.");
         }
     }
 
@@ -98,6 +116,19 @@ public class AuthControllerSupport {
             body.put("user", dto);
         }
         return Response.status(exception.status()).entity(body).build();
+    }
+
+    public Response unexpectedLoginError(RuntimeException exception) {
+        LOG.error("Unexpected failure during authentication login", exception);
+        Throwable cause = exception;
+        while (cause.getCause() != null && cause.getCause() != cause) {
+            cause = cause.getCause();
+        }
+        String message = cause.getMessage();
+        if (message == null || message.isBlank()) {
+            message = exception.getClass().getSimpleName();
+        }
+        return error(500, message);
     }
 
     public String tokenFrom(HttpHeaders headers) {
@@ -136,6 +167,18 @@ public class AuthControllerSupport {
                 + "; HttpOnly; SameSite=Lax" + (secureCookie ? "; Secure" : "");
     }
 
+    public String oauthNonceCookie(String nonce, long maxAge) {
+        return "oauth_nonce=" + nonce + "; Path=/api/auth/google; Max-Age=" + maxAge
+                + "; HttpOnly; SameSite=Lax" + (secureCookie ? "; Secure" : "");
+    }
+
+    public String oauthFrontendCookie(String frontend, long maxAge) {
+        String encodedFrontend = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(frontend.getBytes(StandardCharsets.UTF_8));
+        return "oauth_frontend=" + encodedFrontend + "; Path=/api/auth/google; Max-Age=" + maxAge
+                + "; HttpOnly; SameSite=Lax" + (secureCookie ? "; Secure" : "");
+    }
+
     public boolean exposeDevelopmentTokens() {
         return exposeDevelopmentTokens;
     }
@@ -144,9 +187,106 @@ public class AuthControllerSupport {
         return frontendOrigins.split(",")[0].trim().replaceAll("/+$", "");
     }
 
+    public String frontendOrigin(String requestedOrigin) {
+        String origin = normalizeOrigin(requestedOrigin);
+        if (origin != null && isTrustedFrontendOrigin(origin, frontendOrigins)) {
+            return origin;
+        }
+        return frontendOrigin();
+    }
+
     public String frontendOrigin(HttpHeaders headers) {
         return selectFrontendOrigin(headers.getHeaderString("Origin"),
                 headers.getHeaderString("Referer"), frontendOrigins);
+    }
+
+    public String verificationFrontendOrigin(HttpHeaders headers) {
+        for (String candidate : new String[]{headers.getHeaderString("Origin"),
+                headers.getHeaderString("Referer")}) {
+            String origin = extractOrigin(candidate);
+            if (origin != null && isTrustedFrontendOrigin(origin, frontendOrigins)) {
+                return origin;
+            }
+        }
+        return frontendOrigin();
+    }
+
+    private static String normalizeOrigin(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(value.trim());
+            String path = uri.getRawPath();
+            if (!("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null || uri.getRawUserInfo() != null
+                    || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535
+                    || (path != null && !path.isEmpty() && !"/".equals(path))) {
+                return null;
+            }
+            return extractOrigin(value);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static boolean isTrustedFrontendOrigin(String origin, String allowedOrigins) {
+        if (isAllowedOrigin(origin, allowedOrigins)) {
+            return true;
+        }
+
+        URI candidate = URI.create(origin);
+        for (String allowed : allowedOrigins.split(",")) {
+            String allowedOrigin = extractOrigin(allowed);
+            if (allowedOrigin == null) {
+                continue;
+            }
+            URI configured = URI.create(allowedOrigin);
+            if (candidate.getScheme().equalsIgnoreCase(configured.getScheme())
+                    && candidate.getHost().equalsIgnoreCase(configured.getHost())) {
+                return true;
+            }
+        }
+        return isPrivateFrontendOrigin(candidate.getHost());
+    }
+
+    private static boolean isPrivateFrontendOrigin(String host) {
+        String normalized = host.toLowerCase(Locale.ROOT);
+        if ("localhost".equals(normalized) || normalized.endsWith(".localhost")
+                || normalized.endsWith(".local")) {
+            return true;
+        }
+
+        if (normalized.contains(":")) {
+            String ipv6 = normalized.replace("[", "").replace("]", "");
+            if (!ipv6.matches("[0-9a-f:]+")) {
+                return false;
+            }
+            String firstHextet = ipv6.split(":", 2)[0];
+            return "::1".equals(ipv6) || firstHextet.startsWith("fc") || firstHextet.startsWith("fd")
+                    || firstHextet.startsWith("fe8") || firstHextet.startsWith("fe9")
+                    || firstHextet.startsWith("fea") || firstHextet.startsWith("feb");
+        }
+
+        String[] octets = normalized.split("\\.", -1);
+        if (octets.length != 4) {
+            return false;
+        }
+        try {
+            int first = Integer.parseInt(octets[0]);
+            int second = Integer.parseInt(octets[1]);
+            int third = Integer.parseInt(octets[2]);
+            int fourth = Integer.parseInt(octets[3]);
+            if (first < 0 || first > 255 || second < 0 || second > 255
+                    || third < 0 || third > 255 || fourth < 0 || fourth > 255) {
+                return false;
+            }
+            return first == 10 || first == 127 || (first == 172 && second >= 16 && second <= 31)
+                    || (first == 192 && second == 168) || (first == 169 && second == 254);
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     static String selectFrontendOrigin(String requestOrigin, String referer, String allowedOrigins) {
@@ -167,7 +307,8 @@ public class AuthControllerSupport {
             URI uri = URI.create(value.trim());
             String scheme = uri.getScheme();
             if (!("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                    || uri.getHost() == null || uri.getRawUserInfo() != null) {
+                    || uri.getHost() == null || uri.getRawUserInfo() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535) {
                 return null;
             }
             int port = uri.getPort();

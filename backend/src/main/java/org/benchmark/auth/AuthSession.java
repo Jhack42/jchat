@@ -28,6 +28,12 @@ public class AuthSession extends PanacheEntityBase {
     @Column(nullable = false)
     public boolean revoked;
 
+    @Column(name = "device_name", length = 120)
+    public String deviceName;
+
+    @Column(name = "device_type", length = 20)
+    public String deviceType;
+
     @Column(name = "created_at", nullable = false)
     public LocalDateTime createdAt;
 

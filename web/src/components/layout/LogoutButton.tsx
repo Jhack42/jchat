@@ -1,0 +1,75 @@
+"use client";
+
+import { LogOut } from "lucide-react";
+import { sileo } from "sileo";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function LogoutButton({ className }: Readonly<{ className: string }>) {
+  const router = useRouter();
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  async function handleLogout() {
+    setIsLoggingOut(true);
+    try {
+      const response = await fetch("/api/auth/logout", {
+        method: "POST",
+        cache: "no-store",
+      });
+      const responseText = await response.text();
+      let result: unknown;
+      try {
+        result = JSON.parse(responseText);
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          result = responseText;
+        } else {
+          throw error;
+        }
+      }
+
+      if (
+        !response.ok ||
+        !isRecord(result) ||
+        result.success !== true ||
+        typeof result.message !== "string"
+      ) {
+        const message =
+          isRecord(result) && typeof result.message === "string"
+            ? result.message
+            : typeof result === "string"
+              ? result
+              : JSON.stringify(result) ||
+                response.statusText ||
+                String(response.status);
+        sileo.error({ title: message });
+        return;
+      }
+
+      router.replace("/login");
+    } catch (error) {
+      sileo.error({
+        title: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setIsLoggingOut(false);
+    }
+  }
+
+  return (
+    <button
+      aria-label="Cerrar sesión"
+      className={className}
+      disabled={isLoggingOut}
+      onClick={() => void handleLogout()}
+      title={isLoggingOut ? "Cerrando sesión" : "Cerrar sesión"}
+      type="button"
+    >
+      <LogOut aria-hidden="true" className="size-5" />
+    </button>
+  );
+}

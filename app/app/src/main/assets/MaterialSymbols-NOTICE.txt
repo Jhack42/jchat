@@ -1,0 +1,6 @@
+Material Symbols Rounded font
+Copyright Google LLC
+Licensed under the Apache License, Version 2.0.
+Source: https://fonts.google.com/icons
+
+The full license text is in MaterialSymbols-LICENSE.txt.

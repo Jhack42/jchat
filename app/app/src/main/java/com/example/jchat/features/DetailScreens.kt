@@ -9,7 +9,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.jchat.core.ui.ContactAvatar
+import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.mock.MockData
 
 @Composable
@@ -25,7 +27,11 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("‹", Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp), style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+            MaterialSymbol(
+                "arrow_back",
+                Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp),
+                color = MaterialTheme.colorScheme.primary
+            )
             Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         }
         when {
@@ -93,7 +99,11 @@ private fun PreferenceRow(title: String, subtitle: String, toggle: Boolean) {
     var checked by remember { mutableStateOf(subtitle == "Activadas" || subtitle == "Activadas" || subtitle == "Desactivado" && title == "Silenciar notificaciones") }
     Row(Modifier.fillMaxWidth().clickable { if (toggle) checked = !checked }.padding(horizontal = 22.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleSmall); Text(if (toggle && (title.contains("Confirmaciones") || title.contains("bloqueo", true) || title.contains("Silenciar"))) if (checked) "Activado" else "Desactivado" else subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (toggle) Switch(checked, { checked = it }) else Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (toggle) {
+            Switch(checked, { checked = it })
+        } else {
+            MaterialSymbol("chevron_right", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     HorizontalDivider(Modifier.padding(start = 22.dp, end = 22.dp), color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .65f))
 }
@@ -103,15 +113,33 @@ fun CallScreen(route: String, onBack: () -> Unit) {
     val video = route.startsWith("video:")
     val name = route.substringAfter(':', "Maya Torres")
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
-        Text("‹", Modifier.align(Alignment.Start).clickable(onClick = onBack).padding(20.dp), style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+        MaterialSymbol(
+            "arrow_back",
+            Modifier.align(Alignment.Start).clickable(onClick = onBack).padding(20.dp),
+            color = MaterialTheme.colorScheme.primary
+        )
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             ContactAvatar("${name.split(' ').firstOrNull()?.take(1) ?: "J"}${name.split(' ').getOrNull(1)?.take(1) ?: ""}", 0xFFD1F2E8, size = if (video) 148 else 128)
             Text(name, Modifier.padding(top = 20.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(if (video) "Videollamada · conectando…" else "Llamada de voz · 00:24", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Row(Modifier.fillMaxWidth().padding(bottom = 54.dp), horizontalArrangement = Arrangement.Center) {
-            listOf("⌕", "▣", "●").forEachIndexed { index, icon ->
-                FilledTonalButton(onClick = { if (index == 2) onBack() }, modifier = Modifier.padding(horizontal = 9.dp).size(62.dp), contentPadding = PaddingValues(0.dp), colors = if (index == 2) ButtonDefaults.filledTonalButtonColors(containerColor = MaterialTheme.colorScheme.error) else ButtonDefaults.filledTonalButtonColors()) { Text(if (index == 2) "×" else icon, style = MaterialTheme.typography.titleLarge) }
+            listOf("mic", "videocam", "call_end").forEachIndexed { index, icon ->
+                FilledTonalButton(
+                    onClick = { if (index == 2) onBack() },
+                    modifier = Modifier.padding(horizontal = 9.dp).size(62.dp),
+                    contentPadding = PaddingValues(0.dp),
+                    colors = if (index == 2) ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    ) else ButtonDefaults.filledTonalButtonColors()
+                ) {
+                    MaterialSymbol(
+                        icon,
+                        color = if (index == 2) MaterialTheme.colorScheme.onError
+                        else MaterialTheme.colorScheme.onSecondaryContainer,
+                        size = 22.sp
+                    )
+                }
             }
         }
     }

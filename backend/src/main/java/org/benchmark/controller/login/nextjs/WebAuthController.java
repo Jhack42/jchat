@@ -3,6 +3,7 @@ package org.benchmark.controller.login.nextjs;
 import jakarta.inject.Inject;
 import io.smallrye.common.annotation.Blocking;
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.core.Context;
@@ -39,6 +40,8 @@ public class WebAuthController {
                     .build();
         } catch (AuthService.AuthException e) {
             return support.loginError(e, true);
+        } catch (RuntimeException e) {
+            return support.unexpectedLoginError(e);
         }
     }
 
@@ -61,7 +64,11 @@ public class WebAuthController {
     @POST
     @Path("/resend-verification")
     @Blocking
-    public Response resendVerification(Map<String, String> request) {
-        return support.resendVerification(request);
+    public Response resendVerification(Map<String, String> request, @Context HttpHeaders headers,
+            @HeaderParam("X-Frontend-Origin") String requestFrontendOrigin) {
+        String frontendOrigin = requestFrontendOrigin == null
+                ? support.verificationFrontendOrigin(headers)
+                : support.frontendOrigin(requestFrontendOrigin);
+        return support.resendVerification(request, frontendOrigin);
     }
 }

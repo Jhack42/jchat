@@ -18,19 +18,13 @@ if [ "$is_windows" = false ]; then
   fi
 fi
 
-echo "Iniciando Spring Boot..."
+echo "Iniciando Quarkus en modo desarrollo..."
 echo ""
-echo "Puerto: 9011"
-echo "OAuth2: Google configurado en application.yml"
-echo "Redirect URI: https://videobakend.jakdev.com/api/auth/google/callback"
+echo "Puerto: 9016"
 echo ""
 
-# Ejecutar Spring Boot
 if [ "$is_windows" = true ]; then
-  ./gradlew.bat bootRun
+  exec ./gradlew.bat quarkusDev
 else
-  ./gradlew bootRun
+  exec ./gradlew quarkusDev
 fi
-
-echo ""
-echo "Aplicación detenida"

@@ -1,28 +1,184 @@
 package com.example.jchat.core.navigation
 
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
-import androidx.navigation.compose.*
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.jchat.features.*
+import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.SecureTokenStore
+import com.example.jchat.data.auth.ServerConfigStore
+import com.example.jchat.data.settings.ThemeModeStore
+import com.example.jchat.features.CallsScreen
+import com.example.jchat.features.ChatsScreen
+import com.example.jchat.features.CallScreen
+import com.example.jchat.features.ContactsScreen
+import com.example.jchat.features.DetailScreen
+import com.example.jchat.features.SettingsScreen
+import com.example.jchat.features.auth.LinkedDevicesScreen
+import com.example.jchat.features.auth.MobileAccountScreen
+import com.example.jchat.features.auth.ServerConnectionState
+import com.example.jchat.features.auth.ServerSettingsScreen
 import com.example.jchat.features.conversation.ConversationScreen
+import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.ui.theme.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+private enum class AppGate {
+    SERVER,
+    LOGIN,
+    AUTHENTICATED
+}
 
 private data class MainDestination(val route: String, val title: String, val icon: String)
+
 private val destinations = listOf(
-    MainDestination("chats", "Chats", "▤"),
-    MainDestination("contacts", "Contactos", "◎"),
-    MainDestination("calls", "Llamadas", "☎"),
-    MainDestination("settings", "Ajustes", "⚙"),
+    MainDestination("chats", "Chats", "chat"),
+    MainDestination("contacts", "Contactos", "contacts"),
+    MainDestination("calls", "Llamadas", "call"),
+    MainDestination("settings", "Ajustes", "settings")
 )
 
 @Composable
 fun JChatApp(appViewModel: AppViewModel = viewModel()) {
+    val context = LocalContext.current
+    val tokenStore = remember(context) { SecureTokenStore(context) }
+    val serverStore = remember(context) { ServerConfigStore(context) }
+    val themeModeStore = remember(context) { ThemeModeStore(context) }
+    val scope = rememberCoroutineScope()
+    val darkSetting by appViewModel.darkTheme.collectAsState()
+    val themeMode = ThemeMode.fromDarkSetting(darkSetting)
+    var serverUrl by remember { mutableStateOf(serverStore.readUrl()) }
+    var mobileToken by remember { mutableStateOf(tokenStore.readToken()) }
+    var gate by remember { mutableStateOf(AppGate.SERVER) }
+    var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
+    var connectionMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(themeModeStore) {
+        appViewModel.setDarkTheme(themeModeStore.read().darkSetting)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        themeModeStore.save(mode)
+        appViewModel.setDarkTheme(mode.darkSetting)
+    }
+
+    suspend fun verifyServer(address: String) {
+        connectionState = ServerConnectionState.CHECKING
+        connectionMessage = null
+        try {
+            val detectedUrl = JChatApi.detectServerUrl(address)
+            val sameServer = detectedUrl.equals(serverUrl, ignoreCase = true)
+            val savedToken = if (sameServer) tokenStore.readToken() else null
+            if (!sameServer) {
+                tokenStore.clear()
+            }
+
+            serverUrl = serverStore.saveUrl(detectedUrl)
+            connectionState = ServerConnectionState.CONNECTED
+            connectionMessage = serverUrl
+
+            if (!savedToken.isNullOrBlank() && JChatApi.isSessionActive(serverUrl, savedToken)) {
+                tokenStore.writeToken(savedToken)
+                mobileToken = savedToken
+                gate = AppGate.AUTHENTICATED
+            } else {
+                tokenStore.clear()
+                mobileToken = null
+                gate = AppGate.LOGIN
+            }
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            connectionState = ServerConnectionState.UNAVAILABLE
+            connectionMessage = exception.message
+                ?.lineSequence()
+                ?.firstOrNull()
+                ?.take(180)
+                ?: "No se pudo verificar el servidor."
+            gate = AppGate.SERVER
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        verifyServer(serverUrl)
+    }
+
+    when (gate) {
+        AppGate.SERVER -> ServerSettingsScreen(
+            currentUrl = serverUrl,
+            connectionState = connectionState,
+            connectionMessage = connectionMessage,
+            onConnect = { address -> scope.launch { verifyServer(address) } },
+            nextThemeIcon = themeMode.nextIcon,
+            onCycleTheme = { setThemeMode(themeMode.next()) }
+        )
+
+        AppGate.LOGIN -> MobileAccountScreen(
+            serverUrl = serverUrl,
+            serverConnected = connectionState == ServerConnectionState.CONNECTED,
+            onConfigureServer = { gate = AppGate.SERVER }
+        ) { token ->
+            tokenStore.writeToken(token)
+            mobileToken = token
+            gate = AppGate.AUTHENTICATED
+        }
+
+        AppGate.AUTHENTICATED -> AuthenticatedJChatApp(
+            appViewModel = appViewModel,
+            serverUrl = serverUrl,
+            token = mobileToken.orEmpty(),
+            connectionState = connectionState,
+            connectionMessage = connectionMessage,
+            nextThemeIcon = themeMode.nextIcon,
+            onThemeChange = { selectedMode ->
+                setThemeMode(ThemeMode.fromDarkSetting(selectedMode))
+            },
+            onConnectServer = { address, onSameServer ->
+                scope.launch {
+                    verifyServer(address)
+                    onSameServer(gate == AppGate.AUTHENTICATED)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AuthenticatedJChatApp(
+    appViewModel: AppViewModel,
+    serverUrl: String,
+    token: String,
+    connectionState: ServerConnectionState,
+    connectionMessage: String?,
+    nextThemeIcon: String,
+    onThemeChange: (Boolean?) -> Unit,
+    onConnectServer: (String, (Boolean) -> Unit) -> Unit
+) {
     val navController = rememberNavController()
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
@@ -30,38 +186,145 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
     val showNavigation = route in destinations.map { it.route }
+
     Scaffold(
         bottomBar = {
-            if (showNavigation) NavigationBar {
-                destinations.forEach { destination ->
-                    NavigationBarItem(
-                        selected = route == destination.route,
-                        onClick = { navController.navigate(destination.route) { popUpTo(navController.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true } },
-                        icon = { Text(destination.icon, style = MaterialTheme.typography.titleLarge) },
-                        label = { Text(destination.title) },
-                    )
+            if (showNavigation) {
+                NavigationBar {
+                    destinations.forEach { destination ->
+                        val selected = route == destination.route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = {
+                                navController.navigate(destination.route) {
+                                    popUpTo(navController.graph.findStartDestination().id) {
+                                        saveState = true
+                                    }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
+                            icon = {
+                                MaterialSymbol(
+                                    destination.icon,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            },
+                            label = { Text(destination.title) }
+                        )
+                    }
                 }
             }
         },
         floatingActionButton = {
-            if (route == "chats") FloatingActionButton(onClick = { navController.navigate("contacts") }, containerColor = MaterialTheme.colorScheme.primary) { Text("＋", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onPrimary) }
-        },
+            if (route == "chats") {
+                FloatingActionButton(
+                    onClick = { navController.navigate("contacts") },
+                    containerColor = MaterialTheme.colorScheme.primary
+                ) {
+                    MaterialSymbol("add", color = MaterialTheme.colorScheme.onPrimary)
+                }
+            }
+        }
     ) { innerPadding ->
-        NavHost(navController, startDestination = "chats", modifier = Modifier.padding(innerPadding)) {
+        NavHost(
+            navController = navController,
+            startDestination = "chats",
+            modifier = Modifier.padding(innerPadding)
+        ) {
             composable("chats") { ChatsScreen { navController.navigate(it.asRoute()) } }
             composable("contacts") { ContactsScreen { navController.navigate(it.asRoute()) } }
             composable("calls") { CallsScreen { navController.navigate(it.asRoute()) } }
-            composable("settings") { SettingsScreen(onOpen = { navController.navigate(it) }, dark = dark, onDarkChange = appViewModel::setDarkTheme) }
-            composable("conversation/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { backStack ->
-                ConversationScreen(backStack.arguments?.getString("id").orEmpty(), appViewModel, { navController.popBackStack() }, { navController.navigate(it.asRoute()) })
+            composable("settings") {
+                SettingsScreen(
+                    onOpen = { navController.navigate(it) },
+                    dark = dark,
+                    onDarkChange = { onThemeChange(it) }
+                )
             }
-            composable("contact/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { backStack -> DetailScreen("contact:${backStack.arguments?.getString("id")}", { navController.popBackStack() }, appViewModel::setDarkTheme, dark, darkSetting == null, dynamicColors, appViewModel::setDynamicColors) }
-            composable("group/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { backStack -> DetailScreen("group:${backStack.arguments?.getString("id")}", { navController.popBackStack() }, appViewModel::setDarkTheme, dark, darkSetting == null, dynamicColors, appViewModel::setDynamicColors) }
+            composable("server") {
+                ServerSettingsScreen(
+                    currentUrl = serverUrl,
+                    connectionState = connectionState,
+                    connectionMessage = connectionMessage,
+                    onBack = { navController.popBackStack() },
+                    nextThemeIcon = nextThemeIcon,
+                    onCycleTheme = {
+                        onThemeChange(
+                            ThemeMode.fromDarkSetting(darkSetting).next().darkSetting
+                        )
+                    },
+                    onConnect = { address ->
+                        onConnectServer(address) { stillAuthenticated ->
+                            if (stillAuthenticated) {
+                                navController.popBackStack()
+                            }
+                        }
+                    }
+                )
+            }
+            composable("linked-devices") {
+                LinkedDevicesScreen(serverUrl, token)
+            }
+            composable(
+                "conversation/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                ConversationScreen(
+                    backStack.arguments?.getString("id").orEmpty(),
+                    appViewModel,
+                    { navController.popBackStack() },
+                    { navController.navigate(it.asRoute()) }
+                )
+            }
+            composable(
+                "contact/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                DetailScreen(
+                    "contact:${backStack.arguments?.getString("id")}",
+                    { navController.popBackStack() },
+                    onThemeChange,
+                    dark,
+                    darkSetting == null,
+                    dynamicColors,
+                    appViewModel::setDynamicColors
+                )
+            }
+            composable(
+                "group/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                DetailScreen(
+                    "group:${backStack.arguments?.getString("id")}",
+                    { navController.popBackStack() },
+                    onThemeChange,
+                    dark,
+                    darkSetting == null,
+                    dynamicColors,
+                    appViewModel::setDynamicColors
+                )
+            }
             listOf("profile", "privacy", "notifications", "appearance", "about").forEach { detail ->
-                composable(detail) { DetailScreen(detail, { navController.popBackStack() }, appViewModel::setDarkTheme, dark, darkSetting == null, dynamicColors, appViewModel::setDynamicColors) }
+                composable(detail) {
+                    DetailScreen(
+                        detail,
+                        { navController.popBackStack() },
+                        onThemeChange,
+                        dark,
+                        darkSetting == null,
+                        dynamicColors,
+                        appViewModel::setDynamicColors
+                    )
+                }
             }
-            composable("call/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) { backStack -> CallScreen("call:${backStack.arguments?.getString("name")}") { navController.popBackStack() } }
-            composable("video/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) { backStack -> CallScreen("video:${backStack.arguments?.getString("name")}") { navController.popBackStack() } }
+            composable("call/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {
+                CallScreen("call:${it.arguments?.getString("name")}") { navController.popBackStack() }
+            }
+            composable("video/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {
+                CallScreen("video:${it.arguments?.getString("name")}") { navController.popBackStack() }
+            }
         }
     }
 }

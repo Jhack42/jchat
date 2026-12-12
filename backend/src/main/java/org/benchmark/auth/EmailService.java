@@ -1,8 +1,11 @@
 package org.benchmark.auth;
 
-import io.quarkus.mailer.Mail;
-import io.quarkus.mailer.Mailer;
-import jakarta.annotation.PostConstruct;
+import io.vertx.core.Vertx;
+import io.vertx.ext.mail.LoginOption;
+import io.vertx.ext.mail.MailClient;
+import io.vertx.ext.mail.MailConfig;
+import io.vertx.ext.mail.MailMessage;
+import io.vertx.ext.mail.StartTLSOptions;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -10,93 +13,212 @@ import org.jboss.logging.Logger;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @ApplicationScoped
 public class EmailService {
     private static final Logger LOG = Logger.getLogger(EmailService.class);
 
+    public static final class MailConfigurationException extends IllegalStateException {
+        public MailConfigurationException(String message) {
+            super(message);
+        }
+
+        public MailConfigurationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    public static final class MailDeliveryException extends IllegalStateException {
+        private final String diagnostic;
+
+        public MailDeliveryException(String message, String diagnostic, Throwable cause) {
+            super(message, cause);
+            this.diagnostic = diagnostic;
+        }
+
+        public String diagnostic() {
+            return diagnostic;
+        }
+    }
+
     @Inject
-    Mailer mailer;
+    Vertx vertx;
 
-    @ConfigProperty(name = "quarkus.mailer.host")
-    String smtpHost;
-
-    @ConfigProperty(name = "quarkus.mailer.port")
-    int smtpPort;
-
-    @ConfigProperty(name = "quarkus.mailer.username", defaultValue = "")
-    String smtpUsername;
-
-    @ConfigProperty(name = "quarkus.mailer.password", defaultValue = "")
-    String smtpPassword;
-
-    @ConfigProperty(name = "quarkus.mailer.login")
-    String smtpLogin;
-
-    @ConfigProperty(name = "quarkus.mailer.auth-methods", defaultValue = "")
-    String smtpAuthMethods;
-
-    @ConfigProperty(name = "quarkus.mailer.start-tls")
-    String smtpStartTls;
-
-    @ConfigProperty(name = "quarkus.mailer.mock")
-    boolean smtpMock;
-
-    @ConfigProperty(name = "quarkus.mailer.from")
-    String from;
+    @Inject
+    SmtpConfigurationService smtpConfiguration;
 
     @ConfigProperty(name = "auth.frontend-origin")
     String frontendOrigin;
 
-    @PostConstruct
-    void logSmtpConfiguration() {
-        LOG.infof("SMTP config: host=%s port=%d usernameConfigured=%s passwordConfigured=%s "
-                        + "login=%s authMethods=%s startTls=%s mock=%s",
-                smtpHost, smtpPort, configured(smtpUsername), configured(smtpPassword),
-                smtpLogin, smtpAuthMethods, smtpStartTls, smtpMock);
-    }
-
-    public void sendVerification(String email, String username, String token) {
-        String link = primaryFrontendOrigin() + "/email-redirect?type=verify-email&token="
+    public void sendVerification(
+            String email, String username, String token, boolean administrator, String requestFrontendOrigin) {
+        String link = normalizeFrontendOrigin(requestFrontendOrigin) + "/email-redirect?type=verify-email&token="
                 + URLEncoder.encode(token, StandardCharsets.UTF_8);
         String name = escapeHtml(username);
-        String body = "<h2>¡Hola " + name + "!</h2>"
-                + "<p>Gracias por registrarte. Para completar tu registro, verifica tu correo electrónico:</p>"
-                + button(link, "Verificar correo")
-                + "<p>Este enlace expirará en 24 horas. Si no creaste esta cuenta, puedes ignorar este correo.</p>";
-        send("verification", Mail.withHtml(email, "Verifica tu correo electrónico - Luna Market",
-                htmlEmail("Verifica tu correo electrónico", body)).setFrom(from));
+        String greeting = administrator ? "Hola, Admin " : "Hola, ";
+        String administratorNote = administrator
+                ? "<div style=\"margin:24px 0;padding:16px 18px;border:1px solid #c7d2fe;"
+                        + "border-radius:12px;background:#eef2ff;color:#312e81;font-size:14px;line-height:22px\">"
+                        + "<strong>Administrador de JChat</strong><br>"
+                        + "Fuiste la primera persona en registrarte y se te asignó el rol de administrador.</div>"
+                : "";
+        String body = "<p style=\"margin:0 0 18px;font-size:18px;font-weight:700;color:#111827\">"
+                + greeting + name + "</p>"
+                + "<p style=\"margin:0 0 16px;font-size:15px;line-height:25px;color:#475569\">"
+                + "Gracias por unirte a JChat. Confirma tu dirección de correo para activar tu cuenta "
+                + "y empezar a conversar de forma segura.</p>"
+                + administratorNote
+                + button(link, "Verificar mi correo")
+                + "<p style=\"margin:20px 0 0;font-size:13px;line-height:21px;color:#64748b\">"
+                + "Este enlace es válido durante 24 horas. Si no solicitaste esta cuenta, puedes ignorar este mensaje.</p>";
+        send(email, "Verifica tu correo · JChat", htmlEmail("Verificación de cuenta", body));
     }
 
     public void sendPasswordReset(String email, String username, String token, String requestFrontendOrigin) {
         String link = normalizeFrontendOrigin(requestFrontendOrigin) + "/email-redirect?type=reset-password&token="
                 + URLEncoder.encode(token, StandardCharsets.UTF_8);
         String name = escapeHtml(username);
-        String body = "<h2>¡Hola " + name + "!</h2>"
-                + "<p>Recibimos una solicitud para restablecer la contraseña de tu cuenta.</p>"
+        String body = "<p style=\"margin:0 0 18px;font-size:18px;font-weight:700;color:#111827\">"
+                + "Hola, " + name + "</p>"
+                + "<p style=\"margin:0 0 16px;font-size:15px;line-height:25px;color:#475569\">"
+                + "Recibimos una solicitud para restablecer la contraseña de tu cuenta de JChat.</p>"
                 + button(link, "Restablecer contraseña")
-                + "<p><strong>Este enlace expirará en 1 hora.</strong></p>"
-                + "<p>Si no solicitaste restablecer tu contraseña, puedes ignorar este correo.</p>";
-        send("password-reset", Mail.withHtml(email, "Recuperación de contraseña - Luna Market",
-                htmlEmail("Recuperación de contraseña", body)).setFrom(from));
+                + "<p style=\"margin:20px 0 0;font-size:13px;line-height:21px;color:#64748b\">"
+                + "Este enlace es válido durante 1 hora. Si no solicitaste el cambio, puedes ignorar este mensaje.</p>";
+        send(email, "Restablece tu contraseña · JChat", htmlEmail("Recuperación de contraseña", body));
     }
 
-    private void send(String type, Mail mail) {
-        LOG.infof("Sending %s email via SMTP %s:%d (login=%s, authMethods=%s, startTls=%s, mock=%s)",
-                type, smtpHost, smtpPort, smtpLogin, smtpAuthMethods, smtpStartTls, smtpMock);
-        try {
-            mailer.send(mail);
-            LOG.infof("SMTP email sent successfully: type=%s", type);
-        } catch (RuntimeException e) {
-            LOG.error("SMTP email send failed: type=" + type
-                    + ", host=" + smtpHost
-                    + ", port=" + smtpPort
-                    + ", login=" + smtpLogin
-                    + ", authMethods=" + smtpAuthMethods
-                    + ", startTls=" + smtpStartTls
-                    + ", causes=" + causeSummary(e), e);
-            throw e;
+    public boolean sendTest(String email) {
+        String body = "<p>La configuración SMTP de JChat está funcionando correctamente.</p>";
+        return send(email, "Prueba SMTP de JChat", htmlEmail("Correo de prueba", body));
+    }
+
+    private boolean send(String email, String subject, String html) {
+        SmtpConfigurationService.RuntimeSettings settings = smtpConfiguration.getRuntimeSettings();
+        if (settings.mock()) {
+            LOG.info("Skipping SMTP delivery because mock mode is enabled");
+            return false;
         }
+        long deliveryTimeoutSeconds = deliveryTimeoutSeconds(settings.timeoutSeconds());
+        MailConfig mailConfig = new MailConfig()
+                .setHostname(settings.host())
+                .setPort(settings.port())
+                .setStarttls(StartTLSOptions.valueOf(settings.startTls()))
+                .setSsl(settings.tls())
+                .setLogin(LoginOption.valueOf(settings.login()))
+                .setAuthMethods(settings.authMethods())
+                .setConnectTimeout(Math.multiplyExact(settings.timeoutSeconds(), 1000))
+                .setIdleTimeout(Math.multiplyExact(settings.timeoutSeconds(), 1000));
+        if (!settings.username().isBlank()) {
+            mailConfig.setUsername(settings.username());
+        }
+        if (!settings.password().isBlank()) {
+            mailConfig.setPassword(settings.password());
+        }
+
+        MailClient client = MailClient.create(vertx, mailConfig);
+        LOG.infof("Sending email via configured SMTP host=%s port=%d", settings.host(), settings.port());
+        try {
+            client.sendMail(new MailMessage()
+                            .setFrom(settings.from())
+                            .setTo(email)
+                            .setSubject(subject)
+                            .setHtml(html))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(deliveryTimeoutSeconds, TimeUnit.SECONDS);
+            LOG.info("SMTP email sent successfully");
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            String diagnostic = diagnosticSummary(e, settings, email);
+            LOG.error("SMTP email send was interrupted: " + diagnostic, e);
+            throw new MailDeliveryException(
+                    "El envío del correo fue interrumpido.", diagnostic, e);
+        } catch (TimeoutException e) {
+            String diagnostic = timeoutDiagnosticSummary(
+                    e, settings, email, deliveryTimeoutSeconds);
+            LOG.error("SMTP email send timed out: " + diagnostic, e);
+            throw new MailDeliveryException(
+                    "El envío SMTP excedió el tiempo máximo de espera.",
+                    diagnostic,
+                    e);
+        } catch (ExecutionException e) {
+            if (isTimeoutFailure(e)) {
+                String diagnostic = timeoutDiagnosticSummary(
+                        e, settings, email, deliveryTimeoutSeconds);
+                LOG.error("SMTP email send timed out: " + diagnostic, e);
+                throw new MailDeliveryException(
+                        "El envío SMTP excedió el tiempo máximo de espera.",
+                        diagnostic,
+                        e);
+            }
+            String diagnostic = diagnosticSummary(e, settings, email);
+            LOG.error("SMTP email send failed: " + diagnostic, e);
+            throw new MailDeliveryException(
+                    "No se pudo enviar el correo. Revisa la configuración SMTP y vuelve a probar.",
+                    diagnostic,
+                    e);
+        } catch (RuntimeException e) {
+            String diagnostic = diagnosticSummary(e, settings, email);
+            LOG.error("SMTP email send failed: " + diagnostic, e);
+            throw new MailDeliveryException(
+                    "No se pudo enviar el correo. Revisa la configuración SMTP y vuelve a probar.",
+                    diagnostic,
+                    e);
+        } finally {
+            client.close().onFailure(error -> LOG.warn("Unable to close SMTP client", error));
+        }
+    }
+
+    static long deliveryTimeoutSeconds(int configuredTimeoutSeconds) {
+        return Math.min(120L, Math.max(30L, configuredTimeoutSeconds * 4L));
+    }
+
+    static boolean isTimeoutFailure(Throwable exception) {
+        Throwable cause = exception;
+        while (cause != null) {
+            if (cause instanceof TimeoutException
+                    || cause.getClass().getSimpleName().contains("Timeout")) {
+                return true;
+            }
+            if (cause.getCause() == cause) {
+                break;
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+
+    String timeoutDiagnosticSummary(
+            Throwable exception,
+            SmtpConfigurationService.RuntimeSettings settings,
+            String recipient,
+            long deliveryTimeoutSeconds) {
+        return diagnosticSummary(exception, settings, recipient)
+                + "\nLímite total de envío: " + deliveryTimeoutSeconds + " segundos."
+                + "\nServidor: " + settings.host() + ":" + settings.port()
+                + "\nConexión/espera inactiva configurada: " + settings.timeoutSeconds() + " segundos."
+                + "\nSTARTTLS: " + settings.startTls() + "; TLS directo: " + settings.tls()
+                + "; autenticación: " + settings.login() + "."
+                + "\nEtapas posibles: conexión, negociación TLS, autenticación SMTP y entrega del mensaje."
+                + "\nEl cliente SMTP no informó cuál de esas etapas quedó esperando.";
+    }
+
+    String diagnosticSummary(
+            Throwable exception, SmtpConfigurationService.RuntimeSettings settings, String recipient) {
+        String summary = causeSummary(exception);
+        for (String sensitiveValue : new String[]{
+                settings.password(), settings.username(), settings.from(), recipient
+        }) {
+            if (sensitiveValue != null && !sensitiveValue.isBlank()) {
+                summary = summary.replace(sensitiveValue, "[redactado]");
+            }
+        }
+        return summary.length() > 1200 ? summary.substring(0, 1200) : summary;
     }
 
     private String causeSummary(Throwable exception) {
@@ -118,37 +240,58 @@ public class EmailService {
         return summary.toString();
     }
 
-    private boolean configured(String value) {
-        return value != null && !value.isBlank();
-    }
-
     private String htmlEmail(String title, String body) {
-        return "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>" + escapeHtml(title)
-                + "</title><style>body{font-family:Arial,sans-serif;line-height:1.6;color:#333}"
-                + ".container{max-width:600px;margin:0 auto;padding:20px}"
-                + ".header{background:linear-gradient(135deg,#667eea,#764ba2);color:white;padding:30px;text-align:center;border-radius:10px 10px 0 0}"
-                + ".content{background:#f9f9f9;padding:30px;border-radius:0 0 10px 10px}"
-                + ".button{display:inline-block;padding:15px 30px;background:linear-gradient(135deg,#667eea,#764ba2);color:white;text-decoration:none;border-radius:5px;margin:20px 0}"
-                + ".footer{text-align:center;margin-top:20px;color:#666;font-size:12px}</style></head>"
-                + "<body><div class=\"container\"><div class=\"header\"><h1>Luna Market</h1><p>"
-                + escapeHtml(title) + "</p></div><div class=\"content\">" + body
-                + "</div><div class=\"footer\"><p>© 2025 Luna Market. Todos los derechos reservados.</p>"
-                + "</div></div></body></html>";
+        String safeTitle = escapeHtml(title);
+        return "<!doctype html><html lang=\"es\"><head><meta charset=\"UTF-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<title>" + safeTitle + " · JChat</title></head>"
+                + "<body style=\"margin:0;padding:0;background:#f3f5fb;color:#1f2937;"
+                + "font-family:Arial,Helvetica,sans-serif\">"
+                + "<div style=\"display:none;max-height:0;overflow:hidden;opacity:0\">"
+                + safeTitle + " - JChat</div>"
+                + "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" "
+                + "style=\"background:#f3f5fb;padding:36px 12px\"><tr><td align=\"center\">"
+                + "<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\" "
+                + "style=\"width:100%;max-width:600px;border-collapse:separate;border-spacing:0\">"
+                + "<tr><td style=\"padding:24px 32px;background:#171b34;border-radius:18px 18px 0 0\">"
+                + "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\"><tr>"
+                + "<td style=\"width:42px;height:42px;border-radius:12px;background:#5145e5;"
+                + "color:#ffffff;text-align:center;font-size:15px;font-weight:700;vertical-align:middle\">JC</td>"
+                + "<td style=\"padding-left:12px;color:#ffffff;font-size:21px;font-weight:700\">"
+                + "JChat<span style=\"color:#a5b4fc\">.</span>"
+                + "<div style=\"padding-top:3px;color:#cbd5e1;font-size:11px;font-weight:400\">"
+                + "Conversaciones que se sienten cerca</div></td></tr></table></td></tr>"
+                + "<tr><td style=\"padding:34px 32px 32px;background:#ffffff\">"
+                + "<p style=\"margin:0 0 24px;color:#4f46e5;font-size:11px;font-weight:700;"
+                + "letter-spacing:1.8px;text-transform:uppercase\">" + safeTitle + "</p>"
+                + body + "</td></tr>"
+                + "<tr><td style=\"padding:20px 24px;background:#f8fafc;border-top:1px solid #e8ebf3;"
+                + "border-radius:0 0 18px 18px;text-align:center;color:#64748b;font-size:12px;line-height:20px\">"
+                + "Mensaje automático de JChat. Por favor, no respondas a este correo.</td></tr>"
+                + "</table></td></tr></table></body></html>";
     }
 
     private String button(String url, String label) {
-        return "<p style=\"text-align:center\"><a class=\"button\" href=\"" + escapeHtml(url)
-                + "\" rel=\"noopener noreferrer\" target=\"_blank\">" + escapeHtml(label) + "</a></p>"
-                + "<p>Si el botón no funciona, copia este enlace en tu navegador:</p><p>"
-                + escapeHtml(url) + "</p>";
+        String safeUrl = escapeHtml(url);
+        return "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" align=\"center\" "
+                + "style=\"margin:26px auto\"><tr><td align=\"center\" bgcolor=\"#5145e5\" "
+                + "style=\"border-radius:10px\"><a href=\"" + safeUrl
+                + "\" style=\"display:inline-block;padding:15px 24px;border:1px solid #5145e5;"
+                + "border-radius:10px;color:#ffffff;font-size:14px;font-weight:700;line-height:20px;"
+                + "text-decoration:none\" rel=\"noopener noreferrer\" target=\"_blank\">"
+                + escapeHtml(label) + "</a></td></tr></table>"
+                + "<p style=\"margin:0;color:#64748b;font-size:12px;line-height:20px\">"
+                + "Si el botón no funciona, copia este enlace en tu navegador:</p>"
+                + "<p style=\"margin:8px 0 0;word-break:break-all;color:#4f46e5;font-size:12px;line-height:20px\">"
+                + "<a href=\"" + safeUrl + "\" style=\"color:#4f46e5;text-decoration:underline\">"
+                + safeUrl + "</a></p>";
     }
 
     private String normalizeFrontendOrigin(String origin) {
-        return origin.trim().replaceAll("/+$", "");
-    }
-
-    private String primaryFrontendOrigin() {
-        return normalizeFrontendOrigin(frontendOrigin.split(",", 2)[0]);
+        String resolved = origin == null || origin.isBlank()
+                ? frontendOrigin.split(",", 2)[0]
+                : origin;
+        return resolved.trim().replaceAll("/+$", "");
     }
 
     private String escapeHtml(String value) {

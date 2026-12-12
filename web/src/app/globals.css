@@ -1,26 +1,172 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
+/* Light theme (default) */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+	color-scheme: light;
+	--background: #ffffff;
+	--foreground: #0f0f0f;
+	--surface: #f9f9f9;
+	--surface-hover: #e5e5e5;
+	--border: #e0e0e0;
+	--text-secondary: #606060;
+	--yt-red: #ff0000;
+	--yt-blue: #065fd4;
+	--chip-bg: #f2f2f2;
+	--chip-active-bg: #0f0f0f;
+	--chip-active-text: #ffffff;
+	
+	/* Studio colors (light theme) */
+	--studio-bg: #f5f5f5;
+	--studio-card: #ffffff;
+	--studio-input: #f0f0f0;
+}
+
+/* Dark theme */
+.dark {
+	color-scheme: dark;
+	--background: #0f0f0f;
+	--foreground: #f1f1f1;
+	--surface: #121212;
+	--surface-hover: #272727;
+	--border: #303030;
+	--text-secondary: #aaaaaa;
+	--yt-red: #ff0000;
+	--yt-blue: #3ea6ff;
+	--chip-bg: #272727;
+	--chip-active-bg: #f1f1f1;
+	--chip-active-text: #0f0f0f;
+	
+	/* Studio colors (dark theme) */
+	--studio-bg: #0f0f0f;
+	--studio-card: #272727;
+	--studio-input: #1f1f1f;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+	--color-background: var(--background);
+	--color-foreground: var(--foreground);
+	--color-surface: var(--surface);
+	--color-surface-hover: var(--surface-hover);
+	--color-border: var(--border);
+	--color-text-secondary: var(--text-secondary);
+	--color-yt-red: var(--yt-red);
+	--color-yt-blue: var(--yt-blue);
+	--color-chip-bg: var(--chip-bg);
+	--color-chip-active-bg: var(--chip-active-bg);
+	--color-chip-active-text: var(--chip-active-text);
+	--color-studio-bg: var(--studio-bg);
+	--color-studio-card: var(--studio-card);
+	--color-studio-input: var(--studio-input);
+	--font-sans: var(--font-geist-sans);
+	--font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+	scrollbar-width: thin;
+	scrollbar-color: #606060 transparent;
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@layer base {
+	body {
+		background: var(--background);
+		color: var(--foreground);
+		font-family: 'Roboto', Arial, Helvetica, sans-serif;
+		overflow-x: hidden;
+	}
+}
+
+::view-transition-old(root) {
+	animation: none;
+	opacity: 0;
+}
+
+::view-transition-new(root) {
+	animation: none;
+	mix-blend-mode: normal;
+}
+
+::view-transition-group(watch-video-player) {
+	animation-duration: 550ms;
+	animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-group(watch-recommendation-player) {
+	animation-duration: 550ms;
+	animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-group(shorts-player) {
+	animation-duration: 550ms;
+	animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(watch-video-player),
+::view-transition-new(watch-video-player) {
+	height: 100%;
+	width: 100%;
+	object-fit: cover;
+}
+
+::view-transition-old(watch-recommendation-player),
+::view-transition-new(watch-recommendation-player) {
+	height: 100%;
+	width: 100%;
+	object-fit: cover;
+}
+
+::view-transition-old(shorts-player),
+::view-transition-new(shorts-player) {
+	height: 100%;
+	width: 100%;
+	object-fit: cover;
+}
+
+::view-transition-group(demo-watch-player) {
+	animation-duration: 650ms;
+	animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(demo-watch-player),
+::view-transition-new(demo-watch-player) {
+	height: 100%;
+	width: 100%;
+	object-fit: cover;
+}
+
+::view-transition-old(floating-video-player) {
+	animation: floating-player-exit 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes floating-player-exit {
+	to {
+		opacity: 0;
+		transform: scale(0.88);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	::view-transition-group(watch-video-player),
+	::view-transition-group(watch-recommendation-player),
+	::view-transition-group(shorts-player),
+	::view-transition-group(demo-watch-player),
+	::view-transition-old(floating-video-player) {
+		animation-duration: 1ms;
+	}
+}
+
+@layer base {
+	a {
+		color: inherit;
+		text-decoration: none;
+	}
+}
+
+/* Hide scrollbar for category chips */
+.hide-scrollbar::-webkit-scrollbar {
+	display: none;
+}
+.hide-scrollbar {
+	-ms-overflow-style: none;
+	scrollbar-width: none;
 }

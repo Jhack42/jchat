@@ -13,12 +13,17 @@ El gateway Rust solo acepta el JWT de Realtime firmado por Quarkus con RS256.
   LF final. No normalizar Unicode ni alterar los valores codificados.
 - La clave privada de identidad y las claves privadas de dispositivos nunca se
   envían al servidor.
+- `identidad_id` y `dispositivo_id` son identificadores locales de cada
+  servidor. La referencia global es
+  `jchat:identity:v1:ed25519-sha256:<Base64URL sin padding de SHA-256(clave pública raw)>`.
+  Cada instancia calcula la huella; no confía en un valor enviado por el cliente.
 
 ## Bootstrap de identidad y primer dispositivo
 
 1. Con una sesión de cuenta verificada, pedir
    `POST /api/identities/bootstrap-challenges`. La respuesta contiene
-   `challengeId`, `identityId`, `nonce` (32 bytes) y `expiresAt`.
+   `challengeId`, `identityId` (UUID local reservado), `nonce` (32 bytes) y
+   `expiresAt`. El UUID no es la referencia global.
 2. El cliente genera localmente la clave Ed25519 de identidad y la clave de
    firma del dispositivo; ambas claves públicas son Base64URL sin padding.
 3. Las dos claves privadas firman exactamente estas líneas:
@@ -38,7 +43,15 @@ El gateway Rust solo acepta el JWT de Realtime firmado por Quarkus con RS256.
    `identityPublicKey`, `identityProof`, `deviceSigningPublicKey`,
    `deviceProof` y opcionalmente `deviceEncryptionPublicKey`, además de los
    metadatos de nombre/tipo. El desafío es de un solo uso. El primer dispositivo
-   queda `ACTIVE` solo tras validar ambas firmas.
+   queda `ACTIVE` solo tras validar ambas firmas. La respuesta debe incluir el
+   `identityRef` calculado en el servidor junto con los IDs locales; la versión
+   actual aún debe añadir ese campo.
+
+Para registrar la misma identidad en otra instancia, el cliente repite el
+desafío y el alta contra esa instancia con la misma clave pública/privada de
+identidad. El segundo servidor crea su propio UUID y vínculo de cuenta. El
+usuario debe autenticarse localmente en cada servidor y demostrar posesión de
+la clave privada. El mismo correo o un UUID de otra base no demuestra identidad.
 
 ## Alta y aprobación de dispositivos posteriores
 
@@ -80,15 +93,20 @@ Obtener un token con la sesión autenticada de la cuenta llamando a
 `accessToken`, `tokenType` y `expiresAt`.
 
 El JWT dura 300 segundos y lleva `alg=RS256`, `kid=realtime-rsa-1` (configurable),
-`iss=quarkus-java-native` (configurable), `aud=jchat-realtime`, `sub` igual al
-UUID de identidad, `device_id`, `groups`, `permissions` (`realtime:connect` y
-`realtime:send`), `typ=access`, `iat`, `exp` y `jti`.
+`iss` único por instancia (recomendado: su `canonicalOrigin`), `aud=jchat-realtime`,
+`sub` igual al UUID local de identidad, `identity_ref` con la referencia global,
+`device_id` local, `groups`, `permissions` (`realtime:connect` y
+`realtime:send`), `typ=access`, `iat`, `exp` y `jti`. El `iss` genérico
+`quarkus-java-native` no debe reutilizarse en despliegues federados.
+La implementación actual todavía debe añadir `identity_ref` a la emisión del
+token y configurar un emisor único por instancia.
 
-Quarkus publica la clave pública en `/.well-known/jwks.json`; la configuración
-actual también requiere el PEM público X.509 y el PEM privado PKCS#8 mediante
-`REALTIME_JWT_PUBLIC_KEY_PATH` y `REALTIME_JWT_PRIVATE_KEY_PATH`. RSA debe ser
-de 2048 bits o más. El privado debe permanecer fuera del repositorio y no debe
-montarse en el gateway Rust.
+Quarkus publica la clave pública en `/.well-known/jwks.json`; para emitir estos
+tokens se requieren el PEM público X.509 y el PEM privado PKCS#8 mediante
+`REALTIME_JWT_PUBLIC_KEY_PATH` y `REALTIME_JWT_PRIVATE_KEY_PATH`. En desarrollo,
+si no se configuran ambas rutas, la aplicación puede iniciar pero no emitir
+tokens realtime. RSA debe ser de 2048 bits o más. El privado debe permanecer
+fuera del repositorio y no debe montarse en el gateway Rust.
 
 El cliente abre `/ws` con `Authorization: Bearer <accessToken>` y el
 subprotocolo `jchat.v1`. En navegadores sin soporte de headers, se permite
@@ -107,3 +125,6 @@ existen `public."user"` y `auth_sessions`. No crea identidades para cuentas
 existentes; cada cuenta debe completar el bootstrap con una clave generada en
 su cliente. El gateway solo acepta el JWT dedicado con audiencia
 `jchat-realtime`, no los tokens de transición de login.
+
+El descubrimiento firmado, la rotación de claves y las alianzas bilaterales se
+definen en [`protocolo-identidad-portable-y-descubrimiento.md`](./protocolo-identidad-portable-y-descubrimiento.md).

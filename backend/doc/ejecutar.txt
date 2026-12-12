@@ -1,0 +1,32 @@
+Desarrollo	./gradlew quarkusDev
+Desarrollo (script)	bash ./run-with-env.sh
+Compilar JVM	./gradlew build
+Compilar sin tests	./gradlew build -x test
+Ejecutar producción JVM	java -jar build/quarkus-app/quarkus-run.jar
+Compilar Native	./gradlew build -Dquarkus.native.enabled=true
+Compilar Native con Docker	./gradlew build -Dquarkus.native.enabled=true -Dquarkus.native.container-build=true
+Limpiar compilaciones	./gradlew clean
+
+El archivo de log se escribe en `logs/quarkus.log`, relativo a la carpeta
+del proyecto. Ejecuta los comandos desde `quarkus-java-native` o usa el
+script para que Quarkus arranque desde esa carpeta. Puedes seguir el log con
+`tail -f logs/quarkus.log`.
+
+El correo SMTP se configura desde el panel web, en Dashboard → Configuración.
+Antes, aplica `doc/migracion_configuracion_smtp.sql` si la base de datos ya
+existía. En desarrollo, si `SMTP_CONFIG_ENCRYPTION_KEY` no está definida,
+Quarkus genera y reutiliza una clave en
+`~/.config/quarkus-java-native/smtp-encryption.key`. Conserva y respalda ese
+archivo: es necesario para descifrar la contraseña SMTP guardada en PostgreSQL.
+En producción, define `SMTP_CONFIG_ENCRYPTION_KEY` con una clave Base64 de 32
+bytes (por ejemplo, `openssl rand -base64 32`), mantenla fuera del repositorio y
+usa la misma clave en todas las instancias del backend. No la cambies mientras
+haya credenciales SMTP cifradas.
+
+El primer usuario registrado será administrador y podrá ingresar sin verificar
+el correo. Desde el módulo puede guardar SMTP, enviar un mensaje de prueba a su
+propia cuenta y habilitar la verificación para los registros siguientes. El
+backend continúa escuchando en el puerto 9016. El acceso web comienza en el
+registro hasta que se cree ese primer usuario; el login por contraseña aparece
+después. El acceso por QR permanece deshabilitado hasta definir
+`AUTH_QR_LOGIN_ENABLED=true` cuando la configuración inicial esté completa.

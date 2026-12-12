@@ -1,36 +1,70 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# JChat Web
 
-## Getting Started
+Interfaz web de JChat construida con Next.js App Router, TypeScript y Tailwind
+CSS.
 
-First, run the development server:
+## Desarrollo
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+Configura la URL del backend en `web/.env`:
+
+```env
+BACKEND_API_URL=http://192.168.1.43:9016
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+La variable se usa desde el servidor Next.js y no se expone al navegador.
+El Route Handler `/api/auth/login` reenvía las credenciales a
+`/api/auth/login` del backend y conserva la cookie HttpOnly de sesión.
+El registro se envía desde `/register` a `/api/auth/register`; la asignación del
+rol inicial se decide en Quarkus. Los mensajes de autenticación usan Sileo.
+La respuesta del registro incluye `message`, `notificationTitle`, `accountStatus`,
+`emailSent` y `emailStatus` (`sent`, `failed` o `unknown`); la notificación
+muestra el título y el mensaje devueltos por el backend. `unknown` significa
+que SMTP no confirmó la aceptación y el correo podría haberse entregado.
+Desde el diálogo de verificación se puede solicitar que el correo se envíe
+varias veces. Cada reenvío genera un token nuevo, por lo que solo el enlace
+más reciente seguirá vigente.
+Los iconos de la interfaz se implementan con `lucide-react`. El indicador del
+login consulta `/api/auth/check` mediante `/api/status` cada 30 segundos y
+muestra el estado de conexión sin requerir una sesión. El inicio de sesión
+muestra primero un QR temporal; el acceso por correo y contraseña sigue
+disponible como alternativa. El QR se aprueba únicamente desde una sesión
+autenticada de la app móvil de JChat y se intercambia por una cookie HttpOnly
+de un solo uso. La cookie temporal de consulta permanece HttpOnly y dura dos
+minutos.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Ejecuta el servidor de desarrollo desde esta carpeta:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+pnpm dev
+```
 
-## Learn More
+La aplicación estará disponible en `http://localhost:3000` (o en el puerto
+3000 de la IP `192.168.1.43` de esta computadora). Next.js permite ese host
+para los recursos y WebSocket de HMR en desarrollo. Limita el servidor a una
+red de confianza; no lo expongas a Internet.
 
-To learn more about Next.js, take a look at the following resources:
+## Rutas
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+El App Router convierte cada carpeta que contiene `page.tsx` en una ruta:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- `src/app/page.tsx` → `/`
+- `src/app/login/page.tsx` → `/login`
+- `src/app/register/page.tsx` → `/register`
+- `src/app/dashboard/messages/page.tsx` → `/dashboard/messages`
+- `src/app/dashboard/contacts/page.tsx` → `/dashboard/contacts`
+- `src/app/dashboard/files/page.tsx` → `/dashboard/files`
+- `src/app/dashboard/settings/page.tsx` → `/dashboard/settings`
+- `src/app/admin/settings/backup/page.tsx` → `/admin/settings/backup`
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Los archivos `route.ts` definen endpoints HTTP, no páginas. Por ejemplo,
+`src/app/api/auth/login/route.ts` implementa `/api/auth/login` y
+`src/app/api/auth/register/route.ts` implementa `/api/auth/register`.
+La página `/` es el inicio privado de JChat: valida la sesión con el backend y
+redirige a `/login` cuando no existe o ya no es válida. Tras iniciar sesión se
+abre `/`. El shell compartido de `src/components/layout` reúne la barra
+superior, navegación lateral y contenido; cada módulo vive en su propia ruta
+bajo `/dashboard` y hereda la misma protección de sesión.
+`src/app/api/auth/resend-verification/route.ts` implementa el reenvío del
+correo mediante `POST /api/auth/resend-verification` del backend.
+Las rutas `src/app/api/auth/qr/*` actúan como proxy del flujo QR y no exponen
+el secreto de consulta del navegador al JavaScript del cliente.

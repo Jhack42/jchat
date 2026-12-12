@@ -8,6 +8,8 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
+import org.benchmark.auth.SmtpConfigurationService;
+import org.benchmark.auth.GoogleOAuthConfigurationService;
 
 import javax.sql.DataSource;
 import java.net.InetSocketAddress;
@@ -34,17 +36,11 @@ public class ConnectionHealthResource {
     @Inject
     DataSource dataSource;
 
-    @ConfigProperty(name = "quarkus.mailer.host")
-    String mailHost;
+    @Inject
+    SmtpConfigurationService smtpConfiguration;
 
-    @ConfigProperty(name = "quarkus.mailer.port")
-    int mailPort;
-
-    @ConfigProperty(name = "auth.google.client-id")
-    String googleClientId;
-
-    @ConfigProperty(name = "auth.google.client-secret")
-    String googleClientSecret;
+    @Inject
+    GoogleOAuthConfigurationService googleOAuthConfiguration;
 
     @ConfigProperty(name = "minio.endpoint")
     String minioEndpoint;
@@ -74,9 +70,12 @@ public class ConnectionHealthResource {
         Map<String, Object> statistics = new LinkedHashMap<>();
 
         checks.add(databaseCheck(statistics));
-        checks.add(tcpCheck("SMTP", mailHost, mailPort, "Conexión al servidor de correo"));
+        SmtpConfigurationService.SettingsView smtp = smtpConfiguration.getSettings();
+        checks.add(smtp.mock()
+                ? check("SMTP", "configured", "Modo de prueba activado", 0)
+                : tcpCheck("SMTP", smtp.host(), smtp.port(), "Conexión al servidor de correo"));
         checks.add(configuredCheck("Google OAuth",
-                configured(googleClientId) && configured(googleClientSecret),
+                googleOAuthConfiguration.getSettings().enabled(),
                 "Credenciales configuradas; la autenticación no se prueba desde este panel"));
         checks.add(httpCheck("MinIO", appendPath(minioEndpoint, "/minio/health/live")));
         checks.add(httpCheck("Microservicio Python", pythonBaseUrl));
@@ -203,10 +202,6 @@ public class ConnectionHealthResource {
         check.put("message", message);
         check.put("latencyMs", latencyMs);
         return check;
-    }
-
-    private boolean configured(String value) {
-        return value != null && !value.isBlank() && !"not-configured".equals(value);
     }
 
     private String appendPath(String baseUrl, String path) {

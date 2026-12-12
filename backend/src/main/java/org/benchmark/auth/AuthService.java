@@ -10,15 +10,20 @@ import org.benchmark.identity.UserIdentityLink;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @ApplicationScoped
 public class AuthService {
     private static final int MAX_FAILED_ATTEMPTS = 5;
+    private static final long ACCOUNT_REGISTRATION_LOCK_ID = 0x4A43484154L;
     private static final Duration WEB_TOKEN_TTL = Duration.ofDays(7);
     private static final Duration MOBILE_TOKEN_TTL = Duration.ofDays(7);
     private static final Duration MOBILE_GOOGLE_TOKEN_TTL = Duration.ofDays(30);
@@ -29,7 +34,20 @@ public class AuthService {
     @Inject
     AuthTokenService tokenService;
 
+    @Inject
+    SmtpConfigurationService smtpConfiguration;
+
     public record LoginResult(UserAccount user, List<String> roles, String token) {
+    }
+
+    public record AdministratorUser(
+            long id,
+            String nombre,
+            String correo,
+            boolean correoVerificado,
+            boolean esAdministrador,
+            boolean puedeBorrar,
+            boolean puedeCambiarRol) {
     }
 
     private record AuthenticatedUser(UserAccount user, List<String> roles) {
@@ -46,14 +64,15 @@ public class AuthService {
         AuthenticatedUser authenticated = authenticateCredentials(email, password);
         return new LoginResult(authenticated.user(), authenticated.roles(),
                 createSession(authenticated.user(), authenticated.roles(),
-                        mobile ? MOBILE_TOKEN_TTL : WEB_TOKEN_TTL));
+                        mobile ? MOBILE_TOKEN_TTL : WEB_TOKEN_TTL,
+                        mobile ? "MOBILE" : "WEB"));
     }
 
     @Transactional
     public LoginResult loginWeb(String email, String password) {
         AuthenticatedUser authenticated = authenticateCredentials(email, password);
         return new LoginResult(authenticated.user(), authenticated.roles(),
-                createWebSession(authenticated.user()));
+                createSession(authenticated.user(), authenticated.roles(), WEB_TOKEN_TTL, "WEB"));
     }
 
     private AuthenticatedUser authenticateCredentials(String email, String password) {
@@ -85,10 +104,13 @@ public class AuthService {
         if (user.blocked) {
             throw new AuthException(403, "Cuenta bloqueada por múltiples intentos fallidos. Contacta al administrador.");
         }
-        if (!user.emailVerified) {
+        if (!user.emailVerified && smtpConfiguration.isEmailVerificationEnabled()) {
             throw new AuthException(403, "Por favor verifica tu correo electrónico antes de iniciar sesión", user);
         }
 
+        if (!user.emailVerified) {
+            user.emailVerified = true;
+        }
         user.failedAttempts = 0;
         user.lastAccessAt = LocalDateTime.now();
         entityManager.merge(user);
@@ -103,10 +125,11 @@ public class AuthService {
         if (!errors.isEmpty()) {
             return new RegistrationResult(false, "Datos de registro inválidos", errors, null);
         }
+        lockAccountRegistration();
         String normalizedEmail = email.trim().toLowerCase();
         UserAccount existing = findByEmail(normalizedEmail);
         if (existing != null) {
-            if (existing.emailVerified) {
+            if (existing.emailVerified || !smtpConfiguration.isEmailVerificationEnabled()) {
                 return new RegistrationResult(false, "El correo electrónico ya está registrado",
                         Map.of("email", "Este correo ya está en uso"), null);
             }
@@ -121,28 +144,38 @@ public class AuthService {
                     Map.of("username", "Este nombre de usuario ya está en uso"), null);
         }
 
+        boolean firstUser = ((Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM public.\"user\"")
+                .getSingleResult()).longValue() == 0;
+        boolean verificationRequired = smtpConfiguration.isEmailVerificationEnabled() && !firstUser;
         UserAccount user = new UserAccount();
         user.username = username.trim();
         user.email = normalizedEmail;
         user.passwordHash = BCrypt.hashpw(password, BCrypt.gensalt(12));
-        user.emailVerified = false;
+        user.emailVerified = !verificationRequired;
         user.enabled = true;
         user.blocked = false;
         user.failedAttempts = 0;
-        user.verificationToken = UUID.randomUUID().toString();
-        user.verificationExpiresAt = LocalDateTime.now().plusHours(24);
+        user.verificationToken = verificationRequired ? UUID.randomUUID().toString() : null;
+        user.verificationExpiresAt = verificationRequired ? LocalDateTime.now().plusHours(24) : null;
         user.createdAt = LocalDateTime.now();
         user.updatedAt = LocalDateTime.now();
         user.createdBy = "SYSTEM";
         entityManager.persist(user);
         entityManager.flush();
 
-        boolean firstUser = ((Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM public.\"user\"")
-                .getSingleResult()).longValue() == 1;
         assignRole(user.id, firstUser ? "ROLE_ADMIN" : "ROLE_USER");
         linkProvider(user.id, "LOCAL", null);
-        return new RegistrationResult(true, "Registro exitoso. Por favor verifica tu correo electrónico.",
+        return new RegistrationResult(true,
+                verificationRequired
+                        ? "Registro exitoso. Por favor verifica tu correo electrónico."
+                        : "Registro exitoso. Ya puedes iniciar sesión.",
                 Map.of(), user.verificationToken);
+    }
+
+    @Transactional
+    public boolean isInitialRegistrationOpen() {
+        return ((Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM public.\"user\"")
+                .getSingleResult()).longValue() == 0;
     }
 
     @Transactional
@@ -161,6 +194,9 @@ public class AuthService {
 
     @Transactional
     public String resendVerification(String email) {
+        if (!smtpConfiguration.isEmailVerificationEnabled()) {
+            throw new AuthException(403, "La verificación por correo está desactivada.");
+        }
         if (email == null || email.isBlank()) {
             throw new AuthException(400, "Email requerido");
         }
@@ -262,25 +298,33 @@ public class AuthService {
             user = findByEmail(email);
         }
         if (user == null) {
-            user = new UserAccount();
-            user.username = availableUsername(email);
-            user.email = email;
-            user.emailVerified = true;
-            user.enabled = true;
-            user.blocked = false;
-            user.failedAttempts = 0;
-            user.createdAt = LocalDateTime.now();
-            user.updatedAt = LocalDateTime.now();
-            user.createdBy = "GOOGLE_OAUTH2";
-            user.firstName = stringClaim(googleClaims, "given_name");
-            user.lastName = stringClaim(googleClaims, "family_name");
-            user.picture = stringClaim(googleClaims, "picture");
-            entityManager.persist(user);
-            entityManager.flush();
-            long totalUsers = ((Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM public.\"user\"")
-                    .getSingleResult()).longValue();
-            assignRole(user.id, totalUsers == 1 ? "ROLE_ADMIN" : "ROLE_USER");
-        } else {
+            lockAccountRegistration();
+            user = findGoogleUser(googleId);
+            if (user == null) {
+                user = findByEmail(email);
+            }
+            if (user == null) {
+                user = new UserAccount();
+                user.username = availableUsername(email);
+                user.email = email;
+                user.emailVerified = true;
+                user.enabled = true;
+                user.blocked = false;
+                user.failedAttempts = 0;
+                user.createdAt = LocalDateTime.now();
+                user.updatedAt = LocalDateTime.now();
+                user.createdBy = "GOOGLE_OAUTH2";
+                user.firstName = stringClaim(googleClaims, "given_name");
+                user.lastName = stringClaim(googleClaims, "family_name");
+                user.picture = stringClaim(googleClaims, "picture");
+                entityManager.persist(user);
+                entityManager.flush();
+                long totalUsers = ((Number) entityManager.createNativeQuery("SELECT COUNT(*) FROM public.\"user\"")
+                        .getSingleResult()).longValue();
+                assignRole(user.id, totalUsers == 1 ? "ROLE_ADMIN" : "ROLE_USER");
+            }
+        }
+        if (user != null) {
             if (!user.enabled || user.blocked) {
                 throw new AuthException(403, user.blocked ? "Cuenta bloqueada" : "Cuenta deshabilitada");
             }
@@ -303,21 +347,83 @@ public class AuthService {
         return user;
     }
 
+    private void lockAccountRegistration() {
+        entityManager.createNativeQuery("SELECT pg_advisory_xact_lock(:lockId)")
+                .setParameter("lockId", ACCOUNT_REGISTRATION_LOCK_ID)
+                .getSingleResult();
+    }
+
     @Transactional
     public String createSession(UserAccount user) {
-        return createSession(user, rolesFor(user.id), WEB_TOKEN_TTL);
+        return createSession(user, rolesFor(user.id), WEB_TOKEN_TTL, "WEB");
     }
 
     @Transactional
     public String createMobileSession(UserAccount user) {
-        return createSession(user, rolesFor(user.id), MOBILE_GOOGLE_TOKEN_TTL);
+        return createSession(user, rolesFor(user.id), MOBILE_GOOGLE_TOKEN_TTL, "MOBILE");
+    }
+
+    @Transactional
+    public String createQrWebSession(UserAccount user, String deviceName) {
+        return createSession(user, rolesFor(user.id), WEB_TOKEN_TTL, "WEB", deviceName);
+    }
+
+    @Transactional
+    public boolean isMobileSession(String token) {
+        Optional<Map<String, Object>> claims = tokenService.verify(token);
+        if (claims.isEmpty() || !"MOBILE".equals(claims.get().get("client_type"))) {
+            return false;
+        }
+        Object jti = claims.get().get("jti");
+        if (!(jti instanceof String sessionId)) {
+            return false;
+        }
+        AuthSession session = entityManager.find(AuthSession.class, sessionId);
+        return session != null && !session.revoked && "MOBILE".equals(session.deviceType)
+                && session.expiresAt.isAfter(LocalDateTime.now());
+    }
+
+    @Transactional
+    public List<Map<String, Object>> linkedDevices(String token) {
+        UserAccount user = currentUser(token)
+                .orElseThrow(() -> new AuthException(401, "Autenticación requerida"));
+        String currentSessionId = tokenService.verify(token)
+                .map(claims -> claims.get("jti") instanceof String value ? value : null)
+                .orElse(null);
+        List<AuthSession> sessions = entityManager.createQuery(
+                        "FROM AuthSession s WHERE s.userId = :userId AND s.revoked = false "
+                                + "AND s.expiresAt > :now ORDER BY s.createdAt DESC",
+                        AuthSession.class)
+                .setParameter("userId", user.id)
+                .setParameter("now", LocalDateTime.now())
+                .getResultList();
+        return sessions.stream().map(session -> Map.<String, Object>of(
+                "sessionId", session.id,
+                "deviceName", session.deviceName == null
+                        ? ("MOBILE".equals(session.deviceType) ? "Dispositivo móvil" : "Navegador web")
+                        : session.deviceName,
+                "deviceType", session.deviceType == null ? "UNKNOWN" : session.deviceType,
+                "createdAt", session.createdAt.toString(),
+                "current", session.id.equals(currentSessionId))).toList();
+    }
+
+    @Transactional
+    public void revokeLinkedDevice(String token, String sessionId) {
+        UserAccount user = currentUser(token)
+                .orElseThrow(() -> new AuthException(401, "Autenticación requerida"));
+        AuthSession session = entityManager.find(AuthSession.class, sessionId);
+        if (session == null || !session.userId.equals(user.id)) {
+            throw new AuthException(404, "Dispositivo vinculado no encontrado");
+        }
+        session.revoked = true;
+        entityManager.merge(session);
     }
 
     @Transactional
     public Optional<UserAccount> currentUser(String token) {
         Optional<Map<String, Object>> verified = tokenService.verify(token);
         if (verified.isEmpty()) {
-            return currentUserFromWebSession(token);
+            return Optional.empty();
         }
         Map<String, Object> claims = verified.get();
         if (!"access".equals(claims.get("typ")) || !(claims.get("sub") instanceof String subject)
@@ -365,11 +471,6 @@ public class AuthService {
     public void revoke(String token) {
         Optional<Map<String, Object>> verified = tokenService.verify(token);
         if (verified.isEmpty()) {
-            if (token != null && !token.isBlank()) {
-                entityManager.createNativeQuery("DELETE FROM spring_session WHERE session_id = :sessionId")
-                        .setParameter("sessionId", token)
-                        .executeUpdate();
-            }
             return;
         }
         verified.ifPresent(claims -> {
@@ -382,69 +483,6 @@ public class AuthService {
                 }
             }
         });
-    }
-
-    private Optional<UserAccount> currentUserFromWebSession(String sessionId) {
-        if (sessionId == null || sessionId.isBlank()) {
-            return Optional.empty();
-        }
-        long now = System.currentTimeMillis();
-        List<?> principalNames = entityManager.createNativeQuery("""
-                        SELECT principal_name
-                        FROM spring_session
-                        WHERE session_id = :sessionId AND expiry_time > :now
-                        """)
-                .setParameter("sessionId", sessionId)
-                .setParameter("now", now)
-                .getResultList();
-        if (principalNames.isEmpty() || principalNames.get(0) == null) {
-            return Optional.empty();
-        }
-        entityManager.createNativeQuery("""
-                        UPDATE spring_session
-                        SET last_access_time = :now,
-                            expiry_time = :now + (max_inactive_interval * 1000)
-                        WHERE session_id = :sessionId AND expiry_time > :now
-                        """)
-                .setParameter("now", now)
-                .setParameter("sessionId", sessionId)
-                .executeUpdate();
-
-        long userId;
-        try {
-            userId = Long.parseLong(principalNames.get(0).toString().trim());
-        } catch (NumberFormatException e) {
-            return Optional.empty();
-        }
-        UserAccount user = entityManager.find(UserAccount.class, userId);
-        if (user == null || !user.enabled || user.blocked) {
-            return Optional.empty();
-        }
-        return Optional.of(user);
-    }
-
-    private String createWebSession(UserAccount user) {
-        long now = System.currentTimeMillis();
-        int maxInactiveInterval = (int) WEB_TOKEN_TTL.toSeconds();
-        String primaryId = UUID.randomUUID().toString();
-        String sessionId = UUID.randomUUID().toString();
-        entityManager.createNativeQuery("""
-                        INSERT INTO spring_session (
-                            primary_id, session_id, creation_time, last_access_time,
-                            max_inactive_interval, expiry_time, principal_name
-                        ) VALUES (
-                            :primaryId, :sessionId, :now, :now,
-                            :maxInactiveInterval, :expiryTime, :principalName
-                        )
-                        """)
-                .setParameter("primaryId", primaryId)
-                .setParameter("sessionId", sessionId)
-                .setParameter("now", now)
-                .setParameter("maxInactiveInterval", maxInactiveInterval)
-                .setParameter("expiryTime", now + maxInactiveInterval * 1000L)
-                .setParameter("principalName", user.id.toString())
-                .executeUpdate();
-        return sessionId;
     }
 
     @Transactional
@@ -460,6 +498,131 @@ public class AuthService {
     @Transactional
     public List<String> rolesFor(long userId) {
         return roleNamesFor(userId, false);
+    }
+
+    @Transactional
+    public boolean isAdministrator(long userId) {
+        return rolesFor(userId).contains("ROLE_ADMIN");
+    }
+
+    @Transactional
+    public List<AdministratorUser> administratorUsers(long currentAdministratorId) {
+        Set<Long> administratorIds = administratorIds();
+        return entityManager.createQuery(
+                        "FROM UserAccount u ORDER BY u.createdAt DESC, u.id DESC",
+                        UserAccount.class)
+                .getResultList()
+                .stream()
+                .map(user -> {
+                    String name = Stream.of(user.firstName, user.lastName)
+                            .filter(value -> value != null && !value.isBlank())
+                            .map(String::trim)
+                            .collect(Collectors.joining(" "));
+                    if (name.isBlank()) {
+                        name = user.username;
+                    }
+                    boolean canDelete = !user.id.equals(currentAdministratorId)
+                            && (!administratorIds.contains(user.id) || administratorIds.size() > 1);
+                    return new AdministratorUser(
+                            user.id,
+                            name,
+                            user.email,
+                            user.emailVerified,
+                            administratorIds.contains(user.id),
+                            canDelete,
+                            !user.id.equals(currentAdministratorId));
+                })
+                .toList();
+    }
+
+    @Transactional
+    public boolean deleteRegisteredUser(long currentAdministratorId, long targetUserId) {
+        entityManager.createNativeQuery("SELECT pg_advisory_xact_lock(:lockId)")
+                .setParameter("lockId", ACCOUNT_REGISTRATION_LOCK_ID)
+                .getSingleResult();
+
+        UserAccount target = entityManager.find(UserAccount.class, targetUserId);
+        if (target == null) {
+            return false;
+        }
+        if (target.id.equals(currentAdministratorId)) {
+            throw new AuthException(409, "No puedes borrar tu propia cuenta de administrador.");
+        }
+
+        Set<Long> administratorIds = administratorIds();
+        if (administratorIds.contains(target.id) && administratorIds.size() <= 1) {
+            throw new AuthException(409, "No puedes borrar al único administrador.");
+        }
+
+        UserIdentityLink identityLink = entityManager.find(UserIdentityLink.class, targetUserId);
+        UUID identityId = identityLink == null ? null : identityLink.identityId;
+        entityManager.remove(target);
+        entityManager.flush();
+        if (identityId != null) {
+            entityManager.createNativeQuery("DELETE FROM identidades WHERE identidad_id = :identityId")
+                    .setParameter("identityId", identityId)
+                    .executeUpdate();
+        }
+        return true;
+    }
+
+    @Transactional
+    public boolean changeRegisteredUserRole(
+            long currentAdministratorId,
+            long targetUserId,
+            String targetRole) {
+        entityManager.createNativeQuery("SELECT pg_advisory_xact_lock(:lockId)")
+                .setParameter("lockId", ACCOUNT_REGISTRATION_LOCK_ID)
+                .getSingleResult();
+        if (!isAdministrator(currentAdministratorId)) {
+            throw new AuthException(403, "Solo un administrador puede cambiar roles.");
+        }
+        if (!"ROLE_ADMIN".equals(targetRole) && !"ROLE_USER".equals(targetRole)) {
+            throw new AuthException(400, "El rol solicitado no es válido.");
+        }
+
+        UserAccount target = entityManager.find(UserAccount.class, targetUserId);
+        if (target == null) {
+            return false;
+        }
+        Set<Long> administratorIds = administratorIds();
+        if ("ROLE_USER".equals(targetRole) && target.id.equals(currentAdministratorId)) {
+            throw new AuthException(409, "No puedes cambiar tu propio rol de administrador.");
+        }
+        if ("ROLE_USER".equals(targetRole)
+                && administratorIds.contains(targetUserId)
+                && administratorIds.size() <= 1) {
+            throw new AuthException(409, "No puedes quitar el rol al único administrador.");
+        }
+
+        List<?> activeRole = entityManager.createNativeQuery(
+                        "SELECT id FROM roles WHERE nombre = :name "
+                                + "AND COALESCE(is_active, TRUE) = TRUE")
+                .setParameter("name", targetRole)
+                .setMaxResults(1)
+                .getResultList();
+        if (activeRole.isEmpty()) {
+            throw new AuthException(409, "El rol solicitado no está habilitado.");
+        }
+
+        entityManager.createNativeQuery("DELETE FROM user_roles WHERE user_id = :userId")
+                .setParameter("userId", targetUserId)
+                .executeUpdate();
+        assignRole(targetUserId, targetRole);
+        return true;
+    }
+
+    private Set<Long> administratorIds() {
+        List<?> ids = entityManager.createNativeQuery(
+                        "SELECT DISTINCT ur.user_id FROM user_roles ur "
+                                + "JOIN roles r ON r.id = ur.role_id "
+                                + "WHERE r.nombre = 'ROLE_ADMIN' AND COALESCE(r.is_active, TRUE) = TRUE")
+                .getResultList();
+        Set<Long> administratorIds = new HashSet<>();
+        for (Object id : ids) {
+            administratorIds.add(((Number) id).longValue());
+        }
+        return administratorIds;
     }
 
     private List<String> roleNamesFor(long userId, boolean displayNames) {
@@ -482,7 +645,7 @@ public class AuthService {
         dto.put("nombre", user.firstName);
         dto.put("apellido", user.lastName);
         dto.put("correoVerificado", user.emailVerified);
-        dto.put("roles", roleNamesFor(user.id, includePicture));
+        dto.put("roles", roleNamesFor(user.id, false));
         if (includePicture) {
             dto.put("picture", user.picture);
         }
@@ -517,7 +680,12 @@ public class AuthService {
         return fallback == null ? "/" : fallback;
     }
 
-    private String createSession(UserAccount user, List<String> roles, Duration ttl) {
+    private String createSession(UserAccount user, List<String> roles, Duration ttl, String clientType) {
+        return createSession(user, roles, ttl, clientType, null);
+    }
+
+    private String createSession(UserAccount user, List<String> roles, Duration ttl, String clientType,
+                                 String requestedDeviceName) {
         Instant now = Instant.now();
         Instant expiry = now.plus(ttl);
         String jti = UUID.randomUUID().toString();
@@ -533,6 +701,7 @@ public class AuthService {
         claims.put("email", user.email);
         claims.put("groups", roles);
         claims.put("typ", "access");
+        claims.put("client_type", clientType);
         claims.put("iat", now.getEpochSecond());
         claims.put("exp", expiry.getEpochSecond());
         claims.put("jti", jti);
@@ -543,6 +712,10 @@ public class AuthService {
         session.identityId = identityLink == null ? null : identityLink.identityId;
         session.expiresAt = LocalDateTime.now().plus(ttl);
         session.revoked = false;
+        session.deviceType = clientType;
+        session.deviceName = requestedDeviceName == null || requestedDeviceName.isBlank()
+                ? "MOBILE".equals(clientType) ? "Dispositivo móvil" : "Navegador web"
+                : requestedDeviceName;
         session.createdAt = LocalDateTime.now();
         entityManager.persist(session);
         return tokenService.sign(claims);

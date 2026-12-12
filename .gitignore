@@ -28,6 +28,9 @@ backend/logs/
 # Rust build output
 realtime/target/
 
+# Generated native build archive
+/quarkus-java-native_plantlla de login.zip
+
 # Node.js and Next.js
 **/node_modules/
 web/.next/

@@ -1,0 +1,196 @@
+package org.benchmark.identity;
+
+import jakarta.enterprise.context.ApplicationScoped;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
+
+import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.Optional;
+
+@ApplicationScoped
+public class FederationServerProfileImageStore {
+    public static final String FILE_NAME = "server-profile.png";
+    private static final int MAX_INPUT_BYTES = 2 * 1024 * 1024;
+    private static final long MAX_IMAGE_PIXELS = 4_194_304L;
+    private static final int MAX_OUTPUT_BYTES = 12 * 1024 * 1024;
+    private static final String DATA_URL_PNG_PREFIX = "data:image/png;base64,";
+    private static final String DATA_URL_JPEG_PREFIX = "data:image/jpeg;base64,";
+
+    @ConfigProperty(
+            name = "federation.server-profile.image-directory",
+            defaultValue = "src/main/resources/META-INF/resources/img")
+    String imageDirectory;
+
+    public static final class ImageException extends RuntimeException {
+        private final int status;
+
+        public ImageException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+
+        public int status() {
+            return status;
+        }
+    }
+
+    public void saveDataUrl(String value) {
+        if (value == null) {
+            throw new ImageException(400, "Selecciona una imagen PNG o JPEG.");
+        }
+        String prefix;
+        String expectedFormat;
+        if (value.startsWith(DATA_URL_PNG_PREFIX)) {
+            prefix = DATA_URL_PNG_PREFIX;
+            expectedFormat = "png";
+        } else if (value.startsWith(DATA_URL_JPEG_PREFIX)) {
+            prefix = DATA_URL_JPEG_PREFIX;
+            expectedFormat = "jpeg";
+        } else {
+            throw new ImageException(400, "La imagen debe ser PNG o JPEG.");
+        }
+        int maxEncodedLength = ((MAX_INPUT_BYTES + 2) / 3) * 4;
+        if (value.length() > prefix.length() + maxEncodedLength) {
+            throw new ImageException(413, "La imagen no puede superar 2 MB.");
+        }
+
+        byte[] source;
+        try {
+            source = java.util.Base64.getDecoder().decode(value.substring(prefix.length()));
+        } catch (IllegalArgumentException exception) {
+            throw new ImageException(400, "El contenido de la imagen no es válido.");
+        }
+        if (source.length == 0 || source.length > MAX_INPUT_BYTES) {
+            throw new ImageException(413, "La imagen no puede superar 2 MB.");
+        }
+
+        writeNormalized(normalize(source, expectedFormat));
+    }
+
+    public void restorePng(byte[] source) {
+        if (source == null || source.length == 0 || source.length > MAX_OUTPUT_BYTES) {
+            throw new ImageException(413, "La imagen restaurada del servidor excede el tamaño permitido.");
+        }
+        writeNormalized(normalize(source, "png"));
+    }
+
+    private void writeNormalized(byte[] normalized) {
+        Path directory = resolvedDirectory();
+        Path target = directory.resolve(FILE_NAME);
+        Path temporary = null;
+        try {
+            Files.createDirectories(directory);
+            temporary = Files.createTempFile(directory, "server-profile-", ".png");
+            Files.write(temporary, normalized);
+            try {
+                Files.move(
+                        temporary,
+                        target,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException exception) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo guardar la imagen del servidor.");
+        } finally {
+            if (temporary != null) {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException exception) {
+                    throw new ImageException(500, "No se pudo limpiar el archivo temporal de la imagen.");
+                }
+            }
+        }
+    }
+
+    public Optional<byte[]> read() {
+        Path image = resolvedDirectory().resolve(FILE_NAME);
+        if (!Files.isRegularFile(image)) return Optional.empty();
+        try {
+            long size = Files.size(image);
+            if (size <= 0 || size > MAX_OUTPUT_BYTES) {
+                throw new ImageException(500, "La imagen guardada del servidor no es válida.");
+            }
+            return Optional.of(Files.readAllBytes(image));
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo leer la imagen del servidor.");
+        }
+    }
+
+    public void delete() {
+        try {
+            Files.deleteIfExists(resolvedDirectory().resolve(FILE_NAME));
+        } catch (IOException exception) {
+            throw new ImageException(500, "No se pudo eliminar la imagen anterior del servidor.");
+        }
+    }
+
+    private Path resolvedDirectory() {
+        Path configured = Path.of(imageDirectory);
+        if (configured.isAbsolute()) return configured.normalize();
+        Path workingDirectory = Path.of("").toAbsolutePath().normalize();
+        Path currentDirectoryPath = workingDirectory.resolve(configured).normalize();
+        Path currentParent = currentDirectoryPath.getParent();
+        if (currentParent != null && Files.isDirectory(currentParent)) return currentDirectoryPath;
+        Path repositoryRelativePath = workingDirectory.resolve("backend").resolve(configured).normalize();
+        Path repositoryParent = repositoryRelativePath.getParent();
+        if (repositoryParent != null && Files.isDirectory(repositoryParent)) return repositoryRelativePath;
+        return currentDirectoryPath;
+    }
+
+    private static byte[] normalize(byte[] source, String expectedFormat) {
+        try (ImageInputStream imageInput = ImageIO.createImageInputStream(new ByteArrayInputStream(source))) {
+            if (imageInput == null) {
+                throw new ImageException(400, "El archivo no contiene una imagen válida.");
+            }
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(imageInput);
+            if (!readers.hasNext()) {
+                throw new ImageException(400, "El archivo no contiene una imagen PNG o JPEG válida.");
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(imageInput, true, true);
+                String actualFormat = reader.getFormatName().toLowerCase(Locale.ROOT);
+                if (!expectedFormat.equals(actualFormat)
+                        && !("jpeg".equals(expectedFormat) && "jpg".equals(actualFormat))) {
+                    throw new ImageException(400, "El formato del archivo no coincide con su contenido.");
+                }
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                if (width <= 0 || height <= 0 || (long) width * height > MAX_IMAGE_PIXELS) {
+                    throw new ImageException(400, "La imagen no puede superar 4 megapíxeles.");
+                }
+                BufferedImage decoded = reader.read(0);
+                if (decoded == null) {
+                    throw new ImageException(400, "No se pudo decodificar la imagen.");
+                }
+                try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                    if (!ImageIO.write(decoded, "png", output)) {
+                        throw new ImageException(500, "No se pudo convertir la imagen a PNG.");
+                    }
+                    byte[] normalized = output.toByteArray();
+                    if (normalized.length > MAX_OUTPUT_BYTES) {
+                        throw new ImageException(413, "La imagen convertida es demasiado grande.");
+                    }
+                    return normalized;
+                }
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException exception) {
+            throw new ImageException(400, "No se pudo leer la imagen seleccionada.");
+        }
+    }
+}

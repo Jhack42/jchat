@@ -28,14 +28,15 @@ import java.util.UUID;
 public class RealtimeJwtService {
     private static final long TOKEN_TTL_SECONDS = 300;
     private static final String AUDIENCE = "jchat-realtime";
+    private static final String UNCONFIGURED_KEY_PATH = "__not_configured__";
 
     @Inject
     ObjectMapper objectMapper;
 
-    @ConfigProperty(name = "realtime.jwt.private-key-path", defaultValue = "")
+    @ConfigProperty(name = "realtime.jwt.private-key-path", defaultValue = UNCONFIGURED_KEY_PATH)
     String privateKeyPath;
 
-    @ConfigProperty(name = "realtime.jwt.public-key-path", defaultValue = "")
+    @ConfigProperty(name = "realtime.jwt.public-key-path", defaultValue = UNCONFIGURED_KEY_PATH)
     String publicKeyPath;
 
     @ConfigProperty(name = "realtime.jwt.issuer", defaultValue = "quarkus-java-native")
@@ -49,10 +50,12 @@ public class RealtimeJwtService {
 
     @PostConstruct
     void loadKeys() {
-        if (privateKeyPath.isBlank() && publicKeyPath.isBlank()) {
+        boolean hasPrivateKeyPath = isConfiguredKeyPath(privateKeyPath);
+        boolean hasPublicKeyPath = isConfiguredKeyPath(publicKeyPath);
+        if (!hasPrivateKeyPath && !hasPublicKeyPath) {
             return;
         }
-        if (privateKeyPath.isBlank() || publicKeyPath.isBlank()) {
+        if (hasPrivateKeyPath != hasPublicKeyPath) {
             throw new IllegalStateException("Configure both REALTIME_JWT_PRIVATE_KEY_PATH and REALTIME_JWT_PUBLIC_KEY_PATH");
         }
         try {
@@ -71,6 +74,10 @@ public class RealtimeJwtService {
         } catch (Exception e) {
             throw new IllegalStateException("Could not load the configured realtime JWT RSA key pair", e);
         }
+    }
+
+    private static boolean isConfiguredKeyPath(String path) {
+        return path != null && !path.isBlank() && !UNCONFIGURED_KEY_PATH.equals(path);
     }
 
     public IssuedToken issue(UUID identityId, UUID deviceId, List<String> groups) {
