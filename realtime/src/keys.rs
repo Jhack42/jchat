@@ -1,4 +1,4 @@
-use crate::config::KeyPaths;
+use crate::config::{KeyPaths, MINIMUM_RSA_BITS};
 use rand::rngs::OsRng;
 use rsa::{
     RsaPrivateKey,
@@ -122,6 +122,7 @@ fn verify_existing_pair(public_path: &Path, private_path: &Path) -> Result<(), K
     use rsa::{
         RsaPublicKey,
         pkcs8::{DecodePrivateKey, DecodePublicKey},
+        traits::PublicKeyParts,
     };
 
     for path in [public_path, private_path] {
@@ -153,7 +154,7 @@ fn verify_existing_pair(public_path: &Path, private_path: &Path) -> Result<(), K
         .map_err(|_| KeyGenerationError::RotationRequiresMatchingPair)?;
     let private_key = RsaPrivateKey::from_pkcs8_pem(&private_pem)
         .map_err(|_| KeyGenerationError::RotationRequiresMatchingPair)?;
-    if public_key != private_key.to_public_key() {
+    if public_key.n().bits() < MINIMUM_RSA_BITS || public_key != private_key.to_public_key() {
         return Err(KeyGenerationError::RotationRequiresMatchingPair);
     }
     Ok(())

@@ -9,7 +9,7 @@ use std::{
 use thiserror::Error;
 
 const DEFAULT_JWT_PUBLIC_KEY_PATH: &str = "keys/realtime-public.pem";
-const MINIMUM_RSA_BITS: usize = 2048;
+pub const MINIMUM_RSA_BITS: usize = 2048;
 
 #[derive(Clone)]
 pub struct Settings {

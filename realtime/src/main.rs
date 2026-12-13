@@ -137,8 +137,12 @@ fn load_settings_with_key_prompt() -> Result<Settings, Box<dyn Error>> {
 
 fn generate_keys(paths: &KeyPaths, rotate: bool) -> Result<(), Box<dyn Error>> {
     if rotate {
-        if std::env::var_os("REALTIME_JWT_PUBLIC_KEY_PATH").is_none()
-            || std::env::var_os("REALTIME_JWT_PRIVATE_KEY_PATH").is_none()
+        if std::env::var_os("REALTIME_JWT_PUBLIC_KEY_PATH")
+            .filter(|value| !value.is_empty())
+            .is_none()
+            || std::env::var_os("REALTIME_JWT_PRIVATE_KEY_PATH")
+                .filter(|value| !value.is_empty())
+                .is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -147,6 +151,20 @@ fn generate_keys(paths: &KeyPaths, rotate: bool) -> Result<(), Box<dyn Error>> {
             )
             .into());
         }
+        let private_path = paths.private_key.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "REALTIME_JWT_PRIVATE_KEY_PATH no contiene una ruta válida",
+            )
+        })?;
+        println!(
+            "Clave pública configurada: {}",
+            display_path(&paths.public_key)?.display()
+        );
+        println!(
+            "Clave privada configurada para Quarkus: {}",
+            display_path(private_path)?.display()
+        );
         println!(
             "La rotación cambia el par RSA usado por Quarkus y puede invalidar tokens \
              emitidos con la clave anterior."
