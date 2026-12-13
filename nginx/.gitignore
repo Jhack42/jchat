@@ -1,0 +1,14 @@
+/bin/*
+!/bin/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/temp/client_body/*
+!/temp/client_body/.gitkeep
+/temp/fastcgi/*
+!/temp/fastcgi/.gitkeep
+/temp/proxy/*
+!/temp/proxy/.gitkeep
+/temp/scgi/*
+!/temp/scgi/.gitkeep
+/temp/uwsgi/*
+!/temp/uwsgi/.gitkeep

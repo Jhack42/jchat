@@ -1,11 +1,106 @@
-1. Instalar NGINX en Ubuntu
-sudo apt update
-sudo apt install nginx -y
+EJECUTAR NGINX PARA JCHAT
+==========================
 
+La configuracion vive en la carpeta nginx del repositorio. Ejecuta los
+comandos desde jchat\nginx (Windows) o jchat/nginx (Ubuntu). No edites la
+configuracion global de NGINX: conf/nginx.conf carga sites/jchat.conf y los
+scripts asignan este directorio como prefijo para PID, logs y temporales.
 
-Comprueba la versión:
-nginx -v
+Requisitos
+----------
 
+- Inicia Quarkus en 127.0.0.1:9016 y el gateway Rust en 127.0.0.1:9020.
+- Usa un binario nativo para el sistema operativo. No se incluye ningun
+  ejecutable en Git.
+- Windows: descarga y extrae todo el ZIP de
+  https://nginx.org/en/download.html en nginx\bin\windows\. Debe quedar
+  nginx\bin\windows\nginx.exe junto con los archivos de esa distribucion.
+- Ubuntu: puedes usar el paquete nativo (`sudo apt update && sudo apt install
+  nginx`) o un binario Linux compatible en nginx/bin/linux/nginx. Los scripts
+  buscan primero ese binario y luego nginx en PATH. Dale permiso con
+  `chmod +x bin/linux/nginx` desde jchat/nginx. `ss` de iproute2 se usa para
+  comprobar el puerto.
 
-2. Iniciar NGINX
-sudo systemctl start nginx
+Windows PowerShell
+------------------
+
+Desde jchat\nginx:
+
+  .\scripts\test.ps1
+  .\scripts\start.ps1
+  .\scripts\reload.ps1
+  .\scripts\stop.ps1
+
+Si PowerShell bloquea scripts, usa, por ejemplo:
+
+  powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+
+Para invocar nginx.exe directamente desde esta carpeta, pasa siempre el
+prefijo y la configuracion:
+
+  $prefix = (Get-Location).Path.Replace('\', '/') + '/'
+  .\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -t
+  .\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf
+  .\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -s reload
+  .\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -s quit
+
+Ubuntu
+------
+
+Desde jchat/nginx:
+
+  bash scripts/test.sh
+  bash scripts/start.sh
+  bash scripts/reload.sh
+  bash scripts/stop.sh
+
+Puertos y comprobacion
+----------------------
+
+El puerto TCP 8080 debe estar libre antes de arrancar NGINX. Quarkus y Rust
+deben estar escuchando en 9016 y 9020 antes de probar las rutas.
+
+Windows:
+
+  Get-NetTCPConnection -State Listen -LocalPort 8080,9016,9020 -ErrorAction SilentlyContinue
+  Test-NetConnection 127.0.0.1 -Port 9016
+  Test-NetConnection 127.0.0.1 -Port 9020
+
+Sin listener en 8080 antes de iniciar es lo esperado; los otros dos comandos
+deben mostrar TcpTestSucceeded: True.
+
+Ubuntu:
+
+  sudo ss -ltnp 'sport = :8080'
+  sudo ss -ltnp 'sport = :9016'
+  sudo ss -ltnp 'sport = :9020'
+
+Antes de iniciar, 8080 debe estar libre y 9016/9020 deben tener los servicios
+correspondientes. Prueba la API con:
+
+  curl -i http://127.0.0.1:8080/api/health/connections
+
+La ruta puede requerir autenticacion; `/` devuelve 404 intencionalmente. Los
+logs quedan en nginx/logs/error.log y nginx/logs/access.log.
+
+En Windows, tambien puedes probar con:
+
+  Invoke-WebRequest http://127.0.0.1:8080/api/health/connections
+
+Para acceder desde otro equipo de la LAN, usa la IP del equipo JChat con
+puerto 8080 y permite el puerto en el Firewall de Windows para la red privada.
+En Android no uses 127.0.0.1, porque apunta al propio telefono.
+
+Cloudflare Tunnel
+-----------------
+
+Configura el hostname jchat.jakdev.com para reenviar al origen local
+http://127.0.0.1:8080, por ejemplo:
+
+  ingress:
+    - hostname: jchat.jakdev.com
+      service: http://127.0.0.1:8080
+    - service: http_status:404
+
+No expongas directamente los puertos 9016 ni 9020. El tunel recibe trafico
+publico y lo reenvia a NGINX; la configuracion actual no termina TLS localmente.

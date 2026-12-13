@@ -1,16 +1,133 @@
-# Nginx
+# NGINX para JChat
 
-`jchat.conf` routes requests through one public origin:
+Esta configuracion independiente vive en `nginx/` y enruta:
 
-- `/api/` to Quarkus on `127.0.0.1:9016`
-- `/ws` to the Rust realtime gateway on `127.0.0.1:9020`
+- `/api/` a Quarkus en `127.0.0.1:9016`.
+- `/ws` a Rust WebSocket Gateway en `127.0.0.1:9020`.
+- Escucha en HTTP `8080` para `jchat.jakdev.com`.
 
-The Quarkus port is `9016` in this repository's
-`backend/src/main/resources/application.properties`; change the upstream only
-if the deployed backend uses a different port.
+La configuracion principal es `conf/nginx.conf`; incluye el sitio en
+`sites/jchat.conf`. El `map` esta en contexto `http`, fuera de `server`.
+Los PID, logs y temporales usan rutas relativas al prefijo de este directorio.
+Los scripts siempre pasan ese prefijo, asi que no hace falta ejecutar NGINX
+desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 
-Include `jchat.conf` from Nginx's `http` context (for example, in
-`conf.d/jchat.conf`); the `map` directive cannot go inside a `server` block.
-The shown listener is plain HTTP on port `8080`. For public deployments, enable
-TLS at Nginx or an upstream proxy and use HTTPS/WSS from clients. Keep ports
-`9016` and `9020` inaccessible from the public internet.
+## Requisitos y binarios
+
+- Inicia Quarkus en el puerto `9016` y el gateway Rust en `9020`.
+- Usa una distribucion **nativa** de NGINX para cada sistema operativo; no
+  compartas el ejecutable de Windows con Ubuntu ni a la inversa.
+- No se versiona ningun binario. Descarga NGINX desde
+  <https://nginx.org/en/download.html> y extrae todo el ZIP de Windows en
+  `nginx/bin/windows/` (debe quedar `nginx/bin/windows/nginx.exe` junto con los
+  archivos de su distribucion).
+- En Ubuntu puedes usar el binario nativo instalado por el paquete `nginx`
+  (los scripts lo localizan en `PATH`) o colocar un ejecutable Linux compatible
+  en `nginx/bin/linux/nginx`. Los scripts buscan esa ruta primero. No uses un
+  `nginx.exe` de Windows.
+- Los scripts de Ubuntu usan Bash y `ss` (paquete `iproute2`) para comprobar el
+  puerto de escucha.
+
+## Windows PowerShell
+
+Desde la carpeta `jchat\nginx`:
+
+```powershell
+.\scripts\test.ps1
+.\scripts\start.ps1
+.\scripts\reload.ps1
+.\scripts\stop.ps1
+```
+
+Si la politica de ejecucion bloquea los scripts, ejecuta cada uno con
+`powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1` (cambia el nombre
+del script segun corresponda). `start.ps1` valida la configuracion, comprueba
+que el puerto `8080` este libre y evita iniciar una segunda instancia de este
+proyecto.
+
+Tambien puedes invocar el binario directamente desde esta carpeta. Conserva
+`-p` y `-c` para que las rutas de la configuracion, logs y temporales sigan
+siendo locales:
+
+```powershell
+$prefix = (Get-Location).Path.Replace('\', '/') + '/'
+.\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -t
+.\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf
+.\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -s reload
+.\bin\windows\nginx.exe -p $prefix -c conf/nginx.conf -s quit
+```
+
+## Ubuntu
+
+Desde la carpeta `jchat/nginx`, con NGINX del sistema disponible en `PATH` o
+un binario ejecutable en `bin/linux/nginx`:
+
+```bash
+bash scripts/test.sh
+bash scripts/start.sh
+bash scripts/reload.sh
+bash scripts/stop.sh
+```
+
+Por ejemplo, para instalar el paquete nativo de Ubuntu:
+
+```bash
+sudo apt update
+sudo apt install nginx
+```
+
+Esto es una opcion de provisionamiento del binario; la configuracion, PID, logs
+y temporales que controlan estos scripts permanecen dentro del proyecto.
+Para usar un binario propio, colocalo en `bin/linux/nginx` y dale permiso de
+ejecucion con `chmod +x bin/linux/nginx`.
+
+## Puertos, pruebas y Cloudflare Tunnel
+
+Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Los puertos
+`9016` y `9020` deben estar escuchando por Quarkus y Rust, respectivamente.
+
+Windows:
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 8080,9016,9020 -ErrorAction SilentlyContinue
+Test-NetConnection 127.0.0.1 -Port 9016
+Test-NetConnection 127.0.0.1 -Port 9020
+```
+
+Antes de arrancar, que no aparezca `8080` en el primer resultado es lo esperado;
+los dos `Test-NetConnection` deben devolver `TcpTestSucceeded: True` cuando los
+servicios esten iniciados.
+
+Ubuntu:
+
+```bash
+sudo ss -ltnp 'sport = :8080'
+sudo ss -ltnp 'sport = :9016'
+sudo ss -ltnp 'sport = :9020'
+```
+
+Antes de arrancar, `8080` debe no tener listener; `9016` y `9020` deben tener
+listeners de los servicios backend. Comprueba el proxy con
+`curl -i http://127.0.0.1:8080/api/health/connections` (la ruta puede requerir
+autenticacion). La raiz `/` responde `404` intencionalmente. Para diagnosticar,
+consulta `logs/error.log` y `logs/access.log`; ambos se guardan en esta carpeta.
+
+Para probar desde otro equipo de la LAN, usa la IP del equipo que ejecuta
+JChat con el puerto `8080` y permite ese puerto en el Firewall de Windows para
+la red privada. En Android no uses `127.0.0.1`: esa direccion apunta al propio
+telefono.
+
+Configura el hostname del tunel de Cloudflare para que el origen sea
+`http://127.0.0.1:8080`, por ejemplo:
+
+```yaml
+ingress:
+  - hostname: jchat.jakdev.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404
+```
+
+Cloudflare Tunnel termina la conexion publica y reenvia HTTP a NGINX. No
+expongas directamente los puertos `9016` ni `9020` a Internet. La configuracion
+local no termina TLS; revisa que la politica SSL/TLS de Cloudflare corresponda
+al origen HTTP del tunel.
