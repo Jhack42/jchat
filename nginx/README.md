@@ -81,6 +81,22 @@ y temporales que controlan estos scripts permanecen dentro del proyecto.
 Para usar un binario propio, colocalo en `bin/linux/nginx` y dale permiso de
 ejecucion con `chmod +x bin/linux/nginx`.
 
+## Panel de diagnóstico
+
+Abre `http://localhost:8080/` para ver el panel. Se actualiza automáticamente
+cada 15 segundos y también tiene un botón de actualización manual.
+
+- NGINX se comprueba mediante `GET /__health/nginx`.
+- Quarkus se sondea a través de `/api/`. Una respuesta HTTP 4xx confirma que el
+  backend respondió; 502/504 indica que NGINX no pudo conectarse al upstream.
+- Rust se comprueba con su endpoint real `/health/ready`, publicado por NGINX
+  como `/__health/gateway`.
+
+El sondeo de Quarkus solo verifica conectividad HTTP; no consulta el endpoint
+`/api/health/connections`, que incluye estadísticas y estados de dependencias.
+Esto evita mostrar esos datos en el panel público y no sustituye un health
+check de base de datos.
+
 ## Puertos, pruebas y Cloudflare Tunnel
 
 Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Los puertos
@@ -107,10 +123,19 @@ sudo ss -ltnp 'sport = :9020'
 ```
 
 Antes de arrancar, `8080` debe no tener listener; `9016` y `9020` deben tener
-listeners de los servicios backend. Comprueba el proxy con
-`curl -i http://127.0.0.1:8080/api/health/connections` (la ruta puede requerir
-autenticacion). La raiz `/` responde `404` intencionalmente. Para diagnosticar,
-consulta `logs/error.log` y `logs/access.log`; ambos se guardan en esta carpeta.
+listeners de los servicios backend. Comprueba el panel y las sondas con:
+
+```bash
+curl -i http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/__health/nginx
+curl -i http://127.0.0.1:8080/__health/gateway
+curl -i http://127.0.0.1:8080/api/
+```
+
+`/__health/gateway` debe responder `200` y `ready`. `/api/` puede responder
+`404` si Quarkus no define un recurso raíz; eso confirma que respondió. `502`
+o `504` indican un problema al contactar al upstream. Para diagnosticar, consulta
+`logs/error.log` y `logs/access.log`; ambos se guardan en esta carpeta.
 
 Para probar desde otro equipo de la LAN, usa la IP del equipo que ejecuta
 JChat con el puerto `8080` y permite ese puerto en el Firewall de Windows para

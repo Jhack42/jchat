@@ -54,6 +54,22 @@ Desde jchat/nginx:
   bash scripts/reload.sh
   bash scripts/stop.sh
 
+Panel de diagnóstico
+--------------------
+
+Abre http://localhost:8080/ para ver el estado de NGINX, Quarkus y Rust.
+El panel se actualiza cada 15 segundos.
+
+- NGINX: GET /__health/nginx.
+- Quarkus: sondeo HTTP a /api/. Un 4xx confirma que el backend respondió;
+  502/504 indica que NGINX no pudo conectarse.
+- Rust: usa el endpoint real /health/ready, publicado como
+  /__health/gateway.
+
+El panel no consulta /api/health/connections porque esa respuesta incluye
+estadísticas y estados de dependencias. El sondeo de /api/ solo confirma
+conectividad HTTP, no la salud de la base de datos.
+
 Puertos y comprobacion
 ----------------------
 
@@ -78,14 +94,14 @@ Ubuntu:
 Antes de iniciar, 8080 debe estar libre y 9016/9020 deben tener los servicios
 correspondientes. Prueba la API con:
 
-  curl -i http://127.0.0.1:8080/api/health/connections
+  curl -i http://127.0.0.1:8080/
+  curl -i http://127.0.0.1:8080/__health/nginx
+  curl -i http://127.0.0.1:8080/__health/gateway
+  curl -i http://127.0.0.1:8080/api/
 
-La ruta puede requerir autenticacion; `/` devuelve 404 intencionalmente. Los
-logs quedan en nginx/logs/error.log y nginx/logs/access.log.
-
-En Windows, tambien puedes probar con:
-
-  Invoke-WebRequest http://127.0.0.1:8080/api/health/connections
+`/__health/gateway` debe responder 200 y `ready`. `/api/` puede devolver 404 si
+Quarkus no define una ruta raíz; 502/504 indica un problema de conexión al
+upstream. Los logs quedan en nginx/logs/error.log y nginx/logs/access.log.
 
 Para acceder desde otro equipo de la LAN, usa la IP del equipo JChat con
 puerto 8080 y permite el puerto en el Firewall de Windows para la red privada.

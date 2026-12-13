@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="es">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>JChat | Estado de infraestructura</title>
+    <style>
+        :root {
+            color-scheme: dark;
+            --page: #090d18;
+            --panel: #111827;
+            --panel-raised: #151f30;
+            --line: #253247;
+            --text: #edf3fc;
+            --muted: #9baac0;
+            --cyan: #5de1d0;
+            --green: #67e6a5;
+            --red: #ff7b83;
+            --amber: #ffcc70;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background:
+                radial-gradient(ellipse at 82% 0%, #16313a 0, transparent 34rem),
+                var(--page);
+            color: var(--text);
+            font: 15px/1.5 "Segoe UI", Inter, system-ui, sans-serif;
+        }
+
+        main {
+            width: min(1050px, calc(100% - 40px));
+            margin: 0 auto;
+            padding: 34px 0 48px;
+        }
+
+        header, .section-heading, .service-top, .route-row, .updated {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+        }
+
+        .brand, .eyebrow, .route-label, .service-kind {
+            color: var(--muted);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: .14em;
+            text-transform: uppercase;
+        }
+
+        .brand { display: flex; align-items: center; gap: 11px; }
+
+        .brand-mark {
+            display: grid;
+            width: 34px;
+            height: 34px;
+            place-items: center;
+            border: 1px solid #347b7e;
+            border-radius: 10px;
+            background: #123036;
+            color: var(--cyan);
+            font-weight: 800;
+            letter-spacing: 0;
+        }
+
+        button {
+            border: 1px solid #34445b;
+            border-radius: 9px;
+            padding: 9px 13px;
+            background: #131d2b;
+            color: var(--text);
+            font: inherit;
+            cursor: pointer;
+        }
+
+        button:hover { border-color: var(--cyan); }
+        button:disabled { cursor: wait; opacity: .65; }
+
+        .hero {
+            margin: 42px 0 28px;
+            padding: 30px;
+            border: 1px solid var(--line);
+            border-radius: 18px;
+            background: linear-gradient(120deg, #121d2b, #101824);
+        }
+
+        h1 { margin: 7px 0 5px; font-size: clamp(27px, 5vw, 39px); line-height: 1.15; }
+        .hero p, .section-heading p, .service-detail, .footnote { color: var(--muted); }
+        .hero p { margin: 0; }
+
+        .hero-state, .state {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            border: 1px solid var(--line);
+            border-radius: 999px;
+            padding: 6px 10px;
+            color: var(--muted);
+            font-size: 12px;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: currentColor;
+            box-shadow: 0 0 12px currentColor;
+        }
+
+        [data-state="online"] { color: var(--green); }
+        [data-state="offline"] { color: var(--red); }
+        [data-state="warning"] { color: var(--amber); }
+        [data-state="checking"] { color: var(--muted); }
+
+        .section-heading { align-items: end; margin: 28px 0 14px; }
+        .section-heading h2 { margin: 0; font-size: 18px; }
+        .section-heading p { margin: 4px 0 0; font-size: 13px; }
+
+        .services {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 14px;
+        }
+
+        .service-card, .routing {
+            border: 1px solid var(--line);
+            border-radius: 14px;
+            background: var(--panel);
+        }
+
+        .service-card { min-height: 192px; padding: 19px; }
+        .service-top { align-items: start; }
+        .service-name { margin: 10px 0 3px; font-size: 17px; }
+        .service-kind { font-size: 10px; }
+        .service-detail { min-height: 43px; margin: 12px 0 0; font-size: 13px; }
+        .state { border: 0; padding: 0; text-transform: uppercase; }
+        .route-label { margin-top: 15px; font-size: 10px; }
+        .route-value { margin-top: 3px; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+
+        .routing { padding: 5px 19px; }
+        .route-row { min-height: 55px; border-bottom: 1px solid var(--line); }
+        .route-row:last-child { border-bottom: 0; }
+        .route-path { font: 13px ui-monospace, SFMono-Regular, Consolas, monospace; }
+        .route-target { color: var(--muted); font: 13px ui-monospace, SFMono-Regular, Consolas, monospace; }
+
+        .updated { justify-content: flex-start; margin-top: 19px; color: var(--muted); font-size: 12px; }
+        .footnote { margin: 24px 0 0; font-size: 12px; }
+
+        @media (max-width: 760px) {
+            .services { grid-template-columns: 1fr; }
+            .service-card { min-height: 0; }
+            .hero { margin-top: 30px; padding: 23px; }
+        }
+
+        @media (max-width: 460px) {
+            main { width: min(100% - 24px, 1050px); padding-top: 20px; }
+            .route-row { align-items: flex-start; flex-direction: column; justify-content: center; gap: 2px; padding: 9px 0; }
+        }
+    </style>
+</head>
+<body>
+<main>
+    <header>
+        <div class="brand"><span class="brand-mark">J</span><span>JChat / Infrastructure</span></div>
+        <button id="refresh" type="button">Actualizar estado</button>
+    </header>
+
+    <section class="hero" aria-labelledby="page-title">
+        <div class="eyebrow">Reverse proxy · puerto 8080</div>
+        <h1 id="page-title">Estado de infraestructura</h1>
+        <p>Comprobaciones en vivo de NGINX y de los servicios conectados.</p>
+        <div class="updated"><span class="dot" data-state="checking"></span><span id="checked-at">Comprobando servicios...</span></div>
+    </section>
+
+    <div class="section-heading">
+        <div>
+            <h2>Servicios</h2>
+            <p>Los estados se consultan desde este navegador a través de NGINX.</p>
+        </div>
+    </div>
+
+    <section class="services" aria-label="Estado de los servicios">
+        <article class="service-card" id="nginx-card">
+            <div class="service-top">
+                <div>
+                    <div class="service-kind">Reverse proxy</div>
+                    <h3 class="service-name">NGINX</h3>
+                </div>
+                <span class="state" id="nginx-state" data-state="checking"><span class="dot"></span><span>Comprobando</span></span>
+            </div>
+            <p class="service-detail" id="nginx-detail">Verificando respuesta local.</p>
+            <div class="route-label">Escucha en</div>
+            <div class="route-value">:8080</div>
+        </article>
+
+        <article class="service-card" id="backend-card">
+            <div class="service-top">
+                <div>
+                    <div class="service-kind">API</div>
+                    <h3 class="service-name">Quarkus Backend</h3>
+                </div>
+                <span class="state" id="backend-state" data-state="checking"><span class="dot"></span><span>Comprobando</span></span>
+            </div>
+            <p class="service-detail" id="backend-detail">Consultando la ruta de API.</p>
+            <div class="route-label">Destino</div>
+            <div class="route-value">/api/* → 127.0.0.1:9016</div>
+        </article>
+
+        <article class="service-card" id="gateway-card">
+            <div class="service-top">
+                <div>
+                    <div class="service-kind">WebSocket Gateway</div>
+                    <h3 class="service-name">Rust Gateway</h3>
+                </div>
+                <span class="state" id="gateway-state" data-state="checking"><span class="dot"></span><span>Comprobando</span></span>
+            </div>
+            <p class="service-detail" id="gateway-detail">Consultando /health/ready.</p>
+            <div class="route-label">Destino</div>
+            <div class="route-value">/ws → 127.0.0.1:9020</div>
+        </article>
+    </section>
+
+    <div class="section-heading">
+        <div>
+            <h2>Enrutamiento</h2>
+            <p>Rutas configuradas en NGINX para JChat.</p>
+        </div>
+    </div>
+    <section class="routing" aria-label="Reglas de enrutamiento">
+        <div class="route-row"><span class="route-path">/api/*</span><span class="route-target">Quarkus · 127.0.0.1:9016</span></div>
+        <div class="route-row"><span class="route-path">/ws</span><span class="route-target">Rust WebSocket · 127.0.0.1:9020</span></div>
+        <div class="route-row"><span class="route-path">/</span><span class="route-target">Esta página de diagnóstico</span></div>
+    </section>
+
+    <p class="footnote">La API se considera alcanzable si responde con un código HTTP distinto de 502/504; un 404 en /api/ solo significa que no existe un recurso en esa ruta. Esto comprueba conectividad, no la salud de la base de datos. El gateway se valida con su endpoint /health/ready.</p>
+</main>
+<script>
+    const refreshButton = document.getElementById("refresh");
+
+    function showResult(service, state, label, detail) {
+        const badge = document.getElementById(`${service}-state`);
+        badge.dataset.state = state;
+        badge.lastElementChild.textContent = label;
+        document.getElementById(`${service}-detail`).textContent = detail;
+    }
+
+    async function request(path) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3500);
+        try {
+            return await fetch(path, {
+                cache: "no-store",
+                credentials: "same-origin",
+                signal: controller.signal
+            });
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    async function checkNginx() {
+        try {
+            const response = await request("/__health/nginx");
+            if (response.ok && (await response.text()).trim() === "ok") {
+                showResult("nginx", "online", "Online", "NGINX respondió correctamente.");
+            } else {
+                showResult("nginx", "offline", "Error", `Sonda HTTP ${response.status}.`);
+            }
+        } catch {
+            showResult("nginx", "offline", "Sin respuesta", "No se pudo consultar la sonda de NGINX.");
+        }
+    }
+
+    async function checkBackend() {
+        try {
+            const response = await request("/api/");
+            if (response.status === 502 || response.status === 504) {
+                showResult("backend", "offline", "No disponible", `NGINX respondió HTTP ${response.status}; revisa Quarkus en el puerto 9016.`);
+            } else if (response.status >= 500) {
+                showResult("backend", "warning", "Con error", `El upstream respondió HTTP ${response.status}.`);
+            } else {
+                const detail = response.status === 404
+                    ? "Quarkus respondió; la ruta raíz de API devuelve 404."
+                    : `Quarkus respondió HTTP ${response.status}.`;
+                showResult("backend", "online", "Alcanzable", detail);
+            }
+        } catch {
+            showResult("backend", "offline", "Sin respuesta", "No se pudo consultar Quarkus en el puerto 9016.");
+        }
+    }
+
+    async function checkGateway() {
+        try {
+            const response = await request("/__health/gateway");
+            const body = (await response.text()).trim();
+            if (response.ok && body === "ready") {
+                showResult("gateway", "online", "Online", "El endpoint /health/ready respondió ready.");
+            } else if (response.status === 502 || response.status === 504) {
+                showResult("gateway", "offline", "No disponible", `NGINX respondió HTTP ${response.status}; revisa Rust en el puerto 9020.`);
+            } else {
+                showResult("gateway", "warning", "Con error", `Respuesta HTTP ${response.status}: ${body || "sin contenido"}.`);
+            }
+        } catch {
+            showResult("gateway", "offline", "Sin respuesta", "No se pudo consultar el health check de Rust.");
+        }
+    }
+
+    async function refreshStatus() {
+        refreshButton.disabled = true;
+        document.getElementById("checked-at").textContent = "Comprobando servicios...";
+        await Promise.all([checkNginx(), checkBackend(), checkGateway()]);
+        document.getElementById("checked-at").textContent =
+            `Última comprobación: ${new Date().toLocaleTimeString()}`;
+        refreshButton.disabled = false;
+    }
+
+    refreshButton.addEventListener("click", refreshStatus);
+    refreshStatus();
+    setInterval(refreshStatus, 15000);
+</script>
+</body>
+</html>
