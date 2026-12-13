@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.ui.ScreenTitle
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.GoogleMobileSignIn
 import com.example.jchat.data.auth.LinkedDevice
 import com.example.jchat.data.auth.QrDeviceDetails
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -52,10 +53,28 @@ fun MobileAccountScreen(
     onLoggedIn: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
+    var googleEnabled by remember(serverUrl) { mutableStateOf(false) }
+    var googleConfigMessage by remember(serverUrl) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(serverUrl, serverConnected) {
+        googleEnabled = false
+        googleConfigMessage = null
+        if (!serverConnected) return@LaunchedEffect
+        try {
+            val config = JChatApi.googleOAuthConfig(serverUrl)
+            googleEnabled = config.enabled
+            if (!config.enabled) {
+                googleConfigMessage = "El inicio de sesión con Google no está habilitado en este servidor."
+            }
+        } catch (configError: Exception) {
+            googleConfigMessage = configError.message ?: "No se pudo consultar la configuración de Google."
+        }
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -159,6 +178,47 @@ fun MobileAccountScreen(
                     } else {
                         Text("Iniciar sesión")
                     }
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (submitting) return@OutlinedButton
+                        submitting = true
+                        error = null
+                        scope.launch {
+                            try {
+                                val config = JChatApi.googleOAuthConfig(serverUrl)
+                                if (!config.enabled) {
+                                    throw IllegalStateException(
+                                        "El inicio de sesión con Google no está habilitado en este servidor."
+                                    )
+                                }
+                                onLoggedIn(GoogleMobileSignIn(context).signIn(serverUrl, config.clientId))
+                            } catch (loginError: Exception) {
+                                error = loginError.message ?: "No se pudo iniciar sesión con Google."
+                            } finally {
+                                submitting = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !submitting && serverConnected && googleEnabled
+                ) {
+                    if (submitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.height(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Text("  Conectando con Google…")
+                    } else {
+                        Text("Continuar con Google")
+                    }
+                }
+                googleConfigMessage?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

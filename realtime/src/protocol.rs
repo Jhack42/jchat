@@ -48,3 +48,26 @@ impl ServerEvent {
         serde_json::to_string(self).expect("serializing a fixed server event cannot fail")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ServerEvent;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    #[test]
+    fn delivery_keeps_the_ciphertext_payload_opaque() {
+        let ciphertext = "mls-envelope-base64url-example";
+        let payload = ServerEvent::Delivery {
+            message_id: Uuid::from_u128(1),
+            sender_identity_id: Uuid::from_u128(2),
+            sender_device_id: Uuid::from_u128(3),
+            encrypted_payload: ciphertext.to_owned(),
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["encrypted_payload"], ciphertext);
+        assert!(!payload.contains("plaintext"));
+    }
+}

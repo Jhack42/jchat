@@ -16,9 +16,51 @@ data class LinkedDevice(
     val current: Boolean
 )
 
+data class ContactSearchResult(
+    val id: Long,
+    val username: String,
+    val email: String,
+    val firstName: String,
+    val lastName: String,
+    val picture: String?
+) {
+    val displayName: String
+        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
+            .ifBlank { username }
+}
+
 data class QrDeviceDetails(val deviceName: String, val expiresAt: Long)
+data class GoogleOAuthConfig(val enabled: Boolean, val clientId: String)
 
 object JChatApi {
+    suspend fun googleOAuthConfig(serverUrl: String): GoogleOAuthConfig {
+        val response = request(serverUrl, "/api/mobile/auth/google/config", "GET")
+        return GoogleOAuthConfig(
+            enabled = response.optBoolean("enabled", false),
+            clientId = response.optString("clientId")
+        )
+    }
+
+    suspend fun loginWithGoogle(serverUrl: String, idToken: String): String = request(
+        serverUrl = serverUrl,
+        path = "/api/mobile/auth/google",
+        method = "POST",
+        body = JSONObject().put("id_token", idToken)
+    ).getString("token")
+
+    suspend fun isServerReachable(serverUrl: String): Boolean = try {
+        request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/check",
+            method = "GET",
+            timeoutMillis = 4_000
+        ).has("authenticated")
+    } catch (exception: CancellationException) {
+        throw exception
+    } catch (_: Exception) {
+        false
+    }
+
     suspend fun detectServerUrl(address: String): String =
         findReachableServer(address) { candidate ->
             val response = request(
@@ -72,6 +114,28 @@ object JChatApi {
     suspend fun isSessionActive(serverUrl: String, token: String): Boolean =
         request(serverUrl, "/api/mobile/auth/check", "GET", token = token)
             .optBoolean("authenticated", false)
+
+    suspend fun searchContacts(serverUrl: String, token: String, email: String): List<ContactSearchResult> {
+        val encodedEmail = URLEncoder.encode(email.trim(), "UTF-8")
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/contacts/search?email=$encodedEmail",
+            method = "GET",
+            token = token
+        )
+        val contacts = response.getJSONArray("contacts")
+        return (0 until contacts.length()).map { index ->
+            val contact = contacts.getJSONObject(index)
+            ContactSearchResult(
+                id = contact.getLong("id"),
+                username = contact.getString("username"),
+                email = contact.getString("email"),
+                firstName = contact.optString("firstName"),
+                lastName = contact.optString("lastName"),
+                picture = contact.optString("picture").takeIf(String::isNotBlank)
+            )
+        }
+    }
 
     suspend fun linkedDevices(serverUrl: String, token: String): List<LinkedDevice> {
         val response = request(serverUrl, "/api/mobile/auth/linked-devices", "GET", token = token)

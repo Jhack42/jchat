@@ -14,6 +14,29 @@ class ServerConfigStore(context: Context) {
 
     fun saveUrl(value: String): String {
         val normalized = normalizeServerUrl(value)
+        val servers = preferences.getStringSet(SERVERS_KEY, emptySet())
+            .orEmpty()
+            .toMutableSet()
+            .apply { add(normalized) }
+        preferences.edit()
+            .putString(URL_KEY, normalized)
+            .putStringSet(SERVERS_KEY, servers)
+            .apply()
+        return normalized
+    }
+
+    fun readUrls(): List<String> = preferences.getStringSet(SERVERS_KEY, emptySet())
+        .orEmpty()
+        .mapNotNull { value ->
+            runCatching { normalizeServerUrl(value) }.getOrNull()
+        }
+        .distinct()
+        .ifEmpty { listOf(readUrl()) }
+
+    fun legacyUrl(): String? = preferences.getString(URL_KEY, null)
+
+    fun selectUrl(value: String): String {
+        val normalized = normalizeServerUrl(value)
         preferences.edit().putString(URL_KEY, normalized).apply()
         return normalized
     }
@@ -65,5 +88,6 @@ class ServerConfigStore(context: Context) {
         }
 
         private const val URL_KEY = "backend_base_url"
+        private const val SERVERS_KEY = "backend_base_urls"
     }
 }

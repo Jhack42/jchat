@@ -1,0 +1,200 @@
+# JChat
+
+JChat es un proyecto de mensajería con clientes web y Android, un backend de
+identidad y administración, y un gateway WebSocket separado para el transporte
+de paquetes cifrados. La federación permite que instancias JChat publiquen una
+identidad de servidor verificable y administren alianzas entre servidores.
+
+El repositorio contiene cuatro módulos independientes; no existe un comando
+único que los compile o ejecute todos:
+
+| Módulo | Tecnología | Función |
+| --- | --- | --- |
+| [`web/`](web/README.md) | Next.js, React, TypeScript | Cliente web, autenticación, panel y administración |
+| [`app/`](app/README.md) | Android, Kotlin, Jetpack Compose | Cliente móvil, sesiones por servidor y almacenamiento local cifrado |
+| [`backend/`](backend/README.md) | Java 21, Quarkus, PostgreSQL | API de cuentas, sesiones, administración, identidad y federación |
+| [`realtime/`](realtime/README.md) | Rust, Axum, Tokio | Gateway WebSocket para retransmitir paquetes opacos |
+
+## Arquitectura
+
+```text
+Navegador ── HTTPS ── Next.js ── API/REST ── Quarkus ── PostgreSQL
+Android  ── HTTPS ────────────────────────────┘
+   │                                               │
+   └── futuro WebSocket con JWT de Realtime ── Rust gateway
+                                                 (puerto 9020)
+
+Quarkus también se integra con servicios externos de correo, almacenamiento
+MinIO y servicios Python/video cuando están configurados.
+```
+
+Quarkus administra las cuentas y emite sesiones JWT. El cliente web mantiene
+la sesión en una cookie HttpOnly; Android protege sus tokens con Android
+Keystore. El gateway valida JWT de Realtime firmados por Quarkus y retransmite
+el contenido cifrado sin descifrarlo. La base PostgreSQL es administrada
+manualmente: Quarkus no aplica migraciones ni crea el esquema al arrancar.
+
+## Estado funcional
+
+- **Web:** incluye flujos de inicio de sesión, registro, Google y QR, junto con
+  paneles de usuario y administración para correo, acceso Google/QR, copias de
+  configuración, perfil del servidor y alianzas de federación.
+- **Backend:** implementa cuentas, sesiones revocables, verificación y
+  recuperación por correo, OAuth, dispositivos/identidad, configuración
+  administrativa y operaciones firmadas de federación.
+- **Android:** permite configurar y cambiar entre varios servidores guardados,
+  iniciar sesión con correo o Google y conservar la sesión local si el backend
+  no responde. SQLCipher protege la base local y la clave de la base se protege
+  con Android Keystore.
+- **Realtime:** autentica conexiones y enruta paquetes solo entre dispositivos
+  conectados al mismo proceso. Las conexiones, presencia y ACK pendientes son
+  temporales y en memoria.
+
+**La mensajería completa aún está en desarrollo.** La app Android lee
+conversaciones que existan en su base local, pero todavía no sincroniza chats
+reales desde el backend ni se conecta al gateway. La búsqueda por correo,
+conexiones WebSocket simultáneas a varios servidores, entrega y reintentos
+reales, grupos interoperables y un proveedor E2EE como Signal no están
+terminados. El gateway no guarda mensajes: si el destinatario está desconectado
+no hay entrega posterior desde el servidor. Consulta los README de cada modulo
+para los límites y pasos de configuración concretos.
+
+## Requisitos
+
+- Java 21 para Quarkus.
+- PostgreSQL y el esquema SQL documentado en
+  [`backend/doc/base de datos.sql`](<backend/doc/base de datos.sql>).
+- Node.js y pnpm 10 para la web.
+- Android Studio/Android SDK 36.1 y JDK compatible para Android.
+- Rust estable para el gateway.
+
+## Ejecución local
+
+Los cuatro servicios se configuran y arrancan por separado. Usa direcciones
+alcanzables desde cada cliente; `localhost` dentro de un emulador Android no es
+la computadora anfitriona.
+
+### 1. Backend
+
+Aplica primero el esquema y las migraciones SQL que correspondan a la versión
+de la base de datos. Desde PowerShell:
+
+```powershell
+Set-Location backend
+$env:DATABASE_URL = "jdbc:postgresql://localhost:5432/jchat"
+$env:DATABASE_USERNAME = "usuario_local"
+$env:DATABASE_PASSWORD = Read-Host "Contrasena de PostgreSQL"
+$env:AUTH_COOKIE_SECURE = "false"
+$env:AUTH_CORS_ORIGINS = "http://localhost:3000"
+$env:AUTH_FRONTEND_ORIGIN = "http://localhost:3000"
+.\gradlew.bat quarkusDev
+```
+
+La API escucha en `http://localhost:9016`. El modo de desarrollo no debe
+exponerse a Internet. Para Google, correo, QR, federación y Realtime hay que
+configurar además las credenciales, claves y migraciones indicadas en
+[`backend/README.md`](backend/README.md).
+
+### 2. Web
+
+Desde `web/`, configura `BACKEND_API_URL` en `.env` para que apunte al backend,
+no al dominio del frontend:
+
+```env
+BACKEND_API_URL=http://localhost:9016
+```
+
+Instala dependencias y ejecuta:
+
+```powershell
+Set-Location web
+pnpm install
+pnpm dev
+```
+
+La web queda en `http://localhost:3000`. Si frontend y backend usan distintos
+dominios u orígenes, agrega el origen exacto del frontend a
+`AUTH_CORS_ORIGINS` y `AUTH_FRONTEND_ORIGIN` en Quarkus. No uses `*` con
+cookies de sesión.
+
+### 3. Android
+
+Desde `app/`, compila y ejecuta las pruebas unitarias:
+
+```powershell
+Set-Location app
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+```
+
+El APK de depuración queda en
+`app/app/build/outputs/apk/debug/app-debug.apk`. El valor predeterminado de
+`jchatBackendUrl` apunta al backend del emulador Android. Para usar otro host,
+compila con `-PjchatBackendUrl=http://<IP-ALCANZABLE>:9016`. Consulta
+[`app/README.md`](app/README.md) para almacenamiento, inicio de sesión y límites actuales.
+
+### 4. Gateway Realtime
+
+Desde `realtime/`, configura la clave **pública** RSA de Quarkus y ejecuta:
+
+```powershell
+Set-Location realtime
+$env:REALTIME_JWT_PUBLIC_KEY_PATH = "C:\ruta\segura\realtime-public.pem"
+cargo run --release
+```
+
+El gateway escucha por defecto en el puerto `9020`. Quarkus conserva la clave
+privada de firma; no la copies al gateway. `.env.example` documenta los límites
+configurables, pero el proceso Rust no carga `.env` automáticamente.
+
+## Pruebas
+
+Ejecuta cada suite desde su módulo:
+
+```powershell
+# Android
+cd app
+.\gradlew.bat :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin
+
+# Backend
+cd ..\backend
+.\gradlew.bat test
+
+# Web
+cd ..\web
+pnpm lint
+pnpm build
+
+# Realtime
+cd ..\realtime
+cargo fmt --check
+cargo test
+```
+
+La prueba Android de SQLCipher es instrumental y requiere un emulador o
+dispositivo; compilarla no sustituye ejecutarla en Android.
+
+## Configuración y seguridad
+
+- No guardes contraseñas, tokens OAuth, claves JWT/Ed25519/RSA ni archivos
+  `.env` en Git. Rota cualquier secreto que haya sido expuesto.
+- Mantén `DATABASE_PASSWORD`, `AUTH_JWT_SECRET` y
+  `SMTP_CONFIG_ENCRYPTION_KEY` fuera del repositorio. La clave de cifrado SMTP
+  debe conservarse mientras existan secretos cifrados en PostgreSQL.
+- Aplica manualmente los scripts de esquema/migración antes de activar las
+  funciones correspondientes. No asumas que Quarkus actualiza PostgreSQL al
+  arrancar.
+- Para producción usa HTTPS/WSS, restringe CORS a orígenes conocidos, limita
+  acceso de red al backend/gateway y redacta tokens del subprotocolo WebSocket
+  en los logs del proxy.
+- La base SQLCipher Android y su clave envuelta se excluyen de la copia de
+  seguridad del sistema. Desinstalar o borrar los datos de la app elimina la
+  clave local y, por tanto, el acceso a esa base.
+
+## Documentación adicional
+
+- [Backend: configuración, API y migraciones](backend/README.md)
+- [Web: rutas y autenticación](web/README.md)
+- [Android: almacenamiento local y compilación](app/README.md)
+- [Realtime: protocolo y despliegue](realtime/README.md)
+- [Contrato de identidad y Realtime](backend/doc/contrato-identidad-realtime.md)
+- [Protocolo de identidad portable y descubrimiento](backend/doc/protocolo-identidad-portable-y-descubrimiento.md)

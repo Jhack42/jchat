@@ -1,0 +1,11 @@
+1. Instalar NGINX en Ubuntu
+sudo apt update
+sudo apt install nginx -y
+
+
+Comprueba la versión:
+nginx -v
+
+
+2. Iniciar NGINX
+sudo systemctl start nginx

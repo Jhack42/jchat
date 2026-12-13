@@ -1,12 +1,16 @@
 package com.example.jchat.core.navigation
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -18,9 +22,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.jchat.JChatApplication
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -46,6 +52,7 @@ import com.example.jchat.features.conversation.ConversationScreen
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class AppGate {
@@ -66,6 +73,10 @@ private val destinations = listOf(
 @Composable
 fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val context = LocalContext.current
+    val localChatStore = remember(context) { (context.applicationContext as JChatApplication).localChatStore }
+    LaunchedEffect(appViewModel, localChatStore) {
+        appViewModel.attachLocalStore(localChatStore)
+    }
     val tokenStore = remember(context) { SecureTokenStore(context) }
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
@@ -73,7 +84,8 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val themeMode = ThemeMode.fromDarkSetting(darkSetting)
     var serverUrl by remember { mutableStateOf(serverStore.readUrl()) }
-    var mobileToken by remember { mutableStateOf(tokenStore.readToken()) }
+    var serverUrls by remember { mutableStateOf(serverStore.readUrls()) }
+    var mobileToken by remember(serverUrl) { mutableStateOf(tokenStore.readToken(serverUrl)) }
     var gate by remember { mutableStateOf(AppGate.SERVER) }
     var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
     var connectionMessage by remember { mutableStateOf<String?>(null) }
@@ -90,24 +102,27 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     suspend fun verifyServer(address: String) {
         connectionState = ServerConnectionState.CHECKING
         connectionMessage = null
+        val requestedUrl = try {
+            ServerConfigStore.normalizeServerUrl(address)
+        } catch (exception: Exception) {
+            connectionState = ServerConnectionState.UNAVAILABLE
+            connectionMessage = exception.message ?: "La dirección del servidor no es válida."
+            return
+        }
+        tokenStore.migrateLegacyToken(requestedUrl, serverStore.legacyUrl())
+        val savedToken = tokenStore.readToken(requestedUrl)
         try {
-            val detectedUrl = JChatApi.detectServerUrl(address)
-            val sameServer = detectedUrl.equals(serverUrl, ignoreCase = true)
-            val savedToken = if (sameServer) tokenStore.readToken() else null
-            if (!sameServer) {
-                tokenStore.clear()
-            }
-
+            val detectedUrl = JChatApi.detectServerUrl(requestedUrl)
             serverUrl = serverStore.saveUrl(detectedUrl)
+            serverUrls = serverStore.readUrls()
             connectionState = ServerConnectionState.CONNECTED
             connectionMessage = serverUrl
 
-            if (!savedToken.isNullOrBlank() && JChatApi.isSessionActive(serverUrl, savedToken)) {
-                tokenStore.writeToken(savedToken)
-                mobileToken = savedToken
+            val detectedToken = tokenStore.readToken(detectedUrl)
+            if (!detectedToken.isNullOrBlank()) {
+                mobileToken = detectedToken
                 gate = AppGate.AUTHENTICATED
             } else {
-                tokenStore.clear()
                 mobileToken = null
                 gate = AppGate.LOGIN
             }
@@ -115,17 +130,35 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             throw exception
         } catch (exception: Exception) {
             connectionState = ServerConnectionState.UNAVAILABLE
+            serverUrl = serverStore.saveUrl(requestedUrl)
+            serverUrls = serverStore.readUrls()
+            mobileToken = savedToken
             connectionMessage = exception.message
                 ?.lineSequence()
                 ?.firstOrNull()
                 ?.take(180)
                 ?: "No se pudo verificar el servidor."
-            gate = AppGate.SERVER
+            gate = if (savedToken.isNullOrBlank()) AppGate.SERVER else AppGate.AUTHENTICATED
         }
     }
 
     LaunchedEffect(Unit) {
         verifyServer(serverUrl)
+    }
+
+    LaunchedEffect(gate, serverUrl) {
+        if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
+        while (true) {
+            delay(10_000)
+            val reachable = JChatApi.isServerReachable(serverUrl)
+            connectionState = if (reachable) {
+                connectionMessage = serverUrl
+                ServerConnectionState.CONNECTED
+            } else {
+                connectionMessage = "El servidor no responde. Se mantienen los datos guardados localmente."
+                ServerConnectionState.UNAVAILABLE
+            }
+        }
     }
 
     when (gate) {
@@ -143,7 +176,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             serverConnected = connectionState == ServerConnectionState.CONNECTED,
             onConfigureServer = { gate = AppGate.SERVER }
         ) { token ->
-            tokenStore.writeToken(token)
+            tokenStore.writeToken(serverUrl, token)
             mobileToken = token
             gate = AppGate.AUTHENTICATED
         }
@@ -151,6 +184,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         AppGate.AUTHENTICATED -> AuthenticatedJChatApp(
             appViewModel = appViewModel,
             serverUrl = serverUrl,
+            serverUrls = serverUrls,
             token = mobileToken.orEmpty(),
             connectionState = connectionState,
             connectionMessage = connectionMessage,
@@ -172,6 +206,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
 private fun AuthenticatedJChatApp(
     appViewModel: AppViewModel,
     serverUrl: String,
+    serverUrls: List<String>,
     token: String,
     connectionState: ServerConnectionState,
     connectionMessage: String?,
@@ -188,6 +223,26 @@ private fun AuthenticatedJChatApp(
     val showNavigation = route in destinations.map { it.route }
 
     Scaffold(
+        topBar = {
+            if (connectionState != ServerConnectionState.CONNECTED) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MaterialSymbol("cloud_off", size = 18.sp)
+                        Text(
+                            "Sin conexión con los servidores · se muestran los datos locales disponibles",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        },
         bottomBar = {
             if (showNavigation) {
                 NavigationBar {
@@ -233,9 +288,19 @@ private fun AuthenticatedJChatApp(
             startDestination = "chats",
             modifier = Modifier.padding(innerPadding)
         ) {
-            composable("chats") { ChatsScreen { navController.navigate(it.asRoute()) } }
-            composable("contacts") { ContactsScreen { navController.navigate(it.asRoute()) } }
-            composable("calls") { CallsScreen { navController.navigate(it.asRoute()) } }
+            composable("chats") { ChatsScreen(appViewModel) { navController.navigate(it.asRoute()) } }
+            composable("contacts") {
+                ContactsScreen(
+                    serverUrl = serverUrl,
+                    token = token,
+                    serverConnected = connectionState == ServerConnectionState.CONNECTED,
+                    viewModel = appViewModel,
+                    onOpenConversation = { conversationId ->
+                        navController.navigate("conversation/$conversationId")
+                    }
+                )
+            }
+            composable("calls") { CallsScreen() }
             composable("settings") {
                 SettingsScreen(
                     onOpen = { navController.navigate(it) },
@@ -246,6 +311,7 @@ private fun AuthenticatedJChatApp(
             composable("server") {
                 ServerSettingsScreen(
                     currentUrl = serverUrl,
+                    savedServers = serverUrls,
                     connectionState = connectionState,
                     connectionMessage = connectionMessage,
                     onBack = { navController.popBackStack() },
@@ -274,8 +340,7 @@ private fun AuthenticatedJChatApp(
                 ConversationScreen(
                     backStack.arguments?.getString("id").orEmpty(),
                     appViewModel,
-                    { navController.popBackStack() },
-                    { navController.navigate(it.asRoute()) }
+                    { navController.popBackStack() }
                 )
             }
             composable(

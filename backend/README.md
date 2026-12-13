@@ -182,6 +182,9 @@ The migrated endpoints are:
 - `POST /api/mobile/auth/qr/details` and `/qr/approve` for authenticated QR approval
 - `GET /api/mobile/auth/linked-devices` and
   `DELETE /api/mobile/auth/linked-devices/{sessionId}` for mobile session management
+- `GET /api/mobile/contacts/search?email=...` searches for a single exact email
+  match. It requires an active mobile session and returns only verified,
+  enabled, non-blocked accounts other than the requesting user.
 - `POST /api/auth/register`, `GET /api/auth/verify-email`,
   `POST /api/auth/resend-verification`, and
   `POST /api/mobile/auth/resend-verification`

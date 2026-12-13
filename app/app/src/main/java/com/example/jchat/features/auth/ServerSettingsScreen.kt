@@ -17,6 +17,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +42,7 @@ enum class ServerConnectionState {
 @Composable
 fun ServerSettingsScreen(
     currentUrl: String,
+    savedServers: List<String> = emptyList(),
     connectionState: ServerConnectionState,
     connectionMessage: String?,
     onConnect: (String) -> Unit,
@@ -132,6 +134,25 @@ fun ServerSettingsScreen(
             } else {
                 MaterialSymbol("sync", size = 20.sp, color = MaterialTheme.colorScheme.onPrimary)
                 Text("  Conectar y continuar")
+            }
+        }
+        val otherServers = savedServers.filterNot { it.equals(currentUrl, ignoreCase = true) }
+        if (otherServers.isNotEmpty()) {
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Tus otros servidores",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            otherServers.forEach { savedServer ->
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = connectionState != ServerConnectionState.CHECKING,
+                    onClick = { onConnect(savedServer) }
+                ) {
+                    MaterialSymbol("dns", size = 20.sp)
+                    Text("  $savedServer")
+                }
             }
         }
     }

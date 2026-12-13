@@ -39,6 +39,10 @@ public class GoogleIdentityClient {
         return verifyIdToken(idToken, null, clientId);
     }
 
+    public Map<String, Object> verifyIdToken(String idToken, String expectedClientId) {
+        return verifyIdToken(idToken, null, expectedClientId);
+    }
+
     private Map<String, Object> verifyIdToken(
             String idToken, String expectedNonce, String expectedClientId) {
         if (idToken == null || idToken.isBlank()) {
