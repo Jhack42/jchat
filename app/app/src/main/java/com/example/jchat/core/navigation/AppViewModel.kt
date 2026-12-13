@@ -4,12 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.local.LocalMessage
+import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.SqlCipherChatStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -24,6 +26,8 @@ class AppViewModel : ViewModel() {
     val conversations: StateFlow<List<LocalConversation>> = _conversations.asStateFlow()
     private val _messages = MutableStateFlow<List<LocalMessage>>(emptyList())
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
+    private val _conversationSettingsError = MutableStateFlow<String?>(null)
+    val conversationSettingsError: StateFlow<String?> = _conversationSettingsError.asStateFlow()
     private var messagesJob: Job? = null
 
     fun attachLocalStore(store: SqlCipherChatStore) {
@@ -59,6 +63,22 @@ class AppViewModel : ViewModel() {
         messagesJob?.cancel()
         messagesJob = viewModelScope.launch(Dispatchers.IO) {
             _messages.value = requireNotNull(chatStore).messages(conversationId)
+        }
+    }
+
+    fun updateConversationSettings(conversationId: String, settings: ConversationSettings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _conversationSettingsError.value = null
+            try {
+                val store = requireNotNull(chatStore)
+                store.updateConversationSettings(conversationId, settings)
+                _conversations.value = store.conversations()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                _conversationSettingsError.value =
+                    exception.message ?: "No se pudieron guardar los ajustes del chat."
+            }
         }
     }
 

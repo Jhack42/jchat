@@ -32,11 +32,17 @@ import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.LocalMessage
+import com.example.jchat.data.local.MessageEncryptionMode
 import java.text.DateFormat
 import java.util.Date
 
 @Composable
-fun ConversationScreen(id: String, viewModel: AppViewModel, onBack: () -> Unit) {
+fun ConversationScreen(
+    id: String,
+    viewModel: AppViewModel,
+    onBack: () -> Unit,
+    onOpenInfo: () -> Unit
+) {
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val title = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
@@ -59,6 +65,7 @@ fun ConversationScreen(id: String, viewModel: AppViewModel, onBack: () -> Unit) 
             )
             Text(
                 title,
+                Modifier.clickable(onClick = onOpenInfo).padding(vertical = 8.dp),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold
             )
@@ -114,6 +121,14 @@ private fun MessageRow(message: LocalMessage) {
             ).padding(horizontal = 13.dp, vertical = 9.dp)
         ) {
             Text(message.plaintext, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                when (message.encryptionMode) {
+                    MessageEncryptionMode.E2EE -> "Cifrado de extremo a extremo"
+                    MessageEncryptionMode.PLAINTEXT -> "Sin cifrado E2EE"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Text(
                 DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(message.createdAt)),
                 Modifier.align(Alignment.End),

@@ -1,5 +1,15 @@
-use std::{env, fs, path::PathBuf, str::FromStr};
+use rsa::{RsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 use thiserror::Error;
+
+const DEFAULT_JWT_PUBLIC_KEY_PATH: &str = "keys/realtime-public.pem";
+const MINIMUM_RSA_BITS: usize = 2048;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -15,23 +25,30 @@ pub struct Settings {
     pub heartbeat_timeout_seconds: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct KeyPaths {
+    pub public_key: PathBuf,
+    pub private_key: Option<PathBuf>,
+}
+
 #[derive(Debug, Error)]
 pub enum SettingsError {
-    #[error("missing required environment variable {0}")]
-    Missing(&'static str),
     #[error("invalid value for environment variable {0}")]
     Invalid(&'static str),
-    #[error("could not read JWT public key: {0}")]
-    KeyFile(#[from] std::io::Error),
+    #[error("could not read the public key at {path}: {source}")]
+    KeyFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid RSA public key at {path}: {reason}")]
+    InvalidPublicKey { path: PathBuf, reason: String },
 }
 
 impl Settings {
     pub fn from_env() -> Result<Self, SettingsError> {
-        let public_key_path = required_path("REALTIME_JWT_PUBLIC_KEY_PATH")?;
-        let jwt_public_key = fs::read(public_key_path)?;
-        if jwt_public_key.is_empty() {
-            return Err(SettingsError::Invalid("REALTIME_JWT_PUBLIC_KEY_PATH"));
-        }
+        let key_paths = KeyPaths::from_env();
+        let jwt_public_key = load_public_key(&key_paths.public_key)?;
 
         let settings = Self {
             bind_address: value("REALTIME_BIND_ADDRESS", "0.0.0.0:9020"),
@@ -57,10 +74,81 @@ impl Settings {
     }
 }
 
-fn required_path(name: &'static str) -> Result<PathBuf, SettingsError> {
-    env::var(name)
+impl KeyPaths {
+    pub fn from_env() -> Self {
+        Self {
+            public_key: public_key_path(env::var_os("REALTIME_JWT_PUBLIC_KEY_PATH")),
+            private_key: private_key_path(env::var_os("REALTIME_JWT_PRIVATE_KEY_PATH")),
+        }
+    }
+}
+
+pub fn load_public_key(path: &Path) -> Result<Vec<u8>, SettingsError> {
+    let bytes = fs::read(path).map_err(|source| SettingsError::KeyFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    validate_public_key(path, &bytes)?;
+    Ok(bytes)
+}
+
+pub fn validate_public_key(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
+    let pem = std::str::from_utf8(bytes).map_err(|_| SettingsError::InvalidPublicKey {
+        path: path.to_path_buf(),
+        reason: "el archivo no contiene texto PEM válido".to_owned(),
+    })?;
+    let key =
+        RsaPublicKey::from_public_key_pem(pem).map_err(|_| SettingsError::InvalidPublicKey {
+            path: path.to_path_buf(),
+            reason: "se esperaba una clave pública RSA PEM X.509".to_owned(),
+        })?;
+    if key.n().bits() < MINIMUM_RSA_BITS {
+        return Err(SettingsError::InvalidPublicKey {
+            path: path.to_path_buf(),
+            reason: format!(
+                "la clave tiene {} bits; se requieren al menos {MINIMUM_RSA_BITS}",
+                key.n().bits()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn public_key_path(value: Option<OsString>) -> PathBuf {
+    value
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .map_err(|_| SettingsError::Missing(name))
+        .unwrap_or_else(|| Path::new(DEFAULT_JWT_PUBLIC_KEY_PATH).to_path_buf())
+}
+
+fn private_key_path(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(default_private_key_path)
+}
+
+#[cfg(windows)]
+fn default_private_key_path() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA").map(|directory| {
+        PathBuf::from(directory)
+            .join("JChat")
+            .join("Realtime")
+            .join("keys")
+            .join("realtime-private.pem")
+    })
+}
+
+#[cfg(not(windows))]
+fn default_private_key_path() -> Option<PathBuf> {
+    env::var_os("HOME").map(|directory| {
+        PathBuf::from(directory)
+            .join(".config")
+            .join("jchat")
+            .join("realtime")
+            .join("keys")
+            .join("realtime-private.pem")
+    })
 }
 
 fn value(name: &str, default: &str) -> String {
@@ -72,4 +160,87 @@ fn number<T: FromStr>(name: &'static str, default: T) -> Result<T, SettingsError
         Ok(value) => value.parse().map_err(|_| SettingsError::Invalid(name)),
         Err(_) => Ok(default),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_JWT_PUBLIC_KEY_PATH, SettingsError, load_public_key, public_key_path,
+        validate_public_key,
+    };
+    use rand::rngs::OsRng;
+    use rsa::{
+        RsaPrivateKey,
+        pkcs8::{EncodePublicKey, LineEnding},
+    };
+    use std::{ffi::OsString, path::PathBuf, time::SystemTime};
+
+    #[test]
+    fn uses_internal_public_key_path_when_no_override_is_provided() {
+        assert_eq!(
+            public_key_path(None),
+            PathBuf::from(DEFAULT_JWT_PUBLIC_KEY_PATH)
+        );
+        assert_eq!(
+            public_key_path(Some(OsString::from(""))),
+            PathBuf::from(DEFAULT_JWT_PUBLIC_KEY_PATH)
+        );
+    }
+
+    #[test]
+    fn allows_overriding_the_public_key_path_without_config_files() {
+        let override_path = PathBuf::from("C:\\keys\\realtime-public.pem");
+        assert_eq!(
+            public_key_path(Some(override_path.clone().into_os_string())),
+            override_path
+        );
+    }
+
+    #[test]
+    fn validates_a_supported_rsa_public_pem() {
+        let key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let pem = key
+            .to_public_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        validate_public_key(Path::new("test-public.pem"), pem.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_and_undersized_rsa_public_keys() {
+        let path = PathBuf::from("invalid-public.pem");
+        assert!(matches!(
+            validate_public_key(&path, b"not pem"),
+            Err(SettingsError::InvalidPublicKey { .. })
+        ));
+
+        let key = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let pem = key
+            .to_public_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        assert!(matches!(
+            validate_public_key(&path, pem.as_bytes()),
+            Err(SettingsError::InvalidPublicKey { .. })
+        ));
+    }
+
+    #[test]
+    fn reports_a_missing_public_key_file() {
+        let path = std::env::temp_dir().join(format!(
+            "jchat-realtime-missing-key-{}-{}.pem",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(matches!(
+            load_public_key(&path),
+            Err(SettingsError::KeyFile { .. })
+        ));
+        assert!(!path.exists());
+    }
+
+    use std::path::Path;
 }

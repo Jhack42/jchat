@@ -6,8 +6,23 @@ data class LocalConversation(
     val group: Boolean,
     val lastMessage: String?,
     val lastActivityAt: Long,
-    val remoteUserId: String? = null
+    val remoteUserId: String? = null,
+    val e2eeEnabled: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val notificationSoundUri: String? = null,
+    val vibrationEnabled: Boolean = true
 )
+
+enum class MessageEncryptionMode(val databaseValue: String) {
+    PLAINTEXT("PLAINTEXT"),
+    E2EE("E2EE");
+
+    companion object {
+        fun fromDatabase(value: String): MessageEncryptionMode =
+            entries.firstOrNull { it.databaseValue == value }
+                ?: error("Modo de cifrado de mensaje no válido.")
+    }
+}
 
 data class LocalMessage(
     val id: String,
@@ -15,7 +30,15 @@ data class LocalMessage(
     val createdAt: Long,
     val plaintext: String,
     val deliveryState: String,
-    val isMine: Boolean
+    val isMine: Boolean,
+    val encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT
+)
+
+data class ConversationSettings(
+    val e2eeEnabled: Boolean,
+    val notificationsEnabled: Boolean,
+    val notificationSoundUri: String?,
+    val vibrationEnabled: Boolean
 )
 
 data class PendingPacket(

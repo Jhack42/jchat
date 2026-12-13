@@ -45,19 +45,19 @@ manualmente: Quarkus no aplica migraciones ni crea el esquema al arrancar.
 - **Android:** permite configurar y cambiar entre varios servidores guardados,
   iniciar sesión con correo o Google y conservar la sesión local si el backend
   no responde. SQLCipher protege la base local y la clave de la base se protege
-  con Android Keystore.
+  con Android Keystore. La pantalla de conversación aún no envía mensajes al
+  gateway; las preferencias de cifrado y notificación son locales.
 - **Realtime:** autentica conexiones y enruta paquetes solo entre dispositivos
   conectados al mismo proceso. Las conexiones, presencia y ACK pendientes son
   temporales y en memoria.
 
 **La mensajería completa aún está en desarrollo.** La app Android lee
-conversaciones que existan en su base local, pero todavía no sincroniza chats
-reales desde el backend ni se conecta al gateway. La búsqueda por correo,
-conexiones WebSocket simultáneas a varios servidores, entrega y reintentos
-reales, grupos interoperables y un proveedor E2EE como Signal no están
-terminados. El gateway no guarda mensajes: si el destinatario está desconectado
-no hay entrega posterior desde el servidor. Consulta los README de cada modulo
-para los límites y pasos de configuración concretos.
+conversaciones locales, pero todavía no sincroniza chats reales ni se conecta
+al gateway. La integración de identidad/dispositivo, envío y recepción WebSocket,
+ACK y reconexión siguen pendientes. MLS en Android es una prueba aislada, no un
+proveedor E2EE de producción. El gateway no guarda mensajes: si el destinatario
+está desconectado no hay entrega posterior desde el servidor. Consulta los
+README de cada módulo para límites y configuración concretos.
 
 ## Requisitos
 
@@ -134,17 +134,21 @@ compila con `-PjchatBackendUrl=http://<IP-ALCANZABLE>:9016`. Consulta
 
 ### 4. Gateway Realtime
 
-Desde `realtime/`, configura la clave **pública** RSA de Quarkus y ejecuta:
+Desde `realtime/`, genera el par de claves una vez por entorno y ejecuta el
+gateway:
 
 ```powershell
 Set-Location realtime
-$env:REALTIME_JWT_PUBLIC_KEY_PATH = "C:\ruta\segura\realtime-public.pem"
-cargo run --release
+cargo run -- keys generate
+cargo run --release -- run
 ```
 
-El gateway escucha por defecto en el puerto `9020`. Quarkus conserva la clave
-privada de firma; no la copies al gateway. `.env.example` documenta los límites
-configurables, pero el proceso Rust no carga `.env` automáticamente.
+El generador guarda la pública en `realtime/keys/realtime-public.pem` y la
+privada fuera del proyecto, en `%LOCALAPPDATA%\JChat\Realtime\keys`. Configura
+las rutas que imprime como variables de entorno de Quarkus. Realtime valida
+tokens con la pública; no necesita ni incluye la privada. No se requieren
+archivos `.env`. Consulta [la guía de Realtime](realtime/README.md) para
+rotación y despliegue.
 
 ## Pruebas
 

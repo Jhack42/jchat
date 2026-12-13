@@ -20,6 +20,8 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   local, la app conserva la pantalla autenticada en lugar de volver al login.
 - Búsqueda exacta de cuentas verificadas por correo en el servidor conectado.
 - Inicio de una conversación directa local desde un resultado de búsqueda.
+- Pantalla local de información por conversación, preferencias guardadas de
+  notificaciones/sonido/vibración y visualización del modo E2EE de cada mensaje.
 - Tema claro/oscuro y colores dinámicos.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
@@ -34,9 +36,10 @@ una base SQLite sin cifrar. La base incluye estructuras locales para:
 
 - servidores, cuentas y contactos;
 - conversaciones directas o grupales y sus participantes;
-- mensajes, contenido legible localmente y sobres E2EE;
+- mensajes, contenido legible localmente, sobres y modo de cifrado por mensaje;
 - estado de entrega y paquetes pendientes para futuros reintentos;
 - estado de proveedores de cifrado E2EE.
+- preferencia E2EE y ajustes de notificación por conversación.
 
 Los mensajes locales se consultan desde SQLCipher para las pantallas de chats y
 conversación. La clave envuelta y los archivos de base de datos se excluyen de
@@ -44,23 +47,40 @@ las copias de seguridad de Android: no es posible restaurar esa base en otro
 dispositivo sin su clave original. Borrar los datos o desinstalar la app elimina
 el acceso a los chats locales.
 
-## Límites actuales
+## Estado de mensajería y límites
 
-La persistencia cifrada y las interfaces de lectura están preparadas, pero la
-sincronización que las llenaría todavía no está conectada al backend ni al
-gateway Rust. Por eso una instalación nueva muestra chats vacíos, sin mensajes
-inventados. También siguen pendientes:
+La pantalla de conversación todavía guarda los mensajes localmente; Android no
+está conectado al WebSocket de Realtime. Por tanto, **no se entregan mensajes a
+otras personas ni se sincronizan entre dispositivos**. Un estado local
+`QUEUED` no significa que el gateway lo haya recibido.
 
-- sincronización y entrega real de mensajes, ACKs y reintentos automáticos;
+La app muestra el modo de cifrado guardado por mensaje para que el receptor no
+use la preferencia local del usuario como sustituto de los metadatos del
+remitente. Sin embargo, actualmente no hay mensajes entrantes de Realtime. MLS
+solo existe en `poc/mls-android` y no se integra aquí; el E2EE está desactivado
+y no puede habilitarse como función. La pantalla de información lo señala y
+explica que TLS y SQLCipher no sustituyen E2EE.
+
+Los ajustes de notificación por conversación se guardan localmente, pero no
+generan notificaciones hasta que se conecte la recepción de mensajes. La
+sección de enlaces se deriva del texto local; envío/recepción de fotografías,
+vídeos y archivos aún no está implementado. También siguen pendientes:
+
+- alta segura de identidad/dispositivo desde Android y emisión/renovación del
+  token de Realtime;
+- conexión WebSocket compartida por dispositivo, envío, recepción, ACK,
+  reconexión y sincronización;
+- APIs de conversación/destinatarios en Quarkus y entrega pendiente duradera;
 - conexiones WebSocket simultáneas a varios servidores;
 - alta y administración funcional de grupos;
 - llamadas de voz/video;
-- integración de Signal u otro proveedor E2EE;
 - sincronización del perfil, privacidad y preferencias de notificaciones.
 
-La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola; el
-cliente de Realtime y el flujo de cifrado aún deben conectarse a ese
-almacenamiento.
+La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.
+Nginx ya enruta `/api/` a Quarkus y `/ws` al gateway con los encabezados de
+upgrade necesarios; no se modificó esa configuración. Para producción, el
+origen público debe usar HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante
+del Nginx documentado).
 
 ## Requisitos y configuración
 

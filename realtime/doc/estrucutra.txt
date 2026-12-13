@@ -101,5 +101,4 @@ realtime/
 ├── Cargo.lock
 ├── Dockerfile
 ├── .dockerignore
-├── .env.example
 └── README.md

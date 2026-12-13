@@ -172,7 +172,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         plaintext: String,
         encryptedEnvelope: ByteArray,
         deliveryState: String,
-        isMine: Boolean
+        isMine: Boolean,
+        encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT
     ) {
         require(encryptedEnvelope.isNotEmpty()) { "El mensaje debe tener un sobre E2EE." }
         require(deliveryState in DELIVERY_STATES) { "Estado de entrega no válido." }
@@ -188,6 +189,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 put("encrypted_envelope", encryptedEnvelope)
                 put("delivery_state", deliveryState)
                 put("sender_is_local", if (isMine) 1 else 0)
+                put("encryption_mode", encryptionMode.databaseValue)
             }
             database.insertOrThrow("messages", null, messageValues)
 
@@ -216,6 +218,23 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         } finally {
             database.endTransaction()
         }
+    }
+
+    fun updateConversationSettings(conversationId: String, settings: ConversationSettings) {
+        val values = ContentValues().apply {
+            put("e2ee_enabled", if (settings.e2eeEnabled) 1 else 0)
+            put("notifications_enabled", if (settings.notificationsEnabled) 1 else 0)
+            put("notification_sound_uri", settings.notificationSoundUri)
+            put("vibration_enabled", if (settings.vibrationEnabled) 1 else 0)
+        }
+        check(
+            requireDatabase().update(
+                "conversations",
+                values,
+                "conversation_id = ?",
+                arrayOf(conversationId)
+            ) == 1
+        ) { "La conversación local no existe." }
     }
 
     fun saveConversationMember(conversationId: String, identityRef: String, serverOrigin: String) {
@@ -278,7 +297,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    (SELECT m.plaintext FROM messages m
                     WHERE m.conversation_id = c.conversation_id
                     ORDER BY m.created_at DESC LIMIT 1) AS last_message,
-                   c.peer_remote_user_id
+                   c.peer_remote_user_id, c.e2ee_enabled, c.notifications_enabled,
+                   c.notification_sound_uri, c.vibration_enabled
             FROM conversations c
             ORDER BY c.last_activity_at DESC
             """.trimIndent(),
@@ -294,7 +314,11 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             group = rows.getString(2) == "GROUP",
                             lastMessage = if (rows.isNull(4)) null else rows.getString(4),
                             lastActivityAt = rows.getLong(3),
-                            remoteUserId = if (rows.isNull(5)) null else rows.getString(5)
+                            remoteUserId = if (rows.isNull(5)) null else rows.getString(5),
+                            e2eeEnabled = rows.getInt(6) == 1,
+                            notificationsEnabled = rows.getInt(7) == 1,
+                            notificationSoundUri = if (rows.isNull(8)) null else rows.getString(8),
+                            vibrationEnabled = rows.getInt(9) == 1
                         )
                     )
                 }
@@ -305,7 +329,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun messages(conversationId: String): List<LocalMessage> {
         val cursor = requireDatabase().rawQuery(
             """
-            SELECT message_id, sender_identity_ref, created_at, plaintext, delivery_state, sender_is_local
+            SELECT message_id, sender_identity_ref, created_at, plaintext, delivery_state,
+                   sender_is_local, encryption_mode
             FROM messages
             WHERE conversation_id = ?
             ORDER BY created_at
@@ -322,7 +347,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             createdAt = rows.getLong(2),
                             plaintext = rows.getString(3),
                             deliveryState = rows.getString(4),
-                            isMine = rows.getInt(5) == 1
+                            isMine = rows.getInt(5) == 1,
+                            encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(6))
                         )
                     )
                 }
@@ -377,6 +403,19 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 database.beginTransaction()
                 try {
                     database.execSQL("ALTER TABLE conversations ADD COLUMN peer_remote_user_id TEXT")
+                    addConversationSettings(database)
+                    addMessageEncryptionMode(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            2 -> {
+                database.beginTransaction()
+                try {
+                    addConversationSettings(database)
+                    addMessageEncryptionMode(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -386,6 +425,26 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
+    }
+
+    private fun addConversationSettings(database: SQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE conversations ADD COLUMN e2ee_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+        database.execSQL(
+            "ALTER TABLE conversations ADD COLUMN notifications_enabled INTEGER NOT NULL DEFAULT 1"
+        )
+        database.execSQL("ALTER TABLE conversations ADD COLUMN notification_sound_uri TEXT")
+        database.execSQL(
+            "ALTER TABLE conversations ADD COLUMN vibration_enabled INTEGER NOT NULL DEFAULT 1"
+        )
+    }
+
+    private fun addMessageEncryptionMode(database: SQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE messages ADD COLUMN encryption_mode TEXT NOT NULL DEFAULT 'PLAINTEXT' "
+                    + "CHECK (encryption_mode IN ('PLAINTEXT', 'E2EE'))"
+        )
     }
 
     private fun requireDatabase(): SQLiteDatabase =
@@ -471,7 +530,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 2
+        const val DATABASE_VERSION = 3
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"
@@ -517,7 +576,11 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 kind TEXT NOT NULL CHECK (kind IN ('DIRECT', 'GROUP')),
                 title TEXT NOT NULL,
                 last_activity_at INTEGER NOT NULL DEFAULT 0,
-                peer_remote_user_id TEXT
+                peer_remote_user_id TEXT,
+                e2ee_enabled INTEGER NOT NULL DEFAULT 0,
+                notifications_enabled INTEGER NOT NULL DEFAULT 1,
+                notification_sound_uri TEXT,
+                vibration_enabled INTEGER NOT NULL DEFAULT 1
             )
             """.trimIndent(),
             """
@@ -537,6 +600,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 created_at INTEGER NOT NULL,
                 plaintext TEXT NOT NULL,
                 encrypted_envelope BLOB NOT NULL,
+                encryption_mode TEXT NOT NULL CHECK (encryption_mode IN ('PLAINTEXT', 'E2EE')),
                 delivery_state TEXT NOT NULL CHECK (
                     delivery_state IN ('QUEUED', 'SENT', 'DELIVERED', 'FAILED')
                 )

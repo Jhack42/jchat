@@ -49,6 +49,7 @@ import com.example.jchat.features.auth.MobileAccountScreen
 import com.example.jchat.features.auth.ServerConnectionState
 import com.example.jchat.features.auth.ServerSettingsScreen
 import com.example.jchat.features.conversation.ConversationScreen
+import com.example.jchat.features.conversation.ConversationInfoScreen
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
@@ -340,8 +341,22 @@ private fun AuthenticatedJChatApp(
                 ConversationScreen(
                     backStack.arguments?.getString("id").orEmpty(),
                     appViewModel,
-                    { navController.popBackStack() }
+                    { navController.popBackStack() },
+                    {
+                        navController.navigate(
+                            "conversation-info/${backStack.arguments?.getString("id").orEmpty()}"
+                        )
+                    }
                 )
+            }
+            composable(
+                "conversation-info/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                ConversationInfoScreen(
+                    backStack.arguments?.getString("id").orEmpty(),
+                    appViewModel
+                ) { navController.popBackStack() }
             }
             composable(
                 "contact/{id}",

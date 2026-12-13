@@ -27,6 +27,7 @@ backend/logs/
 
 # Rust build output
 realtime/target/
+realtime/keys/
 
 # Generated native build archive
 /quarkus-java-native_plantlla de login.zip
