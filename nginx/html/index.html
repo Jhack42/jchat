@@ -247,7 +247,8 @@
         </div>
     </div>
     <section class="routing" aria-label="Reglas de enrutamiento">
-        <div class="route-row"><span class="route-path">/ y /api/*</span><span class="route-target">Next.js · 127.0.0.1:3000</span></div>
+        <div class="route-row"><span class="route-path">/</span><span class="route-target">Panel NGINX · nginx/html/index.html</span></div>
+        <div class="route-row"><span class="route-path">/login, /admin/* y /api/*</span><span class="route-target">Next.js · 127.0.0.1:3000</span></div>
         <div class="route-row"><span class="route-path">/bak/{api/*}</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
         <div class="route-row"><span class="route-path">/ws</span><span class="route-target">Rust WebSocket · 127.0.0.1:9020</span></div>
         <div class="route-row"><span class="route-path">/ws/{ruta Rust}</span><span class="route-target">Rust · NGINX quita /ws · 127.0.0.1:9020</span></div>
@@ -313,7 +314,7 @@
 
     async function checkWeb() {
         try {
-            const response = await request("/");
+            const response = await request("/login");
             if (response.ok) {
                 showResult("web", "online", "Online", "Next.js respondió a través de NGINX.");
             } else if (response.status === 502 || response.status === 504) {
