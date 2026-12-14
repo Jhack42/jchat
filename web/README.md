@@ -5,17 +5,19 @@ CSS.
 
 ## Desarrollo
 
-Configura la URL del backend en `web/.env`:
+Configura en `web/.env` el origen de NGINX:
 
 ```env
-BACKEND_API_URL=http://192.168.1.43:9016
+NGINX_API_URL=http://127.0.0.1:8080
 ```
 
-La variable se usa desde el servidor Next.js y no se expone al navegador.
-Para federación, configura `BACKEND_API_URL` con una dirección directa del
-backend a la que también puedan conectarse los servidores pares; no uses aquí
-el dominio del frontend. La web administra el backend, pero las conexiones de
-federación se realizan directamente entre backends.
+La variable solo se usa en el servidor Next.js y no se expone al navegador.
+Next.js envía las peticiones de backend a `/bak/api/...` en NGINX; NGINX quita
+`/bak` y las reenvía a Quarkus en `9016`. El valor de la variable es el origen,
+sin `/bak` ni `/api`. Las rutas de la web como `/api/admin/realtime/*` siguen
+siendo Route Handlers de Next.js. Para Rust, NGINX conserva `/ws` para el
+WebSocket y quita ese prefijo de `/ws/{ruta Rust}` antes de reenviar a
+`9020`; la web nunca se conecta directamente a Quarkus ni a Rust.
 El Route Handler `/api/auth/login` reenvía las credenciales a
 `/api/auth/login` del backend y conserva la cookie HttpOnly de sesión.
 El registro se envía desde `/register` a `/api/auth/register`; la asignación del
@@ -42,10 +44,10 @@ Ejecuta el servidor de desarrollo desde esta carpeta:
 pnpm dev
 ```
 
-La aplicación estará disponible en `http://localhost:3000` (o en el puerto
-3000 de la IP `192.168.1.43` de esta computadora). Next.js permite ese host
-para los recursos y WebSocket de HMR en desarrollo. Limita el servidor a una
-red de confianza; no lo expongas a Internet.
+Next.js escucha en `http://localhost:3000`; para navegación normal abre el
+origen público de NGINX, normalmente `http://localhost:8080` en desarrollo o
+el dominio configurado en producción. Mantén el puerto `3000` accesible solo
+desde NGINX y no lo expongas a Internet.
 
 ## Rutas
 
@@ -70,8 +72,9 @@ abre `/`. El shell compartido de `src/components/layout` reúne la barra
 superior, navegación lateral y contenido; cada módulo vive en su propia ruta
 bajo `/dashboard` y hereda la misma protección de sesión.
 La sección `/admin/realtime` requiere `ROLE_ADMIN`, consulta Quarkus a través
-de Route Handlers protegidos y actualiza cada cinco segundos. Quarkus consulta
-el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
+de Route Handlers protegidos y actualiza cada cinco segundos. El flujo es
+navegador → NGINX → Next.js → NGINX `/bak/api/...` → Quarkus → Rust.
+Quarkus consulta el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
 [`../realtime/README.md`](../realtime/README.md) para configurarlo. La tabla
 solo muestra metadatos que Rust obtiene del JWT validado y del ciclo de vida
 del socket; no incluye direcciones IP.

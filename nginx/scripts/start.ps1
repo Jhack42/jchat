@@ -3,7 +3,7 @@
 Assert-NginxExecutable
 Initialize-NginxDirectories
 Assert-NginxStopped
-Assert-Port8080Available
+Assert-NginxPortsAvailable
 Invoke-Nginx @('-t')
 Invoke-Nginx @()
 

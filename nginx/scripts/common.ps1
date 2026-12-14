@@ -70,11 +70,13 @@ function Assert-NginxStopped {
     }
 }
 
-function Assert-Port8080Available {
-    $listeners = @(Get-NetTCPConnection -State Listen -LocalPort 8080 -ErrorAction SilentlyContinue)
-    if ($listeners.Count -gt 0) {
-        $processIds = ($listeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ', '
-        throw "El puerto TCP 8080 ya esta ocupado (PID(s): $processIds). No se iniciara otra instancia."
+function Assert-NginxPortsAvailable {
+    foreach ($port in @(8080)) {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+        if ($listeners.Count -gt 0) {
+            $processIds = ($listeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ', '
+            throw "El puerto TCP $port ya esta ocupado (PID(s): $processIds). No se iniciara otra instancia."
+        }
     }
 }
 

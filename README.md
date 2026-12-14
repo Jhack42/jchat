@@ -97,11 +97,10 @@ configurar además las credenciales, claves y migraciones indicadas en
 
 ### 2. Web
 
-Desde `web/`, configura `BACKEND_API_URL` en `.env` para que apunte al backend,
-no al dominio del frontend:
+Desde `web/`, configura `NGINX_API_URL` en `.env` con el origen de NGINX:
 
 ```env
-BACKEND_API_URL=http://localhost:9016
+NGINX_API_URL=http://127.0.0.1:8080
 ```
 
 Instala dependencias y ejecuta:
@@ -112,10 +111,20 @@ pnpm install
 pnpm dev
 ```
 
-La web queda en `http://localhost:3000`. Si frontend y backend usan distintos
-dominios u orígenes, agrega el origen exacto del frontend a
-`AUTH_CORS_ORIGINS` y `AUTH_FRONTEND_ORIGIN` en Quarkus. No uses `*` con
-cookies de sesión.
+Next.js escucha en `http://localhost:3000`; para usar la aplicación entra por
+NGINX en `http://localhost:8080`. Next.js consulta Quarkus por
+`/bak/api/...`; NGINX quita `/bak` y conserva las rutas actuales del backend.
+Las rutas web `/api/...` siguen yendo a Next.js. El endpoint WebSocket Rust
+permanece en `/ws`, y las rutas HTTP de Rust usan `/ws/{ruta}`. Agrega el
+origen público exacto de la web a `AUTH_CORS_ORIGINS` y `AUTH_FRONTEND_ORIGIN`
+en Quarkus. No uses `*` con cookies de sesión.
+
+Desde `nginx/`, inicia NGINX después de Quarkus, Rust y Next.js:
+
+```powershell
+Set-Location nginx
+.\scripts\start.ps1
+```
 
 ### 3. Android
 

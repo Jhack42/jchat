@@ -1,3 +1,5 @@
+import { resolveNginxBackendUrl } from "../../../lib/nginxBackendUrl";
+
 function isHealthResponse(value: unknown): value is { authenticated: boolean } {
   return (
     typeof value === "object" &&
@@ -8,34 +10,14 @@ function isHealthResponse(value: unknown): value is { authenticated: boolean } {
 }
 
 export async function GET() {
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
+  const resolvedHealthUrl = resolveNginxBackendUrl("/api/auth/check");
+  if (!resolvedHealthUrl.ok) {
     return Response.json(
       { connected: false },
       { headers: { "Cache-Control": "no-store" } },
     );
   }
-
-  let healthUrl: URL;
-  try {
-    healthUrl = new URL("/api/auth/check", backendBaseUrl);
-  } catch {
-    return Response.json(
-      { connected: false },
-      { headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
-  if (
-    !["http:", "https:"].includes(healthUrl.protocol) ||
-    healthUrl.username ||
-    healthUrl.password
-  ) {
-    return Response.json(
-      { connected: false },
-      { headers: { "Cache-Control": "no-store" } },
-    );
-  }
+  const healthUrl = resolvedHealthUrl.url;
 
   try {
     const response = await fetch(healthUrl, {

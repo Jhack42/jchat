@@ -1,3 +1,5 @@
+import { resolveNginxBackendUrl } from "../../../../lib/nginxBackendUrl";
+
 function errorResponse(message: string, status: number) {
   return Response.json(
     { success: false, message },
@@ -5,37 +7,21 @@ function errorResponse(message: string, status: number) {
   );
 }
 
-function resolveBackendUrl(path: string): URL | Response {
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
-    return errorResponse("Falta configurar BACKEND_API_URL en el servidor web.", 500);
-  }
-
-  let backendUrl: URL;
-  try {
-    backendUrl = new URL(path, backendBaseUrl);
-  } catch {
-    return errorResponse("BACKEND_API_URL no es una URL válida.", 500);
-  }
-
-  if (
-    !["http:", "https:"].includes(backendUrl.protocol) ||
-    backendUrl.username ||
-    backendUrl.password
-  ) {
-    return errorResponse("BACKEND_API_URL debe ser una URL HTTP o HTTPS válida.", 500);
-  }
-
-  return backendUrl;
-}
-
 export async function proxyFederationRequest(
   request: Request,
   path: string,
   method: "GET" | "POST",
 ) {
-  const backendUrl = resolveBackendUrl(path);
-  if (backendUrl instanceof Response) return backendUrl;
+  const resolvedBackendUrl = resolveNginxBackendUrl(path);
+  if (!resolvedBackendUrl.ok) {
+    return errorResponse(
+      resolvedBackendUrl.reason === "missing"
+        ? "Falta configurar NGINX_API_URL en el servidor web."
+        : "NGINX_API_URL o la ruta del backend no es válida.",
+      500,
+    );
+  }
+  const backendUrl = resolvedBackendUrl.url;
 
   const headers = new Headers({
     Accept: request.headers.get("accept") ?? "*/*",

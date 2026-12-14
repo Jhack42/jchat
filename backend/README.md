@@ -252,9 +252,12 @@ key at `${user.home}/.jchat/federation-signing-key.pem`; keep this file private
 and include it in a protected backup. One server identity may be reachable at
 multiple backend domains and ports; each descriptor uses the direct backend
 origin that received the request. When an alliance is initiated from the web
-admin, the local backend origin advertised to the peer comes from
-`BACKEND_API_URL` in the web server configuration. That URL must be a backend
-address reachable by peer servers, not the frontend URL.
+admin, the local backend origin advertised to the peer comes from the public
+request origin forwarded by the web application. Configure `NGINX_API_URL` in
+the web server with the NGINX origin (for example
+`http://127.0.0.1:8080`); the web calls Quarkus through `/bak/api/...`, and
+NGINX removes `/bak` before proxying to this backend. Public federation routes
+remain under `/api/federation/v1/...` and are proxied by the web application.
 
 On an existing database, apply the schema changes required for the federation
 tables and a stable local server UUID before enabling federation. In Dashboard

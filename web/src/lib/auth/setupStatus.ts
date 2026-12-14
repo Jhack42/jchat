@@ -1,4 +1,5 @@
 import "server-only";
+import { resolveNginxBackendUrl } from "../nginxBackendUrl";
 
 export type SetupStatus = {
   registrationOpen: boolean;
@@ -24,37 +25,20 @@ function isSetupStatus(value: unknown): value is SetupStatus {
 }
 
 export async function getSetupStatus(): Promise<SetupStatusResult> {
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
+  const resolvedBackendUrl = resolveNginxBackendUrl(
+    "/api/auth/setup/status",
+  );
+  if (!resolvedBackendUrl.ok) {
     return {
       ok: false,
       httpStatus: 500,
-      message: "Falta configurar BACKEND_API_URL en el servidor web.",
+      message:
+        resolvedBackendUrl.reason === "missing"
+          ? "Falta configurar NGINX_API_URL en el servidor web."
+          : "NGINX_API_URL o la ruta del backend no es válida.",
     };
   }
-
-  let backendUrl: URL;
-  try {
-    backendUrl = new URL("/api/auth/setup/status", backendBaseUrl);
-  } catch {
-    return {
-      ok: false,
-      httpStatus: 500,
-      message: "BACKEND_API_URL no es una URL válida.",
-    };
-  }
-
-  if (
-    !["http:", "https:"].includes(backendUrl.protocol) ||
-    backendUrl.username ||
-    backendUrl.password
-  ) {
-    return {
-      ok: false,
-      httpStatus: 500,
-      message: "BACKEND_API_URL debe ser una URL HTTP o HTTPS válida.",
-    };
-  }
+  const backendUrl = resolvedBackendUrl.url;
 
   let response: Response;
   try {

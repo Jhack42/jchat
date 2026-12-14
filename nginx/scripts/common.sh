@@ -82,9 +82,11 @@ assert_nginx_running() {
     fi
 }
 
-assert_port_8080_available() {
-    if command -v ss >/dev/null 2>&1 && [ -n "$(ss -H -ltn 'sport = :8080')" ]; then
-        printf 'El puerto TCP 8080 ya esta ocupado. No se iniciara otra instancia.\n' >&2
-        return 1
-    fi
+assert_nginx_ports_available() {
+    for port in 8080; do
+        if command -v ss >/dev/null 2>&1 && [ -n "$(ss -H -ltn "sport = :$port")" ]; then
+            printf 'El puerto TCP %s ya esta ocupado. No se iniciara otra instancia.\n' "$port" >&2
+            return 1
+        fi
+    done
 }

@@ -1,3 +1,5 @@
+import { resolveNginxBackendUrl } from "../../../lib/nginxBackendUrl";
+
 type ProxyOptions = {
   forwardCookies?: boolean;
   frontendOrigin?: string;
@@ -75,33 +77,18 @@ function resolveBackendUrl(
     | "qr/exchange"
     | "check",
 ): URL | Response {
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
+  const resolvedBackendUrl = resolveNginxBackendUrl(
+    `/api/auth/${endpoint}`,
+  );
+  if (!resolvedBackendUrl.ok) {
     return errorResponse(
-      "Falta configurar BACKEND_API_URL en el servidor web.",
+      resolvedBackendUrl.reason === "missing"
+        ? "Falta configurar NGINX_API_URL en el servidor web."
+        : "NGINX_API_URL no es una URL HTTP o HTTPS válida.",
       500,
     );
   }
-
-  let backendUrl: URL;
-  try {
-    backendUrl = new URL(`/api/auth/${endpoint}`, backendBaseUrl);
-  } catch {
-    return errorResponse("BACKEND_API_URL no es una URL válida.", 500);
-  }
-
-  if (
-    !["http:", "https:"].includes(backendUrl.protocol) ||
-    backendUrl.username ||
-    backendUrl.password
-  ) {
-    return errorResponse(
-      "BACKEND_API_URL debe ser una URL HTTP o HTTPS válida.",
-      500,
-    );
-  }
-
-  return backendUrl;
+  return resolvedBackendUrl.url;
 }
 
 export async function proxyAuthRequest(

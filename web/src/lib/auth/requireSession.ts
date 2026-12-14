@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { resolveNginxBackendUrl } from "../nginxBackendUrl";
 import type { AuthenticatedUser } from "../../types/auth";
 
 type AuthCheckResponse = {
@@ -37,25 +38,11 @@ export async function requireSession(): Promise<AuthenticatedUser> {
     redirect("/login");
   }
 
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
+  const resolvedCheckUrl = resolveNginxBackendUrl("/api/auth/check");
+  if (!resolvedCheckUrl.ok) {
     redirect("/login");
   }
-
-  let checkUrl: URL;
-  try {
-    checkUrl = new URL("/api/auth/check", backendBaseUrl);
-  } catch {
-    redirect("/login");
-  }
-
-  if (
-    !["http:", "https:"].includes(checkUrl.protocol) ||
-    checkUrl.username ||
-    checkUrl.password
-  ) {
-    redirect("/login");
-  }
+  const checkUrl = resolvedCheckUrl.url;
 
   let response: Response;
   try {

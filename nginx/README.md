@@ -2,9 +2,14 @@
 
 Esta configuracion independiente vive en `nginx/` y enruta:
 
-- `/api/` a Quarkus en `127.0.0.1:9016`.
-- `/ws` a Rust WebSocket Gateway en `127.0.0.1:9020`.
-- Escucha en HTTP `8080` para `jchat.jakdev.com`.
+- `/` y `/api/` a Next.js en `127.0.0.1:3000`.
+- `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
+  reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
+  `/api/auth/login`.
+- `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
+  `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
+- Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
+  esta disponible en `/__health/diagnostics`.
 
 La configuracion principal es `conf/nginx.conf`; incluye el sitio en
 `sites/jchat.conf`. El `map` esta en contexto `http`, fuera de `server`.
@@ -14,7 +19,10 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 
 ## Requisitos y binarios
 
-- Inicia Quarkus en el puerto `9016` y el gateway Rust en `9020`.
+- Inicia Next.js en el puerto `3000`, Quarkus en `9016` y Rust en `9020`.
+- Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
+  origen de NGINX; Next.js agrega `/bak/api/...` a las llamadas de Quarkus.
+  No apuntes Next.js directamente a Quarkus.
 - Usa una distribucion **nativa** de NGINX para cada sistema operativo; no
   compartas el ejecutable de Windows con Ubuntu ni a la inversa.
 - No se versiona ningun binario. Descarga NGINX desde
@@ -83,59 +91,61 @@ ejecucion con `chmod +x bin/linux/nginx`.
 
 ## Panel de diagnóstico
 
-Abre `http://localhost:8080/` para ver el panel. Se actualiza automáticamente
-cada 15 segundos y también tiene un botón de actualización manual.
+La aplicacion Next.js se publica en `http://localhost:8080/`. El panel de
+diagnostico de infraestructura esta en
+`http://localhost:8080/__health/diagnostics`; se actualiza cada 15 segundos.
 
 - NGINX se comprueba mediante `GET /__health/nginx`.
-- Quarkus se sondea a través de `/api/`. Una respuesta HTTP 4xx confirma que el
-  backend respondió; 502/504 indica que NGINX no pudo conectarse al upstream.
+- Next.js se comprueba a traves de `/`.
+- Quarkus se sondea mediante `/__health/backend`, una ruta de diagnostico que
+  llega al upstream y no reemplaza el proxy publico hacia Next.js.
 - Rust se comprueba con su endpoint real `/health/ready`, publicado por NGINX
   como `/__health/gateway`.
 
-El sondeo de Quarkus solo verifica conectividad HTTP; no consulta el endpoint
-`/api/health/connections`, que incluye estadísticas y estados de dependencias.
-Esto evita mostrar esos datos en el panel público y no sustituye un health
-check de base de datos.
+El sondeo de Quarkus solo verifica conectividad HTTP; no consulta su estado de
+base de datos ni publica datos administrativos.
 
 ## Puertos, pruebas y Cloudflare Tunnel
 
-Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Los puertos
-`9016` y `9020` deben estar escuchando por Quarkus y Rust, respectivamente.
+Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Next.js,
+Quarkus y Rust deben escuchar en `3000`, `9016` y `9020`.
 
 Windows:
 
 ```powershell
-Get-NetTCPConnection -State Listen -LocalPort 8080,9016,9020 -ErrorAction SilentlyContinue
+Get-NetTCPConnection -State Listen -LocalPort 3000,8080,9016,9020 -ErrorAction SilentlyContinue
 Test-NetConnection 127.0.0.1 -Port 9016
 Test-NetConnection 127.0.0.1 -Port 9020
 ```
 
-Antes de arrancar, que no aparezca `8080` en el primer resultado es lo esperado;
-los dos `Test-NetConnection` deben devolver `TcpTestSucceeded: True` cuando los
-servicios esten iniciados.
+Antes de iniciar NGINX, que no aparezca `8080` es lo esperado; Next.js,
+Quarkus y Rust deben estar escuchando.
 
 Ubuntu:
 
 ```bash
 sudo ss -ltnp 'sport = :8080'
+sudo ss -ltnp 'sport = :3000'
 sudo ss -ltnp 'sport = :9016'
 sudo ss -ltnp 'sport = :9020'
 ```
 
-Antes de arrancar, `8080` debe no tener listener; `9016` y `9020` deben tener
-listeners de los servicios backend. Comprueba el panel y las sondas con:
+Antes de arrancar NGINX, `8080` debe estar libre; `3000`, `9016` y `9020`
+deben tener listeners de Next.js, Quarkus y Rust. Comprueba la web,
+el panel de diagnostico y las sondas con:
 
 ```bash
 curl -i http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/__health/diagnostics
 curl -i http://127.0.0.1:8080/__health/nginx
+curl -i http://127.0.0.1:8080/__health/backend
 curl -i http://127.0.0.1:8080/__health/gateway
-curl -i http://127.0.0.1:8080/api/
 ```
 
-`/__health/gateway` debe responder `200` y `ready`. `/api/` puede responder
-`404` si Quarkus no define un recurso raíz; eso confirma que respondió. `502`
-o `504` indican un problema al contactar al upstream. Para diagnosticar, consulta
-`logs/error.log` y `logs/access.log`; ambos se guardan en esta carpeta.
+`/__health/gateway` debe responder `200` y `ready`. La sonda de Quarkus puede
+responder `404` cuando no define un recurso raiz; eso confirma que el upstream
+respondio. `502` o `504` indican un problema al contactar al upstream. Para
+diagnosticar, consulta `logs/error.log` y `logs/access.log`.
 
 Para probar desde otro equipo de la LAN, usa la IP del equipo que ejecuta
 JChat con el puerto `8080` y permite ese puerto en el Firewall de Windows para
@@ -143,7 +153,9 @@ la red privada. En Android no uses `127.0.0.1`: esa direccion apunta al propio
 telefono.
 
 Configura el hostname del tunel de Cloudflare para que el origen sea
-`http://127.0.0.1:8080`, por ejemplo:
+`http://127.0.0.1:8080`, por ejemplo. `cloudflared` establece `CF-Visitor` y
+NGINX usa ese valor para preservar el esquema publico al reenviar solicitudes
+a Next.js:
 
 ```yaml
 ingress:

@@ -1,32 +1,10 @@
+import { resolveNginxBackendUrl } from "../../../lib/nginxBackendUrl";
+
 function errorResponse(message: string, status: number) {
   return Response.json(
     { success: false, message },
     { status, headers: { "Cache-Control": "no-store" } },
   );
-}
-
-function resolveBackendUrl(path: string): URL | Response {
-  const backendBaseUrl = process.env.BACKEND_API_URL;
-  if (!backendBaseUrl) {
-    return errorResponse("Falta configurar BACKEND_API_URL en el servidor web.", 500);
-  }
-
-  let backendUrl: URL;
-  try {
-    backendUrl = new URL(path, backendBaseUrl);
-  } catch {
-    return errorResponse("BACKEND_API_URL no es una URL válida.", 500);
-  }
-
-  if (
-    !["http:", "https:"].includes(backendUrl.protocol) ||
-    backendUrl.username ||
-    backendUrl.password
-  ) {
-    return errorResponse("BACKEND_API_URL debe ser una URL HTTP o HTTPS válida.", 500);
-  }
-
-  return backendUrl;
 }
 
 function getRequestOrigins(request: Request): Set<string> {
@@ -62,6 +40,52 @@ function getRequestOrigins(request: Request): Set<string> {
   return origins;
 }
 
+function getPublicOrigin(request: Request): string {
+  const requestUrl = new URL(request.url);
+  const forwardedProtocol = request.headers
+    .get("x-forwarded-proto")
+    ?.split(",", 1)[0]
+    .trim()
+    .toLowerCase();
+  const protocol =
+    forwardedProtocol === "http" || forwardedProtocol === "https"
+      ? forwardedProtocol
+      : requestUrl.protocol.slice(0, -1);
+  const forwardedHost = request.headers
+    .get("x-forwarded-host")
+    ?.split(",", 1)[0]
+    .trim();
+
+  if (forwardedHost && !/[/?#@\s]/.test(forwardedHost)) {
+    try {
+      const candidate = new URL(`${protocol}://${forwardedHost}`);
+      if (candidate.host.toLowerCase() === forwardedHost.toLowerCase()) {
+        return candidate.origin;
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+  }
+
+  const source = request.headers.get("origin") ?? request.headers.get("referer");
+  if (source) {
+    try {
+      const candidate = new URL(source);
+      if (
+        ["http:", "https:"].includes(candidate.protocol) &&
+        !candidate.username &&
+        !candidate.password
+      ) {
+        return candidate.origin;
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+  }
+
+  return requestUrl.origin;
+}
+
 function isSameOriginRequest(request: Request): boolean {
   const source = request.headers.get("origin") ?? request.headers.get("referer");
   if (!source) return false;
@@ -90,15 +114,23 @@ export async function proxyAdminRequest(
     return errorResponse("Origen de solicitud no permitido.", 403);
   }
 
-  const backendUrl = resolveBackendUrl(path);
-  if (backendUrl instanceof Response) return backendUrl;
+  const resolvedBackendUrl = resolveNginxBackendUrl(path);
+  if (!resolvedBackendUrl.ok) {
+    return errorResponse(
+      resolvedBackendUrl.reason === "missing"
+        ? "Falta configurar NGINX_API_URL en el servidor web."
+        : "NGINX_API_URL o la ruta del backend no es válida.",
+      500,
+    );
+  }
+  const backendUrl = resolvedBackendUrl.url;
 
   const headers: Record<string, string> = {
     Accept: "application/json",
     Cookie: request.headers.get("cookie") ?? "",
   };
   if (path === "/api/admin/federation/alliances/propose") {
-    headers["X-JChat-Backend-Origin"] = backendUrl.origin;
+    headers["X-JChat-Backend-Origin"] = getPublicOrigin(request);
   }
   if (payload !== undefined) {
     headers["Content-Type"] = "application/json";

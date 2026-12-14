@@ -4,7 +4,7 @@ set -eu
 
 initialize_nginx_directories
 assert_nginx_stopped
-assert_port_8080_available
+assert_nginx_ports_available
 run_nginx -t
 run_nginx
 

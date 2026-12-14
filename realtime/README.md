@@ -83,8 +83,9 @@ $env:REALTIME_ADMIN_TOKEN = $adminToken
 Usa el mismo valor en el entorno de los procesos Quarkus y Rust (por ejemplo,
 copiándolo a sus respectivas sesiones de PowerShell). Inicia Quarkus desde
 `backend` con `.\gradlew.bat quarkusDev`, Rust desde `realtime` con
-`cargo run --release -- run`, y Next.js desde `web` con `pnpm dev` y su
-`BACKEND_API_URL` habitual. Entra al panel como administrador. La página web sondea
+`cargo run --release -- run`, y Next.js desde `web` con `pnpm dev` y
+`NGINX_API_URL=http://127.0.0.1:8080`. La web consulta Quarkus mediante
+`/bak/api/...` en NGINX. Entra al panel como administrador. La página web sondea
 Quarkus cada cinco segundos; el navegador nunca se conecta directamente a
 Rust. Los timestamps son milisegundos Unix. `lastActivityAt` se actualiza al
 recibir frames WebSocket. La IP no se recopila: Rust no confía en headers de
