@@ -22,6 +22,15 @@ public class IdentityEnrollmentChallenge extends PanacheEntityBase {
     @Column(name = "identidad_id", nullable = false)
     public UUID identityId;
 
+    @Column(name = "servidor_id", nullable = false)
+    public UUID serverId;
+
+    @Column(name = "dispositivo_id")
+    public UUID deviceId;
+
+    @Column(name = "clave_publica_firma_dispositivo")
+    public byte[] deviceSigningPublicKey;
+
     @Column(name = "nonce_hash", nullable = false)
     public byte[] nonceHash;
 

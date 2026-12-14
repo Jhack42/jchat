@@ -18,6 +18,7 @@ import java.util.UUID
 
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
+    private var activeAccountId: String? = null
     private val _darkTheme = MutableStateFlow<Boolean?>(true)
     val darkTheme: StateFlow<Boolean?> = _darkTheme.asStateFlow()
     private val _dynamicColors = MutableStateFlow(false)
@@ -30,9 +31,17 @@ class AppViewModel : ViewModel() {
     val conversationSettingsError: StateFlow<String?> = _conversationSettingsError.asStateFlow()
     private var messagesJob: Job? = null
 
-    fun attachLocalStore(store: SqlCipherChatStore) {
-        if (chatStore === store) return
+    fun attachLocalStore(store: SqlCipherChatStore, accountId: String?) {
+        if (chatStore === store && activeAccountId == accountId) return
         chatStore = store
+        activeAccountId = accountId
+        refreshConversations()
+    }
+
+    fun setActiveAccount(accountId: String) {
+        if (activeAccountId == accountId) return
+        activeAccountId = accountId
+        _messages.value = emptyList()
         refreshConversations()
     }
 
@@ -40,21 +49,31 @@ class AppViewModel : ViewModel() {
     fun setDynamicColors(enabled: Boolean) { _dynamicColors.value = enabled }
 
     fun refreshConversations() {
+        val accountId = activeAccountId ?: run {
+            _conversations.value = emptyList()
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _conversations.value = requireNotNull(chatStore).conversations()
+            val conversations = requireNotNull(chatStore).conversations(accountId)
+            if (activeAccountId == accountId) _conversations.value = conversations
         }
     }
 
     suspend fun startDirectConversation(
         serverOrigin: String,
+        localAccountId: String,
         remoteUserId: String,
         title: String
     ): String {
+        require(activeAccountId == localAccountId) { "La cuenta activa cambió." }
         val store = checkNotNull(chatStore) { "El almacenamiento local no está listo." }
         val conversationId = withContext(Dispatchers.IO) {
-            store.startDirectConversation(serverOrigin, remoteUserId, title)
+            store.startDirectConversation(serverOrigin, remoteUserId, title, localAccountId)
         }
-        _conversations.value = withContext(Dispatchers.IO) { store.conversations() }
+        val conversations = withContext(Dispatchers.IO) {
+            store.conversations(localAccountId)
+        }
+        if (activeAccountId == localAccountId) _conversations.value = conversations
         return conversationId
     }
 
@@ -67,12 +86,14 @@ class AppViewModel : ViewModel() {
     }
 
     fun updateConversationSettings(conversationId: String, settings: ConversationSettings) {
+        val accountId = activeAccountId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             _conversationSettingsError.value = null
             try {
                 val store = requireNotNull(chatStore)
                 store.updateConversationSettings(conversationId, settings)
-                _conversations.value = store.conversations()
+                val conversations = store.conversations(accountId)
+                if (activeAccountId == accountId) _conversations.value = conversations
             } catch (exception: CancellationException) {
                 throw exception
             } catch (exception: Exception) {
@@ -85,6 +106,7 @@ class AppViewModel : ViewModel() {
     fun sendMessage(conversationId: String, plaintext: String) {
         val text = plaintext.trim()
         if (text.isEmpty()) return
+        val accountId = activeAccountId ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
             val store = requireNotNull(chatStore)
@@ -99,8 +121,10 @@ class AppViewModel : ViewModel() {
                 deliveryState = "QUEUED",
                 isMine = true
             )
-            _messages.value = store.messages(conversationId)
-            _conversations.value = store.conversations()
+            if (activeAccountId == accountId) {
+                _messages.value = store.messages(conversationId)
+                _conversations.value = store.conversations(accountId)
+            }
         }
     }
 }

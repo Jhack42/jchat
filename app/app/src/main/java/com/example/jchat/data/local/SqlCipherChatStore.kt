@@ -6,6 +6,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import net.zetetic.database.sqlcipher.SQLiteDatabase
+import com.example.jchat.data.auth.IdentityKeyMaterial
+import com.example.jchat.data.auth.IdentityRef
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.UUID
@@ -13,6 +15,53 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+class StoredIdentityKey internal constructor(
+    val identityRef: String,
+    val keyId: String,
+    val publicKey: ByteArray,
+    internal val privateSeed: ByteArray
+) : AutoCloseable {
+    override fun close() {
+        privateSeed.fill(0)
+    }
+}
+
+class StoredDeviceKey internal constructor(
+    val identityRef: String,
+    val keyId: String,
+    val publicKey: ByteArray,
+    val deviceId: String?,
+    val status: String,
+    internal val privateSeed: ByteArray
+) : AutoCloseable {
+    override fun close() {
+        privateSeed.fill(0)
+    }
+}
+
+class StoredIdentityCredentials internal constructor(
+    val identityRef: String,
+    val identityKeyId: String,
+    val identityPublicKey: ByteArray,
+    internal val identityPrivateSeed: ByteArray,
+    val deviceKeyId: String,
+    val devicePublicKey: ByteArray,
+    internal val devicePrivateSeed: ByteArray
+) : AutoCloseable {
+    override fun close() {
+        identityPrivateSeed.fill(0)
+        devicePrivateSeed.fill(0)
+    }
+}
+
+data class LocalRecoveryState(
+    val status: String,
+    val keyId: String?,
+    val protocolVersion: Int?,
+    val configuredAt: Long?,
+    val updatedAt: Long
+)
 
 class SqlCipherChatStore(context: Context) : AutoCloseable {
     private val appContext = context.applicationContext
@@ -93,28 +142,319 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun savePendingIdentityKeys(
+        serverOrigin: String,
+        remoteUserId: String,
+        material: IdentityKeyMaterial
+    ) {
+        require(remoteUserId.isNotBlank()) { "La cuenta local del servidor es requerida." }
+        require(IdentityRef.fromPublicKey(material.identityPublicKey) == material.identityRef) {
+            "La clave pública no corresponde a la referencia de identidad."
+        }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        require(normalizedOrigin.isNotBlank()) { "El origen del servidor es requerido." }
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            ensureServer(normalizedOrigin)
+            val existingIdentity = database.rawQuery(
+                "SELECT identity_key_id, public_key FROM local_identity_keys WHERE identity_ref = ?",
+                arrayOf(material.identityRef)
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) null
+                else cursor.getString(0) to cursor.getBlob(1)
+            }
+            if (existingIdentity == null) {
+                val identityValues = ContentValues().apply {
+                    put("identity_ref", material.identityRef)
+                    put("identity_key_id", material.identityKeyId)
+                    put("public_key", material.identityPublicKey)
+                    put("private_seed", material.identityPrivateSeed)
+                    put("created_at", System.currentTimeMillis())
+                }
+                database.insertOrThrow("local_identity_keys", null, identityValues)
+            } else {
+                require(existingIdentity.first == material.identityKeyId &&
+                    existingIdentity.second.contentEquals(material.identityPublicKey)) {
+                    "La referencia ya está asociada a otra clave local."
+                }
+            }
+
+            val deviceValues = ContentValues().apply {
+                put("device_key_id", material.deviceKeyId)
+                put("identity_ref", material.identityRef)
+                put("server_origin", normalizedOrigin)
+                put("remote_user_id", remoteUserId)
+                put("public_key", material.devicePublicKey)
+                put("private_seed", material.devicePrivateSeed)
+                put("status", "PENDING")
+                put("created_at", System.currentTimeMillis())
+            }
+            database.insertOrThrow("local_device_keys", null, deviceValues)
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun identityKey(identityRef: String): StoredIdentityKey? {
+        IdentityRef.validate(identityRef)
+        return requireDatabase().rawQuery(
+            "SELECT identity_key_id, public_key, private_seed FROM local_identity_keys WHERE identity_ref = ?",
+            arrayOf(identityRef)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else StoredIdentityKey(
+                identityRef = identityRef,
+                keyId = cursor.getString(0),
+                publicKey = cursor.getBlob(1),
+                privateSeed = cursor.getBlob(2)
+            )
+        }
+    }
+
+    fun pendingDeviceKey(serverOrigin: String, remoteUserId: String, identityRef: String): StoredDeviceKey? {
+        return deviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "PENDING")
+    }
+
+    fun pendingIdentityCredentials(serverOrigin: String, remoteUserId: String): StoredIdentityCredentials? =
+        identityCredentialsWithStatus(serverOrigin, remoteUserId, null, "PENDING")
+
+    fun activeIdentityCredentials(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String
+    ): StoredIdentityCredentials? =
+        identityCredentialsWithStatus(serverOrigin, remoteUserId, identityRef, "ACTIVE")
+
+    private fun identityCredentialsWithStatus(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String?,
+        status: String
+    ): StoredIdentityCredentials? {
+        val whereIdentity = if (identityRef == null) "" else "AND d.identity_ref = ?"
+        val arguments = buildList {
+            add(serverOrigin.trimEnd('/'))
+            add(remoteUserId)
+            add(status)
+            if (identityRef != null) add(identityRef)
+        }.toTypedArray()
+        return requireDatabase().rawQuery(
+            """
+            SELECT d.identity_ref, i.identity_key_id, i.public_key, i.private_seed,
+                   d.device_key_id, d.public_key, d.private_seed
+            FROM local_device_keys d
+            JOIN local_identity_keys i ON i.identity_ref = d.identity_ref
+            WHERE d.server_origin = ? AND d.remote_user_id = ? AND d.status = ? $whereIdentity
+            ORDER BY d.created_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            arguments
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else StoredIdentityCredentials(
+                identityRef = cursor.getString(0),
+                identityKeyId = cursor.getString(1),
+                identityPublicKey = cursor.getBlob(2),
+                identityPrivateSeed = cursor.getBlob(3),
+                deviceKeyId = cursor.getString(4),
+                devicePublicKey = cursor.getBlob(5),
+                devicePrivateSeed = cursor.getBlob(6)
+            )
+        }
+    }
+
+    fun activeDeviceKey(serverOrigin: String, remoteUserId: String, identityRef: String): StoredDeviceKey? {
+        return deviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "ACTIVE")
+    }
+
+    private fun deviceKeyWithStatus(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        status: String
+    ): StoredDeviceKey? {
+        IdentityRef.validate(identityRef)
+        return requireDatabase().rawQuery(
+            """
+            SELECT device_key_id, public_key, device_id, status, private_seed
+            FROM local_device_keys
+            WHERE identity_ref = ? AND server_origin = ? AND remote_user_id = ? AND status = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(identityRef, serverOrigin.trimEnd('/'), remoteUserId, status)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else StoredDeviceKey(
+                identityRef = identityRef,
+                keyId = cursor.getString(0),
+                publicKey = cursor.getBlob(1),
+                deviceId = cursor.getString(2),
+                status = cursor.getString(3),
+                privateSeed = cursor.getBlob(4)
+            )
+        }
+    }
+
+    fun markIdentityBootstrapped(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        deviceKeyId: String,
+        deviceId: String
+    ) {
+        IdentityRef.validate(identityRef)
+        require(deviceId.isNotBlank()) { "El identificador de dispositivo es requerido." }
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val updated = database.update(
+                "local_device_keys",
+                ContentValues().apply {
+                    put("device_id", deviceId)
+                    put("status", "ACTIVE")
+                },
+                "device_key_id = ? AND identity_ref = ? AND server_origin = ? AND remote_user_id = ? " +
+                    "AND status = 'PENDING'",
+                arrayOf(deviceKeyId, identityRef, serverOrigin.trimEnd('/'), remoteUserId)
+            )
+            require(updated == 1) { "No existe la clave de dispositivo pendiente del bootstrap." }
+            database.update(
+                "accounts",
+                ContentValues().apply { put("identity_ref", identityRef) },
+                "server_origin = ? AND remote_user_id = ?",
+                arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
+            )
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun saveRecoveryState(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        status: String,
+        keyId: String?,
+        protocolVersion: Int?,
+        configuredAt: Long?
+    ) {
+        IdentityRef.validate(identityRef)
+        require(status in RECOVERY_STATES) { "El estado local de recuperación no es válido." }
+        val origin = serverOrigin.trimEnd('/')
+        ensureServer(origin)
+        val values = ContentValues().apply {
+            put("server_origin", origin)
+            put("remote_user_id", remoteUserId)
+            put("identity_ref", identityRef)
+            put("status", status)
+            put("key_id", keyId)
+            if (protocolVersion == null) putNull("protocol_version")
+            else put("protocol_version", protocolVersion)
+            if (configuredAt == null) putNull("configured_at")
+            else put("configured_at", configuredAt)
+            put("updated_at", System.currentTimeMillis())
+        }
+        upsert(
+            "identity_recovery_state",
+            values,
+            "server_origin = ? AND remote_user_id = ? AND identity_ref = ?",
+            arrayOf(origin, remoteUserId, identityRef)
+        )
+    }
+
+    fun recoveryState(serverOrigin: String, remoteUserId: String, identityRef: String): LocalRecoveryState? {
+        IdentityRef.validate(identityRef)
+        return requireDatabase().rawQuery(
+            """
+            SELECT status, key_id, protocol_version, configured_at, updated_at
+            FROM identity_recovery_state
+            WHERE server_origin = ? AND remote_user_id = ? AND identity_ref = ?
+            """.trimIndent(),
+            arrayOf(serverOrigin.trimEnd('/'), remoteUserId, identityRef)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else LocalRecoveryState(
+                status = cursor.getString(0),
+                keyId = cursor.getString(1),
+                protocolVersion = if (cursor.isNull(2)) null else cursor.getInt(2),
+                configuredAt = if (cursor.isNull(3)) null else cursor.getLong(3),
+                updatedAt = cursor.getLong(4)
+            )
+        }
+    }
+
     fun startDirectConversation(
         serverOrigin: String,
         remoteUserId: String,
-        title: String
+        title: String,
+        localAccountId: String = ""
     ): String {
         val normalizedOrigin = serverOrigin.trimEnd('/')
         require(normalizedOrigin.isNotBlank()) { "El servidor de la conversación es requerido." }
         require(remoteUserId.isNotBlank()) { "El usuario de la conversación es requerido." }
         require(title.isNotBlank()) { "El nombre del contacto es requerido." }
 
-        val conversationId = UUID.nameUUIDFromBytes(
-            "$normalizedOrigin\n$remoteUserId".toByteArray(Charsets.UTF_8)
-        ).toString()
         ensureServer(normalizedOrigin)
+        val existingCursor = requireDatabase().rawQuery(
+            """
+            SELECT conversation_id
+            FROM conversations
+            WHERE route_server_origin = ? AND peer_remote_user_id = ?
+              AND local_account_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(normalizedOrigin, remoteUserId, localAccountId)
+        )
+        val existingId = existingCursor.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+        val conversationKey = if (localAccountId.isBlank()) {
+            "$normalizedOrigin\n$remoteUserId"
+        } else {
+            "$normalizedOrigin\n$localAccountId\n$remoteUserId"
+        }
+        val conversationId = existingId ?: UUID.nameUUIDFromBytes(
+            conversationKey.toByteArray(Charsets.UTF_8)
+        ).toString()
         saveConversation(
             conversationId = conversationId,
             routeServerOrigin = normalizedOrigin,
             kind = "DIRECT",
             title = title.trim(),
-            remoteUserId = remoteUserId
+            remoteUserId = remoteUserId,
+            localAccountId = localAccountId
         )
         return conversationId
+    }
+
+    fun claimLegacyConversations(serverOrigin: String, localAccountId: String) {
+        require(localAccountId.isNotBlank()) { "La cuenta local es requerida." }
+        requireDatabase().execSQL(
+            """
+            UPDATE conversations
+            SET local_account_id = ?
+            WHERE route_server_origin = ? AND local_account_id = ''
+            """.trimIndent(),
+            arrayOf(localAccountId, serverOrigin.trimEnd('/'))
+        )
+    }
+
+    fun reassignConversations(serverOrigin: String, fromAccountId: String, toAccountId: String) {
+        require(fromAccountId.isNotBlank() && toAccountId.isNotBlank()) {
+            "Las cuentas locales son requeridas."
+        }
+        requireDatabase().execSQL(
+            """
+            UPDATE conversations
+            SET local_account_id = ?
+            WHERE route_server_origin = ? AND local_account_id = ?
+            """.trimIndent(),
+            arrayOf(toAccountId, serverOrigin.trimEnd('/'), fromAccountId)
+        )
     }
 
     fun saveContact(
@@ -145,7 +485,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         kind: String,
         title: String,
         lastActivityAt: Long = 0,
-        remoteUserId: String? = null
+        remoteUserId: String? = null,
+        localAccountId: String = ""
     ) {
         require(kind == "DIRECT" || kind == "GROUP") { "Tipo de conversación no válido." }
         val values = ContentValues().apply {
@@ -154,6 +495,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             put("kind", kind)
             put("title", title)
             remoteUserId?.let { put("peer_remote_user_id", it) }
+            put("local_account_id", localAccountId)
             if (lastActivityAt > 0) put("last_activity_at", lastActivityAt)
         }
         upsert(
@@ -290,7 +632,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
-    fun conversations(): List<LocalConversation> {
+    fun conversations(localAccountId: String? = null): List<LocalConversation> {
         val cursor = requireDatabase().rawQuery(
             """
             SELECT c.conversation_id, c.title, c.kind, c.last_activity_at,
@@ -300,9 +642,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    c.peer_remote_user_id, c.e2ee_enabled, c.notifications_enabled,
                    c.notification_sound_uri, c.vibration_enabled
             FROM conversations c
+            WHERE ? IS NULL OR c.local_account_id = ?
             ORDER BY c.last_activity_at DESC
             """.trimIndent(),
-            null
+            localAccountId?.let { arrayOf(it, it) } ?: arrayOf(null, null)
         )
         return cursor.use { rows ->
             buildList {
@@ -405,6 +748,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.execSQL("ALTER TABLE conversations ADD COLUMN peer_remote_user_id TEXT")
                     addConversationSettings(database)
                     addMessageEncryptionMode(database)
+                    addLocalAccountId(database)
+                    createIdentityKeyTables(database)
+                    createRecoveryStateTable(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -416,6 +762,42 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 try {
                     addConversationSettings(database)
                     addMessageEncryptionMode(database)
+                    addLocalAccountId(database)
+                    createIdentityKeyTables(database)
+                    createRecoveryStateTable(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            3 -> {
+                database.beginTransaction()
+                try {
+                    addLocalAccountId(database)
+                    createIdentityKeyTables(database)
+                    createRecoveryStateTable(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            4 -> {
+                database.beginTransaction()
+                try {
+                    createIdentityKeyTables(database)
+                    createRecoveryStateTable(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            5 -> {
+                database.beginTransaction()
+                try {
+                    createRecoveryStateTable(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -425,6 +807,60 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
+    }
+
+    private fun createIdentityKeyTables(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE local_identity_keys (
+                identity_ref TEXT PRIMARY KEY NOT NULL,
+                identity_key_id TEXT NOT NULL UNIQUE,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE local_device_keys (
+                device_key_id TEXT PRIMARY KEY NOT NULL,
+                identity_ref TEXT NOT NULL REFERENCES local_identity_keys(identity_ref) ON DELETE CASCADE,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                device_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACTIVE', 'REVOKED')),
+                created_at INTEGER NOT NULL,
+                UNIQUE(identity_ref, server_origin, remote_user_id, device_key_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            "CREATE INDEX local_device_keys_account_status " +
+                "ON local_device_keys(server_origin, remote_user_id, identity_ref, status)"
+        )
+    }
+
+    private fun createRecoveryStateTable(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE identity_recovery_state (
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                identity_ref TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(
+                    status IN ('UNCONFIGURED', 'PENDING', 'REGISTERED', 'REVOKED', 'ERROR')
+                ),
+                key_id TEXT,
+                protocol_version INTEGER,
+                configured_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(server_origin, remote_user_id, identity_ref)
+            )
+            """.trimIndent()
+        )
     }
 
     private fun addConversationSettings(database: SQLiteDatabase) {
@@ -444,6 +880,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         database.execSQL(
             "ALTER TABLE messages ADD COLUMN encryption_mode TEXT NOT NULL DEFAULT 'PLAINTEXT' "
                     + "CHECK (encryption_mode IN ('PLAINTEXT', 'E2EE'))"
+        )
+    }
+
+    private fun addLocalAccountId(database: SQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE conversations ADD COLUMN local_account_id TEXT NOT NULL DEFAULT ''"
         )
     }
 
@@ -530,7 +972,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 6
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"
@@ -540,6 +982,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         const val IV_LENGTH = 12
         const val TAG_LENGTH_BITS = 128
         val DELIVERY_STATES = setOf("QUEUED", "SENT", "DELIVERED", "FAILED")
+        val RECOVERY_STATES = setOf("UNCONFIGURED", "PENDING", "REGISTERED", "REVOKED", "ERROR")
 
         val SCHEMA = listOf(
             """
@@ -580,7 +1023,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 e2ee_enabled INTEGER NOT NULL DEFAULT 0,
                 notifications_enabled INTEGER NOT NULL DEFAULT 1,
                 notification_sound_uri TEXT,
-                vibration_enabled INTEGER NOT NULL DEFAULT 1
+                vibration_enabled INTEGER NOT NULL DEFAULT 1,
+                local_account_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
             """
@@ -626,6 +1070,48 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 encrypted_state BLOB NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (provider_id, state_key)
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE local_identity_keys (
+                identity_ref TEXT PRIMARY KEY NOT NULL,
+                identity_key_id TEXT NOT NULL UNIQUE,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE local_device_keys (
+                device_key_id TEXT PRIMARY KEY NOT NULL,
+                identity_ref TEXT NOT NULL REFERENCES local_identity_keys(identity_ref) ON DELETE CASCADE,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                device_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACTIVE', 'REVOKED')),
+                created_at INTEGER NOT NULL,
+                UNIQUE(identity_ref, server_origin, remote_user_id, device_key_id)
+            )
+            """.trimIndent(),
+            """
+            CREATE INDEX local_device_keys_account_status
+            ON local_device_keys(server_origin, remote_user_id, identity_ref, status)
+            """.trimIndent(),
+            """
+            CREATE TABLE identity_recovery_state (
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                identity_ref TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(
+                    status IN ('UNCONFIGURED', 'PENDING', 'REGISTERED', 'REVOKED', 'ERROR')
+                ),
+                key_id TEXT,
+                protocol_version INTEGER,
+                configured_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(server_origin, remote_user_id, identity_ref)
             )
             """.trimIndent()
         )

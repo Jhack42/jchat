@@ -3,6 +3,7 @@ package org.benchmark.auth;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.transaction.Transactional;
 import org.mindrot.jbcrypt.BCrypt;
 import org.benchmark.identity.UserIdentityLink;
@@ -369,6 +370,103 @@ public class AuthService {
     }
 
     @Transactional
+    public Optional<AuthSession> currentSession(String token) {
+        if (currentUser(token).isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Map<String, Object>> claims = tokenService.verify(token);
+        if (claims.isEmpty() || !(claims.get().get("jti") instanceof String sessionId)) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(entityManager.find(AuthSession.class, sessionId));
+    }
+
+    @Transactional
+    public Optional<AuthSession> currentSessionForUpdate(String token) {
+        if (currentUser(token).isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Map<String, Object>> claims = tokenService.verify(token);
+        if (claims.isEmpty() || !(claims.get().get("jti") instanceof String sessionId)) {
+            return Optional.empty();
+        }
+        AuthSession session = entityManager.find(
+                AuthSession.class, sessionId, LockModeType.PESSIMISTIC_WRITE);
+        if (session == null) {
+            return Optional.empty();
+        }
+        entityManager.refresh(session, LockModeType.PESSIMISTIC_WRITE);
+        if (session.revoked || !session.expiresAt.isAfter(LocalDateTime.now())) {
+            return Optional.empty();
+        }
+        if (session.deviceId != null) {
+            if (session.identityId == null) {
+                return Optional.empty();
+            }
+            List<?> activeDevice = entityManager.createNativeQuery(
+                            "SELECT identidad_id FROM public.identidad_dispositivos "
+                                    + "WHERE dispositivo_id = :deviceId AND estado = 'ACTIVE' FOR UPDATE")
+                    .setParameter("deviceId", session.deviceId)
+                    .getResultList();
+            if (activeDevice.isEmpty()
+                    || !session.identityId.toString().equals(activeDevice.get(0).toString())) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(session);
+    }
+
+    @Transactional
+    public String bindCurrentSessionToDevice(
+            String token,
+            UserAccount user,
+            UUID identityId,
+            UUID deviceId) {
+        Optional<Map<String, Object>> verified = tokenService.verify(token);
+        if (verified.isEmpty() || !(verified.get().get("jti") instanceof String sessionId)) {
+            throw new AuthException(401, "La sesión no es válida");
+        }
+        AuthSession current = entityManager.find(AuthSession.class, sessionId, LockModeType.PESSIMISTIC_WRITE);
+        LocalDateTime now = LocalDateTime.now();
+        if (current == null || !current.userId.equals(user.id) || current.revoked
+                || !current.expiresAt.isAfter(now)) {
+            throw new AuthException(401, "La sesión no está activa");
+        }
+        if (current.identityId != null && !current.identityId.equals(identityId)) {
+            throw new AuthException(403, "La sesión pertenece a otra identidad");
+        }
+        UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
+        if (link == null || !link.identityId.equals(identityId)) {
+            throw new AuthException(403, "La identidad no está vinculada a esta cuenta");
+        }
+        List<?> activeDevice = entityManager.createNativeQuery(
+                        "SELECT identidad_id FROM public.identidad_dispositivos "
+                                + "WHERE dispositivo_id = :deviceId AND estado = 'ACTIVE'")
+                .setParameter("deviceId", deviceId)
+                .getResultList();
+        if (activeDevice.isEmpty() || !identityId.toString().equals(activeDevice.get(0).toString())) {
+            throw new AuthException(403, "El dispositivo no está autorizado para esta identidad");
+        }
+        if (deviceId.equals(current.deviceId) && identityId.equals(current.identityId)) {
+            return token;
+        }
+
+        Duration remaining = Duration.between(now, current.expiresAt);
+        if (remaining.isZero() || remaining.isNegative()) {
+            throw new AuthException(401, "La sesión expiró");
+        }
+        current.revoked = true;
+        entityManager.merge(current);
+        return createSession(
+                user,
+                rolesFor(user.id),
+                remaining,
+                current.deviceType == null ? "MOBILE" : current.deviceType,
+                current.deviceName,
+                deviceId);
+    }
+
+    @Transactional
     public boolean isMobileSession(String token) {
         Optional<Map<String, Object>> claims = tokenService.verify(token);
         if (claims.isEmpty() || !"MOBILE".equals(claims.get().get("client_type"))) {
@@ -448,6 +546,20 @@ public class AuthService {
         AuthSession session = entityManager.find(AuthSession.class, jti);
         if (session == null || session.revoked || session.expiresAt.isBefore(LocalDateTime.now())) {
             return Optional.empty();
+        }
+        if (session.deviceId != null) {
+            if (session.identityId == null) {
+                return Optional.empty();
+            }
+            List<?> activeDevice = entityManager.createNativeQuery(
+                            "SELECT identidad_id FROM public.identidad_dispositivos "
+                                    + "WHERE dispositivo_id = :deviceId AND estado = 'ACTIVE'")
+                    .setParameter("deviceId", session.deviceId)
+                    .getResultList();
+            if (activeDevice.isEmpty()
+                    || !session.identityId.toString().equals(activeDevice.get(0).toString())) {
+                return Optional.empty();
+            }
         }
         if (session.identityId != null && !session.identityId.toString().equals(subject)) {
             return Optional.empty();
@@ -681,11 +793,16 @@ public class AuthService {
     }
 
     private String createSession(UserAccount user, List<String> roles, Duration ttl, String clientType) {
-        return createSession(user, roles, ttl, clientType, null);
+        return createSession(user, roles, ttl, clientType, null, null);
     }
 
     private String createSession(UserAccount user, List<String> roles, Duration ttl, String clientType,
                                  String requestedDeviceName) {
+        return createSession(user, roles, ttl, clientType, requestedDeviceName, null);
+    }
+
+    private String createSession(UserAccount user, List<String> roles, Duration ttl, String clientType,
+                                 String requestedDeviceName, UUID deviceId) {
         Instant now = Instant.now();
         Instant expiry = now.plus(ttl);
         String jti = UUID.randomUUID().toString();
@@ -710,6 +827,7 @@ public class AuthService {
         session.id = jti;
         session.userId = user.id;
         session.identityId = identityLink == null ? null : identityLink.identityId;
+        session.deviceId = deviceId;
         session.expiresAt = LocalDateTime.now().plus(ttl);
         session.revoked = false;
         session.deviceType = clientType;

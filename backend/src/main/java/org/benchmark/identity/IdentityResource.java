@@ -2,6 +2,7 @@ package org.benchmark.identity;
 
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.transaction.Transactional;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -16,6 +17,7 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.benchmark.auth.AuthService;
+import org.benchmark.auth.AuthSession;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
 
@@ -23,6 +25,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -45,30 +48,90 @@ public class IdentityResource {
     @Inject
     RealtimeJwtService realtimeJwtService;
 
+    @GET
+    @Path("/current")
+    @Transactional
+    public Map<String, Object> currentIdentity(@Context HttpHeaders headers) throws Exception {
+        UserAccount user = authenticatedVerifiedUser(headers);
+        UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
+        if (link == null) {
+            return Map.of("configured", false);
+        }
+        Identity identity = entityManager.find(Identity.class, link.identityId);
+        require(identity != null, 409, "La identidad vinculada no está disponible");
+        AuthSession session = auth.currentSession(authControllerSupport.tokenFrom(headers))
+                .orElseThrow(() -> error(401, "Autenticación requerida"));
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("configured", true);
+        status.put("identityId", identity.id);
+        status.put("identityRef", IdentityCrypto.identityRef(identity.publicKey));
+        status.put("status", identity.status);
+        status.put("sessionDeviceId", session.deviceId);
+        return status;
+    }
+
     @POST
     @Path("/bootstrap-challenges")
     @Transactional
-    public BootstrapChallenge bootstrapChallenge(@Context HttpHeaders headers) throws Exception {
-        UserAccount user = authenticatedVerifiedUser(headers);
+    public BootstrapChallenge bootstrapChallenge(
+            @Context HttpHeaders headers,
+            BootstrapChallengeRequest request) throws Exception {
+        require(request != null, 400, "Clave pública de identidad requerida");
+        UserAccount authenticatedUser = authenticatedVerifiedUser(headers);
+        UserAccount user = entityManager.find(UserAccount.class, authenticatedUser.id, LockModeType.PESSIMISTIC_WRITE);
         if (entityManager.find(UserIdentityLink.class, user.id) != null) {
             throw error(409, "La cuenta ya está vinculada a una identidad");
         }
-        entityManager.createQuery(
-                        "DELETE FROM IdentityEnrollmentChallenge c WHERE c.expiresAt < :now OR c.consumedAt IS NOT NULL")
-                .setParameter("now", Instant.now())
-                .executeUpdate();
+        byte[] identityPublicKey = decodeKey(request.identityPublicKey());
+        byte[] devicePublicKey = decodeKey(request.deviceSigningPublicKey());
+        require(identityIdentityKeyIsUnused(identityPublicKey), 409, "La clave de identidad ya está registrada");
+        List<IdentityEnrollmentChallenge> existingChallenges = entityManager.createQuery(
+                        "FROM IdentityEnrollmentChallenge c WHERE c.userId = :userId",
+                        IdentityEnrollmentChallenge.class)
+                .setParameter("userId", user.id)
+                .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+                .getResultList();
+        for (IdentityEnrollmentChallenge oldChallenge : existingChallenges) {
+            UUID oldIdentityId = oldChallenge.identityId;
+            entityManager.remove(oldChallenge);
+            entityManager.flush();
+            Identity oldIdentity = entityManager.find(Identity.class, oldIdentityId, LockModeType.PESSIMISTIC_WRITE);
+            if (oldIdentity != null && "PENDING".equals(oldIdentity.status)) {
+                entityManager.remove(oldIdentity);
+            }
+        }
+
         UUID challengeId = UUID.randomUUID();
         UUID identityId = UUID.randomUUID();
+        UUID deviceId = UUID.randomUUID();
+        UUID serverId = localServerId();
         byte[] nonce = new byte[32];
         new SecureRandom().nextBytes(nonce);
+        Instant now = Instant.now();
+        Identity identity = new Identity();
+        identity.id = identityId;
+        identity.publicKey = identityPublicKey;
+        identity.fingerprint = IdentityCrypto.sha256(identityPublicKey);
+        identity.status = "PENDING";
+        identity.createdAt = now;
+        identity.updatedAt = now;
+        entityManager.persist(identity);
+        entityManager.flush();
+
         IdentityEnrollmentChallenge challenge = new IdentityEnrollmentChallenge();
         challenge.id = challengeId;
         challenge.userId = user.id;
         challenge.identityId = identityId;
+        challenge.serverId = serverId;
+        challenge.deviceId = deviceId;
+        challenge.deviceSigningPublicKey = devicePublicKey;
         challenge.nonceHash = IdentityCrypto.sha256(nonce);
-        challenge.expiresAt = Instant.now().plusSeconds(CHALLENGE_TTL_SECONDS);
+        challenge.expiresAt = now.plusSeconds(CHALLENGE_TTL_SECONDS);
         entityManager.persist(challenge);
-        return new BootstrapChallenge(challengeId, identityId, IdentityCrypto.encode(nonce),
+        return new BootstrapChallenge(challengeId, identityId, deviceId,
+                IdentityCrypto.identityRef(identityPublicKey),
+                IdentityCrypto.encode(identityPublicKey), IdentityCrypto.encode(devicePublicKey),
+                serverId, IdentityCrypto.encode(nonce),
                 challenge.expiresAt.getEpochSecond());
     }
 
@@ -79,7 +142,7 @@ public class IdentityResource {
         UserAccount user = authenticatedVerifiedUser(headers);
         require(request != null && request.challengeId() != null, 400, "Identificador de desafío requerido");
         IdentityEnrollmentChallenge challenge = entityManager.find(
-                IdentityEnrollmentChallenge.class, request.challengeId());
+                IdentityEnrollmentChallenge.class, request.challengeId(), LockModeType.PESSIMISTIC_WRITE);
         require(challenge != null && challenge.userId.equals(user.id), 404, "Desafío no encontrado");
         require(challenge.consumedAt == null && challenge.expiresAt.isAfter(Instant.now()),
                 410, "El desafío expiró o ya fue utilizado");
@@ -93,27 +156,39 @@ public class IdentityResource {
         byte[] devicePublicKey = decodeKey(request.deviceSigningPublicKey());
         byte[] encryptionPublicKey = decodeOptionalKey(request.deviceEncryptionPublicKey());
         UUID identityId = challenge.identityId;
-        require(identityIdentityKeyIsUnused(identityPublicKey), 409, "La clave de identidad ya está registrada");
+        UUID deviceId = challenge.deviceId;
+        Identity identity = entityManager.find(Identity.class, identityId, LockModeType.PESSIMISTIC_WRITE);
+        require(identity != null && "PENDING".equals(identity.status), 409,
+                "La identidad ya no está pendiente");
+        require(MessageDigest.isEqual(identity.publicKey, identityPublicKey),
+                400, "La clave pública no coincide con la clave del desafío");
+        require(deviceId != null && challenge.deviceSigningPublicKey != null
+                        && MessageDigest.isEqual(challenge.deviceSigningPublicKey, devicePublicKey),
+                400, "La clave pública del dispositivo no coincide con el desafío");
+        require(identityIdentityKeyIsUnused(identityPublicKey, identityId), 409,
+                "La clave de identidad ya está registrada");
         require(deviceKeyIsUnused(identityId, devicePublicKey), 409, "La clave de dispositivo ya está registrada");
-        String message = "JCHAT_IDENTITY_BOOTSTRAP_V1\n" + user.id + "\n" + identityId + "\n"
-                + challenge.id + "\n" + request.nonce() + "\n" + request.identityPublicKey() + "\n"
-                + request.deviceSigningPublicKey() + "\n" + optionalEncoded(request.deviceEncryptionPublicKey());
-        require(IdentityCrypto.verify(identityPublicKey, IdentityCrypto.message(message),
+        byte[] message = IdentityCrypto.identityBootstrapMessage(
+                user.id,
+                identityId.toString(),
+                challenge.id.toString(),
+                request.nonce(),
+                IdentityCrypto.encode(identityPublicKey),
+                IdentityCrypto.encode(devicePublicKey),
+                deviceId.toString(),
+                optionalEncoded(encryptionPublicKey),
+                challenge.serverId.toString(),
+                challenge.expiresAt.getEpochSecond());
+        require(IdentityCrypto.verify(identityPublicKey, message,
                         decodeSignature(request.identityProof())),
                 401, "Prueba de posesión de identidad inválida");
-        require(IdentityCrypto.verify(devicePublicKey, IdentityCrypto.message(message),
+        require(IdentityCrypto.verify(devicePublicKey, message,
                         decodeSignature(request.deviceProof())),
                 401, "Prueba de posesión del dispositivo inválida");
 
-        Identity identity = new Identity();
-        identity.id = identityId;
-        identity.publicKey = identityPublicKey;
-        identity.fingerprint = IdentityCrypto.sha256(identityPublicKey);
         identity.displayName = boundedText(request.displayName(), 80);
         identity.status = "ACTIVE";
-        identity.createdAt = Instant.now();
-        identity.updatedAt = identity.createdAt;
-        entityManager.persist(identity);
+        identity.updatedAt = Instant.now();
 
         UserIdentityLink link = new UserIdentityLink();
         link.userId = user.id;
@@ -131,7 +206,7 @@ public class IdentityResource {
         entityManager.persist(email);
 
         IdentityDevice device = new IdentityDevice();
-        device.id = UUID.randomUUID();
+        device.id = deviceId;
         device.identityId = identityId;
         device.signingPublicKey = devicePublicKey;
         device.encryptionPublicKey = encryptionPublicKey;
@@ -143,7 +218,15 @@ public class IdentityResource {
 
         challenge.consumedAt = Instant.now();
         entityManager.merge(challenge);
-        return Map.of("identityId", identityId, "deviceId", device.id, "status", device.status);
+        entityManager.flush();
+        String accessToken = auth.bindCurrentSessionToDevice(
+                authControllerSupport.tokenFrom(headers), user, identityId, device.id);
+        return Map.of(
+                "identityId", identityId,
+                "identityRef", IdentityCrypto.identityRef(identityPublicKey),
+                "deviceId", device.id,
+                "status", device.status,
+                "accessToken", accessToken);
     }
 
     @POST
@@ -308,6 +391,7 @@ public class IdentityResource {
                 .stream()
                 .map(device -> Map.<String, Object>of(
                         "deviceId", device.id,
+                        "signingPublicKey", IdentityCrypto.encode(device.signingPublicKey),
                         "name", device.name == null ? "" : device.name,
                         "type", device.type,
                         "status", device.status,
@@ -316,19 +400,36 @@ public class IdentityResource {
                 .toList();
     }
 
+    @GET
+    @Path("/devices/authorized")
+    @Transactional
+    public Map<String, Object> authorizedDevices(@Context HttpHeaders headers) {
+        return Map.of("devices", devices(headers));
+    }
+
     @POST
     @Path("/devices/{deviceId}/realtime-token")
     @Transactional
     public Map<String, Object> realtimeToken(@Context HttpHeaders headers,
-                                             @PathParam("deviceId") UUID deviceId) {
+                                             @PathParam("deviceId") UUID deviceId) throws Exception {
         UserAccount user = authenticatedVerifiedUser(headers);
         Identity identity = identityFor(user);
         IdentityDevice device = entityManager.find(IdentityDevice.class, deviceId);
         require(device != null && device.identityId.equals(identity.id)
                         && "ACTIVE".equals(device.status),
                 403, "El dispositivo no está autorizado");
+        AuthSession session = auth.currentSession(authControllerSupport.tokenFrom(headers))
+                .orElseThrow(() -> error(401, "Autenticación requerida"));
         RealtimeJwtService.IssuedToken token = realtimeJwtService.issue(
-                identity.id, device.id, auth.rolesFor(user.id));
+                identity.id,
+                device.id,
+                user.id,
+                user.username,
+                IdentityCrypto.identityRef(identity.publicKey),
+                device.name,
+                device.type,
+                session.id,
+                auth.rolesFor(user.id));
         return Map.of("accessToken", token.token(), "tokenType", "Bearer", "expiresAt", token.expiresAt());
     }
 
@@ -378,6 +479,17 @@ public class IdentityResource {
                 .getSingleResult() == 0;
     }
 
+    private boolean identityIdentityKeyIsUnused(byte[] publicKey, UUID excludedIdentityId) throws Exception {
+        return entityManager.createQuery(
+                        "SELECT COUNT(i) FROM Identity i WHERE (i.publicKey = :key OR i.fingerprint = :fingerprint) "
+                                + "AND i.id <> :identityId",
+                        Long.class)
+                .setParameter("key", publicKey)
+                .setParameter("fingerprint", IdentityCrypto.sha256(publicKey))
+                .setParameter("identityId", excludedIdentityId)
+                .getSingleResult() == 0;
+    }
+
     private boolean deviceKeyIsUnused(UUID identityId, byte[] publicKey) {
         return entityManager.createQuery(
                         "SELECT COUNT(d) FROM IdentityDevice d WHERE d.identityId = :identityId "
@@ -418,6 +530,16 @@ public class IdentityResource {
                 + IdentityCrypto.encode(request.requestingSigningPublicKey) + "\n"
                 + optionalEncoded(request.requestingEncryptionPublicKey) + "\n"
                 + (request.deviceName == null ? "" : request.deviceName) + "\n" + request.deviceType;
+    }
+
+    private UUID localServerId() {
+        List<?> ids = entityManager.createNativeQuery(
+                        "SELECT servidor_id FROM public.servidor_instancia WHERE instancia_unica = TRUE")
+                .getResultList();
+        if (ids.size() != 1) {
+            throw error(503, "Debe existir exactamente una instancia principal del servidor");
+        }
+        return UUID.fromString(ids.get(0).toString());
     }
 
     private static byte[] decodeOptionalKey(String encoded) {
@@ -464,7 +586,19 @@ public class IdentityResource {
                 .build());
     }
 
-    public record BootstrapChallenge(UUID challengeId, UUID identityId, String nonce, long expiresAt) {
+    public record BootstrapChallengeRequest(String identityPublicKey, String deviceSigningPublicKey) {
+    }
+
+    public record BootstrapChallenge(
+            UUID challengeId,
+            UUID identityId,
+            UUID deviceId,
+            String identityRef,
+            String identityPublicKey,
+            String deviceSigningPublicKey,
+            UUID serverId,
+            String nonce,
+            long expiresAt) {
     }
 
     public record BootstrapRequest(UUID challengeId, String nonce, String identityPublicKey,

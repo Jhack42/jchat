@@ -1,0 +1,645 @@
+package com.example.jchat.features.auth
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.core.ui.ScreenTitle
+import com.example.jchat.data.auth.IdentityKeyMaterial
+import com.example.jchat.data.auth.IdentityKeyService
+import com.example.jchat.data.auth.IdentityProtocol
+import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.RecoveryPhraseMaterial
+import com.example.jchat.data.auth.RecoveryPhraseService
+import com.example.jchat.data.auth.RemoteIdentityStatus
+import com.example.jchat.data.auth.RemoteRecoveryKeyStatus
+import com.example.jchat.data.auth.SavedAccount
+import com.example.jchat.data.local.SqlCipherChatStore
+import com.example.jchat.data.local.StoredDeviceKey
+import com.example.jchat.data.local.StoredIdentityKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.security.SecureRandom
+import java.time.Instant
+
+@Composable
+fun IdentitySecurityScreen(
+    serverUrl: String,
+    account: SavedAccount,
+    initialToken: String,
+    store: SqlCipherChatStore,
+    onSessionTokenUpdated: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var sessionToken by remember(initialToken) { mutableStateOf(initialToken) }
+    var identityStatus by remember { mutableStateOf<RemoteIdentityStatus?>(null) }
+    var recoveryStatus by remember { mutableStateOf<RemoteRecoveryKeyStatus?>(null) }
+    var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
+    var recoveryMaterial by remember { mutableStateOf<RecoveryPhraseMaterial?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var statusUnavailable by remember { mutableStateOf(false) }
+    var working by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var confirmationWords by remember(recoveryMaterial) { mutableStateOf(List(3) { "" }) }
+
+    val confirmationPositions = remember(recoveryMaterial) {
+        if (recoveryMaterial == null) emptyList()
+        else buildSet {
+            val random = SecureRandom()
+            while (size < 3) add(random.nextInt(24))
+        }.sorted()
+    }
+
+    DisposableEffect(recoveryMaterial) {
+        onDispose { recoveryMaterial?.close() }
+    }
+
+    suspend fun refresh(currentToken: String) {
+        loading = true
+        error = null
+        statusUnavailable = false
+        identityStatus = null
+        recoveryStatus = null
+        localRecoveryStatus = null
+        try {
+            val identity = JChatApi.currentIdentity(serverUrl, currentToken)
+            identityStatus = identity
+            if (identity.configured && identity.identityRef != null) {
+                recoveryStatus = JChatApi.recoveryKeyStatus(serverUrl, currentToken)
+                val remote = recoveryStatus!!
+                val savedState = store.recoveryState(
+                    serverUrl,
+                    account.userId,
+                    identity.identityRef
+                )
+                val localStatus = when (remote.status) {
+                    "ACTIVE" -> "REGISTERED"
+                    "REVOKED" -> "REVOKED"
+                    else -> when (savedState?.status) {
+                        "PENDING", "ERROR" -> savedState.status
+                        else -> "UNCONFIGURED"
+                    }
+                }
+                localRecoveryStatus = localStatus
+                store.saveRecoveryState(
+                    serverOrigin = serverUrl,
+                    remoteUserId = account.userId,
+                    identityRef = identity.identityRef,
+                    status = localStatus,
+                    keyId = remote.keyId ?: savedState?.keyId,
+                    protocolVersion = remote.protocolVersion ?: savedState?.protocolVersion,
+                    configuredAt = remote.registeredAt?.let {
+                        runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+                    } ?: savedState?.configuredAt
+                )
+            } else {
+                recoveryStatus = null
+                localRecoveryStatus = null
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (loadError: Exception) {
+            statusUnavailable = true
+            error = loadError.message ?: "No se pudo consultar la configuración de identidad."
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(serverUrl, account.userId, sessionToken) {
+        refresh(sessionToken)
+    }
+
+    fun reportFailure(failure: Exception) {
+        error = failure.message ?: "No se pudo completar la operación criptográfica."
+        identityStatus?.identityRef?.let { identityRef ->
+            localRecoveryStatus = "ERROR"
+            val savedState = store.recoveryState(serverUrl, account.userId, identityRef)
+            store.saveRecoveryState(
+                serverUrl,
+                account.userId,
+                identityRef,
+                "ERROR",
+                recoveryStatus?.keyId ?: savedState?.keyId,
+                recoveryStatus?.protocolVersion ?: savedState?.protocolVersion,
+                recoveryStatus?.registeredAt?.let {
+                    runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+                } ?: savedState?.configuredAt
+            )
+        }
+    }
+
+    fun createIdentity() {
+        if (working) return
+        working = true
+        error = null
+        scope.launch {
+            var generated: IdentityKeyMaterial? = null
+            var storedCredentials: com.example.jchat.data.local.StoredIdentityCredentials? = null
+            try {
+                storedCredentials = store.pendingIdentityCredentials(serverUrl, account.userId)
+                if (storedCredentials == null) {
+                    generated = withContext(Dispatchers.Default) { IdentityKeyService.generate() }
+                    store.savePendingIdentityKeys(serverUrl, account.userId, generated)
+                }
+                val identityPublicKey = storedCredentials?.identityPublicKey
+                    ?: requireNotNull(generated).identityPublicKey
+                val identityPrivateSeed = storedCredentials?.identityPrivateSeed
+                    ?: requireNotNull(generated).identityPrivateSeed
+                val devicePublicKey = storedCredentials?.devicePublicKey
+                    ?: requireNotNull(generated).devicePublicKey
+                val devicePrivateSeed = storedCredentials?.devicePrivateSeed
+                    ?: requireNotNull(generated).devicePrivateSeed
+                val identityRef = storedCredentials?.identityRef ?: requireNotNull(generated).identityRef
+                val deviceKeyId = storedCredentials?.deviceKeyId ?: requireNotNull(generated).deviceKeyId
+
+                val result = JChatApi.bootstrapIdentity(
+                    serverUrl = serverUrl,
+                    token = sessionToken,
+                    userId = account.userId,
+                    identityPublicKey = identityPublicKey,
+                    identityPrivateSeed = identityPrivateSeed,
+                    devicePublicKey = devicePublicKey,
+                    devicePrivateSeed = devicePrivateSeed,
+                    displayName = account.displayName,
+                    deviceName = "Android"
+                )
+                store.markIdentityBootstrapped(
+                    serverUrl,
+                    account.userId,
+                    identityRef,
+                    deviceKeyId,
+                    result.deviceId
+                )
+                sessionToken = result.accessToken
+                onSessionTokenUpdated(result.accessToken)
+                refresh(result.accessToken)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                refresh(sessionToken)
+                reportFailure(failure)
+            } finally {
+                generated?.close()
+                storedCredentials?.close()
+                working = false
+            }
+        }
+    }
+
+    fun prepareRecoveryPhrase() {
+        val identityRef = identityStatus?.identityRef ?: return
+        if (working || recoveryMaterial != null) return
+        working = true
+        error = null
+        scope.launch {
+            try {
+                val material = withContext(Dispatchers.Default) {
+                    RecoveryPhraseService.generate(identityRef)
+                }
+                recoveryMaterial = material
+                localRecoveryStatus = "PENDING"
+                store.saveRecoveryState(
+                    serverUrl,
+                    account.userId,
+                    identityRef,
+                    "PENDING",
+                    material.keyId,
+                    RecoveryPhraseService.PROTOCOL_VERSION,
+                    null
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                reportFailure(failure)
+            } finally {
+                working = false
+            }
+        }
+    }
+
+    fun registerRecoveryKey() {
+        val material = recoveryMaterial ?: return
+        val identityRef = identityStatus?.identityRef ?: return
+        if (working) return
+        val phraseWords = String(material.words).split(' ')
+        val confirmed = confirmationPositions.indices.all { fieldIndex ->
+            confirmationWords[fieldIndex].trim().equals(
+                phraseWords[confirmationPositions[fieldIndex]],
+                ignoreCase = true
+            )
+        }
+        if (!confirmed) {
+            error = "Las palabras de confirmación no coinciden con la frase mostrada."
+            return
+        }
+
+        working = true
+        error = null
+        scope.launch {
+            var identityKey: StoredIdentityKey? = null
+            var deviceKey: StoredDeviceKey? = null
+            try {
+                identityKey = store.identityKey(identityRef)
+                    ?: throw IllegalStateException("No se encontró la clave privada local de identidad.")
+                var remoteDevice = store.activeDeviceKey(serverUrl, account.userId, identityRef)
+                if (remoteDevice == null) {
+                    val pending = store.pendingDeviceKey(serverUrl, account.userId, identityRef)
+                        ?: throw IllegalStateException("No se encontró una clave privada local de dispositivo.")
+                    val serverDevices = JChatApi.identityDevices(serverUrl, sessionToken)
+                    val matching = serverDevices.firstOrNull {
+                        it.status == "ACTIVE" &&
+                            it.signingPublicKey == IdentityProtocol.encode(pending.publicKey)
+                    } ?: throw IllegalStateException(
+                        "Este dispositivo todavía no está autorizado en el servidor."
+                    )
+                    store.markIdentityBootstrapped(
+                        serverUrl,
+                        account.userId,
+                        identityRef,
+                        pending.keyId,
+                        matching.deviceId
+                    )
+                    pending.close()
+                    remoteDevice = store.activeDeviceKey(serverUrl, account.userId, identityRef)
+                }
+                deviceKey = remoteDevice
+                    ?: throw IllegalStateException("No se encontró la clave privada local del dispositivo.")
+                val deviceId = deviceKey.deviceId
+                    ?: throw IllegalStateException("El dispositivo local no está vinculado al servidor.")
+
+                var currentToken = sessionToken
+                val currentIdentity = JChatApi.currentIdentity(serverUrl, currentToken)
+                if (currentIdentity.sessionDeviceId != deviceId) {
+                    val binding = JChatApi.requestSessionDeviceBinding(
+                        serverUrl,
+                        currentToken,
+                        deviceId
+                    )
+                    check(binding.userId == account.userId &&
+                        binding.identityId == currentIdentity.identityId &&
+                        binding.identityRef == identityRef &&
+                        binding.deviceId == deviceId &&
+                        binding.expiresAt > Instant.now().epochSecond) {
+                        "El servidor devolvió un desafío de sesión inválido."
+                    }
+                    val identitySignature = IdentityKeyService.sign(
+                        identityKey.privateSeed,
+                        IdentityProtocol.identitySessionBindingMessage(binding)
+                    )
+                    val deviceSignature = IdentityKeyService.sign(
+                        deviceKey.privateSeed,
+                        IdentityProtocol.deviceSessionBindingMessage(binding)
+                    )
+                    currentToken = JChatApi.confirmSessionDeviceBinding(
+                        serverUrl,
+                        currentToken,
+                        binding,
+                        identitySignature,
+                        deviceSignature
+                    )
+                    sessionToken = currentToken
+                    onSessionTokenUpdated(currentToken)
+                }
+
+                val challenge = JChatApi.requestRecoveryKeyChallenge(
+                    serverUrl,
+                    currentToken,
+                    material.publicKey
+                )
+                check(challenge.identityRef == identityRef &&
+                    challenge.identityId == identityStatus?.identityId &&
+                    challenge.userId == account.userId &&
+                    challenge.deviceId == deviceId &&
+                    challenge.operation == "REGISTER_RECOVERY_KEY" &&
+                    challenge.expiresAt > Instant.now().epochSecond &&
+                    challenge.recoveryKeyId == material.keyId &&
+                    challenge.recoveryPublicKey == IdentityProtocol.encode(material.publicKey)) {
+                    "El servidor devolvió un desafío vinculado a otra clave."
+                }
+                val identitySignature = IdentityKeyService.sign(
+                    identityKey.privateSeed,
+                    IdentityProtocol.recoveryAuthorizationMessage(challenge)
+                )
+                val deviceSignature = IdentityKeyService.sign(
+                    deviceKey.privateSeed,
+                    IdentityProtocol.recoveryDeviceMessage(challenge)
+                )
+                val recoverySignature = withContext(Dispatchers.Default) {
+                    RecoveryPhraseService.signRecoveryProof(
+                        material.words,
+                        identityRef,
+                        IdentityProtocol.recoveryProofMessage(challenge)
+                    )
+                }
+                val result = JChatApi.confirmRecoveryKey(
+                    serverUrl,
+                    currentToken,
+                    challenge.challengeId,
+                    challenge.nonce,
+                    identitySignature,
+                    deviceSignature,
+                    recoverySignature
+                )
+                check(result.configured && result.status == "ACTIVE") {
+                    "El servidor no confirmó el registro de la Recovery Key."
+                }
+                recoveryStatus = result
+                localRecoveryStatus = "REGISTERED"
+                store.saveRecoveryState(
+                    serverUrl,
+                    account.userId,
+                    identityRef,
+                    "REGISTERED",
+                    result.keyId,
+                    result.protocolVersion,
+                    result.registeredAt?.let { Instant.parse(it).toEpochMilli() }
+                )
+                recoveryMaterial = null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                refresh(sessionToken)
+                reportFailure(failure)
+            } finally {
+                identityKey?.close()
+                deviceKey?.close()
+                working = false
+            }
+        }
+    }
+
+    fun revokeRecoveryKey() {
+        val identityRef = identityStatus?.identityRef ?: return
+        if (working) return
+        working = true
+        error = null
+        scope.launch {
+            var identityKey: StoredIdentityKey? = null
+            var deviceKey: StoredDeviceKey? = null
+            try {
+                identityKey = store.identityKey(identityRef)
+                    ?: throw IllegalStateException("No se encontró la clave privada local de identidad.")
+                deviceKey = store.activeDeviceKey(serverUrl, account.userId, identityRef)
+                    ?: throw IllegalStateException("No se encontró la clave privada local del dispositivo.")
+                val deviceId = deviceKey.deviceId
+                    ?: throw IllegalStateException("El dispositivo local no está vinculado al servidor.")
+                var currentToken = sessionToken
+                val currentIdentity = JChatApi.currentIdentity(serverUrl, currentToken)
+                if (currentIdentity.sessionDeviceId != deviceId) {
+                    val binding = JChatApi.requestSessionDeviceBinding(serverUrl, currentToken, deviceId)
+                    check(binding.userId == account.userId &&
+                        binding.identityId == currentIdentity.identityId &&
+                        binding.identityRef == identityRef &&
+                        binding.deviceId == deviceId &&
+                        binding.expiresAt > Instant.now().epochSecond) {
+                        "El servidor devolvió un desafío de sesión inválido."
+                    }
+                    val identityBindingSignature = IdentityKeyService.sign(
+                        identityKey.privateSeed,
+                        IdentityProtocol.identitySessionBindingMessage(binding)
+                    )
+                    val deviceBindingSignature = IdentityKeyService.sign(
+                        deviceKey.privateSeed,
+                        IdentityProtocol.deviceSessionBindingMessage(binding)
+                    )
+                    currentToken = JChatApi.confirmSessionDeviceBinding(
+                        serverUrl,
+                        currentToken,
+                        binding,
+                        identityBindingSignature,
+                        deviceBindingSignature
+                    )
+                    sessionToken = currentToken
+                    onSessionTokenUpdated(currentToken)
+                }
+                val challenge = JChatApi.requestRecoveryKeyRevocation(serverUrl, currentToken)
+                check(challenge.identityRef == identityRef &&
+                    challenge.identityId == identityStatus?.identityId &&
+                    challenge.userId == account.userId &&
+                    challenge.deviceId == deviceId &&
+                    challenge.operation == "REVOKE_RECOVERY_KEY" &&
+                    challenge.expiresAt > Instant.now().epochSecond &&
+                    challenge.recoveryKeyId == recoveryStatus?.keyId) {
+                    "El servidor devolvió un desafío de revocación inválido."
+                }
+                val identitySignature = IdentityKeyService.sign(
+                    identityKey.privateSeed,
+                    IdentityProtocol.recoveryAuthorizationMessage(challenge)
+                )
+                val deviceSignature = IdentityKeyService.sign(
+                    deviceKey.privateSeed,
+                    IdentityProtocol.recoveryDeviceMessage(challenge)
+                )
+                val result = JChatApi.revokeRecoveryKey(
+                    serverUrl,
+                    currentToken,
+                    challenge,
+                    identitySignature,
+                    deviceSignature
+                )
+                check(result.status == "REVOKED") {
+                    "El servidor no confirmó la revocación de la Recovery Key."
+                }
+                recoveryStatus = result
+                localRecoveryStatus = "REVOKED"
+                store.saveRecoveryState(
+                    serverUrl,
+                    account.userId,
+                    identityRef,
+                    "REVOKED",
+                    result.keyId,
+                    result.protocolVersion,
+                    result.registeredAt?.let { Instant.parse(it).toEpochMilli() }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                refresh(sessionToken)
+                reportFailure(failure)
+            } finally {
+                identityKey?.close()
+                deviceKey?.close()
+                working = false
+            }
+        }
+    }
+
+    val phraseWords = remember(recoveryMaterial) {
+        recoveryMaterial?.let { String(it.words).split(' ') }.orEmpty()
+    }
+    val identity = identityStatus
+    val localStatus = localRecoveryStatus
+
+    Column(Modifier.fillMaxSize()) {
+        ScreenTitle(
+            "Identidad y recuperación",
+            "Claves criptográficas de esta cuenta",
+            trailing = {
+                TextButton(onClick = onBack) {
+                    MaterialSymbol("arrow_back")
+                    Text(" Volver")
+                }
+            }
+        )
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (loading) {
+                CircularProgressIndicator()
+            } else if (statusUnavailable) {
+                statusCard("Estado no disponible", "No se pudo verificar el estado actual con el servidor.")
+                TextButton(onClick = { scope.launch { refresh(sessionToken) } }) {
+                    Text("Reintentar")
+                }
+            } else if (identity?.configured != true) {
+                statusCard("Identidad sin configurar", "La identidad aún no está vinculada a esta cuenta.")
+                Button(
+                    onClick = ::createIdentity,
+                    enabled = !working,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (working) CircularProgressIndicator()
+                    else Text("Crear identidad segura")
+                }
+            } else {
+                statusCard(
+                    "Identidad activa",
+                    identity.identityRef.orEmpty()
+                )
+                val recoveryLabel = when (recoveryStatus?.status) {
+                    "ACTIVE" -> "Recuperación configurada"
+                    "REVOKED" -> "Clave revocada"
+                    else -> when (localStatus) {
+                        "PENDING" -> "Registro pendiente"
+                        "ERROR" -> "Error de verificación"
+                        else -> "Recuperación sin configurar"
+                    }
+                }
+                statusCard(
+                    recoveryLabel,
+                    recoveryStatus?.keyId ?: "Recovery Key Ed25519 · protocolo 1"
+                )
+
+                if (recoveryStatus?.status == "ACTIVE") {
+                    Text(
+                        "La Recovery Key está registrada y su posesión fue confirmada por el servidor.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = ::revokeRecoveryKey, enabled = !working) {
+                        Text("Revocar Recovery Key")
+                    }
+                } else if (recoveryMaterial == null) {
+                    if (localStatus == "PENDING") {
+                        Text(
+                            "La frase nunca se guarda en el dispositivo. Para continuar después de cerrar esta pantalla, " +
+                                "vuelve a iniciar el registro con una frase nueva.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        onClick = ::prepareRecoveryPhrase,
+                        enabled = !working,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (working) CircularProgressIndicator()
+                        else Text("Generar frase de recuperación")
+                    }
+                } else {
+                    Text(
+                        "Guarda estas 24 palabras fuera de este dispositivo. No se envían al servidor ni se guardan en la aplicación.",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            phraseWords.forEachIndexed { index, word ->
+                                Text("${index + 1}. $word", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                    Text(
+                        "Confirma tres palabras para verificar que guardaste la frase.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    confirmationPositions.forEachIndexed { fieldIndex, wordIndex ->
+                        OutlinedTextField(
+                            value = confirmationWords[fieldIndex],
+                            onValueChange = { value ->
+                                confirmationWords = confirmationWords.toMutableList().also {
+                                    it[fieldIndex] = value.take(24)
+                                }
+                            },
+                            label = { Text("Palabra ${wordIndex + 1}") },
+                            singleLine = true,
+                            enabled = !working,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Button(
+                        onClick = ::registerRecoveryKey,
+                        enabled = !working,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (working) CircularProgressIndicator()
+                        else Text("Registrar Recovery Key")
+                    }
+                    TextButton(
+                        onClick = { recoveryMaterial = null },
+                        enabled = !working
+                    ) {
+                        Text("Descartar frase")
+                    }
+                }
+            }
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun statusCard(title: String, description: String) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}

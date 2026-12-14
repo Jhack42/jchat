@@ -1,13 +1,13 @@
 use crate::{
     auth::{Principal, TokenValidator},
     config::Settings,
-    connection::{ConnectionManager, Deduplicator, DeliveryTracker},
+    connection::{ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, now_millis},
     protocol::{ClientEvent, ServerEvent},
 };
 use axum::{
     Router,
     extract::{
-        State,
+        Json, Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -15,7 +15,9 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
 use std::{sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -27,6 +29,7 @@ struct AppState {
     connections: Arc<ConnectionManager>,
     deduplicator: Arc<Deduplicator>,
     deliveries: Arc<DeliveryTracker>,
+    instance_id: Uuid,
 }
 
 pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std::io::Error> {
@@ -43,10 +46,17 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         connections: Arc::new(ConnectionManager::default()),
         deduplicator: Arc::new(Deduplicator::default()),
         deliveries: Arc::new(DeliveryTracker::default()),
+        instance_id: Uuid::new_v4(),
     };
     let app = Router::new()
         .route("/health/live", get(|| async { "ok" }))
         .route("/health/ready", get(|| async { "ready" }))
+        .route("/admin/v1/status", get(admin_status))
+        .route("/admin/v1/connections", get(admin_connections))
+        .route(
+            "/admin/v1/connections/{connection_id}",
+            get(admin_connection),
+        )
         .route("/ws", get(websocket))
         .with_state(state)
         .layer(TraceLayer::new_for_http());
@@ -113,10 +123,24 @@ async fn handle_socket(
 ) {
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut incoming) = mpsc::channel::<String>(state.settings.outbound_queue_capacity);
-    if !state.connections.register(
-        principal.identity_id,
-        principal.device_id,
+    let connected_at = now_millis();
+    let info = ConnectionInfo {
         connection_id,
+        user_id: principal.user_id.clone(),
+        username: principal.username.clone(),
+        identity_id: principal.identity_id,
+        identity_ref: principal.identity_ref.clone(),
+        device_id: principal.device_id,
+        device_name: principal.device_name.clone(),
+        session_id: principal.session_id.clone(),
+        jti: principal.jti.clone(),
+        platform: principal.platform.clone(),
+        connected_at,
+        last_activity_at: connected_at,
+        state: "CONNECTED",
+    };
+    if !state.connections.register(
+        info,
         outbound.clone(),
         state.settings.max_connections_per_device,
     ) {
@@ -138,12 +162,18 @@ async fn handle_socket(
         tokio::select! {
             maybe_message = stream.next() => {
                 let Some(Ok(message)) = maybe_message else { break };
+                state.connections.touch(
+                    principal.identity_id,
+                    principal.device_id,
+                    connection_id,
+                );
                 match message {
                     Message::Text(text) => {
                         if text.len() > state.settings.max_message_bytes {
                             send_error(&outbound, "frame_too_large", "El paquete supera el tamaño permitido");
                             break;
                         }
+
                         if handle_client_event(&state, &principal, text.as_str(), &outbound).is_err() {
                             send_error(&outbound, "invalid_event", "Evento de protocolo inválido");
                         }
@@ -175,6 +205,128 @@ async fn handle_socket(
         .connections
         .unregister(principal.identity_id, principal.device_id, connection_id);
     let _ = sink.close().await;
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminStatus {
+    status: &'static str,
+    instance_id: Uuid,
+    active_connections: usize,
+    observed_at: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionSummary {
+    active_connections: usize,
+    unique_users: usize,
+    connected_devices: usize,
+    active_sessions: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminConnections {
+    instance_id: Uuid,
+    observed_at: u64,
+    summary: ConnectionSummary,
+    connections: Vec<ConnectionInfo>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminConnection {
+    instance_id: Uuid,
+    connection: ConnectionInfo,
+}
+
+async fn admin_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize_admin(&state, &headers) {
+        return response;
+    }
+    let connections = state.connections.snapshot();
+    Json(AdminStatus {
+        status: "ready",
+        instance_id: state.instance_id,
+        active_connections: connections.len(),
+        observed_at: now_millis(),
+    })
+    .into_response()
+}
+
+async fn admin_connections(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize_admin(&state, &headers) {
+        return response;
+    }
+    let connections = state.connections.snapshot();
+    let unique_users = connections
+        .iter()
+        .filter_map(|connection| connection.user_id.as_ref())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let connected_devices = connections
+        .iter()
+        .map(|connection| connection.device_id)
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let active_sessions = connections
+        .iter()
+        .filter_map(|connection| connection.session_id.as_ref())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    Json(AdminConnections {
+        instance_id: state.instance_id,
+        observed_at: now_millis(),
+        summary: ConnectionSummary {
+            active_connections: connections.len(),
+            unique_users,
+            connected_devices,
+            active_sessions,
+        },
+        connections,
+    })
+    .into_response()
+}
+
+async fn admin_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connection_id): Path<Uuid>,
+) -> Response {
+    if let Some(response) = authorize_admin(&state, &headers) {
+        return response;
+    }
+    match state.connections.connection(connection_id) {
+        Some(connection) => Json(AdminConnection {
+            instance_id: state.instance_id,
+            connection,
+        })
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let Some(secret) = state.settings.admin_token.as_deref() else {
+        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    if !has_valid_admin_bearer(headers, secret) {
+        return Some(StatusCode::UNAUTHORIZED.into_response());
+    }
+    None
+}
+
+fn has_valid_admin_bearer(headers: &HeaderMap, secret: &str) -> bool {
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
+        .map(|(_, token)| token.trim());
+    provided.is_some_and(|provided| {
+        secret.len() == provided.len() && bool::from(secret.as_bytes().ct_eq(provided.as_bytes()))
+    })
 }
 
 fn handle_client_event(
@@ -302,7 +454,7 @@ fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'st
 
 #[cfg(test)]
 mod tests {
-    use super::bearer_token;
+    use super::{bearer_token, has_valid_admin_bearer};
     use axum::http::{HeaderMap, HeaderValue, header};
 
     #[test]
@@ -320,5 +472,24 @@ mod tests {
             HeaderValue::from_static("jchat.v1, jchat.auth.abc.def"),
         );
         assert_eq!(bearer_token(&headers).as_deref(), Some("abc.def"));
+    }
+
+    #[test]
+    fn admin_routes_require_the_configured_bearer_secret() {
+        let secret = "a".repeat(32);
+        let mut headers = HeaderMap::new();
+        assert!(!has_valid_admin_bearer(&headers, &secret));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).expect("valid header"),
+        );
+        assert!(has_valid_admin_bearer(&headers, &secret));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer incorrect-secret"),
+        );
+        assert!(!has_valid_admin_bearer(&headers, &secret));
     }
 }

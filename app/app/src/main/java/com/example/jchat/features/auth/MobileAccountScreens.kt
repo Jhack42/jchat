@@ -41,6 +41,7 @@ import com.example.jchat.core.ui.ScreenTitle
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.GoogleMobileSignIn
 import com.example.jchat.data.auth.LinkedDevice
+import com.example.jchat.data.auth.MobileAccountSession
 import com.example.jchat.data.auth.QrDeviceDetails
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
@@ -50,7 +51,8 @@ fun MobileAccountScreen(
     serverUrl: String,
     serverConnected: Boolean,
     onConfigureServer: () -> Unit,
-    onLoggedIn: (String) -> Unit
+    onLoggedIn: (MobileAccountSession) -> Unit,
+    onCancel: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -231,6 +233,9 @@ fun MobileAccountScreen(
         TextButton(onClick = onConfigureServer) {
             MaterialSymbol("dns", size = 18.sp, color = MaterialTheme.colorScheme.primary)
             Text("  Cambiar servidor")
+        }
+        onCancel?.let {
+            TextButton(onClick = it) { Text("Volver a la cuenta abierta") }
         }
     }
 }

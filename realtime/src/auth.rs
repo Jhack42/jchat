@@ -26,6 +26,20 @@ struct Claims {
     aud: String,
     sub: String,
     device_id: String,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    identity_ref: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
     typ: String,
     permissions: Vec<String>,
     exp: u64,
@@ -36,6 +50,13 @@ struct Claims {
 pub struct Principal {
     pub identity_id: Uuid,
     pub device_id: Uuid,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub identity_ref: Option<String>,
+    pub device_name: Option<String>,
+    pub session_id: Option<String>,
+    pub platform: Option<String>,
+    pub jti: Option<String>,
     pub can_send: bool,
 }
 
@@ -82,6 +103,24 @@ impl TokenValidator {
                 .permissions
                 .iter()
                 .any(|permission| permission == "realtime:connect")
+            || !valid_optional(&claims.user_id, 32, |value| {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            || !valid_optional(&claims.username, 100, |_| true)
+            || !valid_optional(&claims.device_name, 120, |_| true)
+            || !valid_optional(&claims.session_id, 128, |_| true)
+            || !valid_optional(&claims.jti, 128, |_| true)
+            || !valid_optional(&claims.platform, 20, |_| true)
+            || !valid_optional(&claims.identity_ref, 80, |value| {
+                value
+                    .strip_prefix("jchat:identity:v1:ed25519-sha256:")
+                    .is_some_and(|fingerprint| {
+                        fingerprint.len() == 43
+                            && fingerprint.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                            })
+                    })
+            })
         {
             return Err(AuthError::InvalidClaims);
         }
@@ -89,10 +128,26 @@ impl TokenValidator {
         Ok(Principal {
             identity_id: Uuid::parse_str(&claims.sub).map_err(|_| AuthError::InvalidClaims)?,
             device_id: Uuid::parse_str(&claims.device_id).map_err(|_| AuthError::InvalidClaims)?,
+            user_id: claims.user_id,
+            username: claims.username,
+            identity_ref: claims.identity_ref,
+            device_name: claims.device_name,
+            session_id: claims.session_id,
+            platform: claims.platform,
+            jti: claims.jti,
             can_send: claims
                 .permissions
                 .iter()
                 .any(|permission| permission == "realtime:send"),
         })
     }
+}
+
+fn valid_optional<F>(value: &Option<String>, max_length: usize, validate: F) -> bool
+where
+    F: FnOnce(&str) -> bool,
+{
+    value.as_ref().is_none_or(|value| {
+        value.len() <= max_length && !value.chars().any(char::is_control) && validate(value)
+    })
 }

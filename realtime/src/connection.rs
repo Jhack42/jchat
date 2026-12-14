@@ -1,30 +1,53 @@
 use dashmap::DashMap;
+use serde::Serialize;
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    pub connection_id: Uuid,
+    pub user_id: Option<String>,
+    pub username: Option<String>,
+    pub identity_id: Uuid,
+    pub identity_ref: Option<String>,
+    pub device_id: Uuid,
+    pub device_name: Option<String>,
+    pub session_id: Option<String>,
+    pub jti: Option<String>,
+    pub platform: Option<String>,
+    pub connected_at: u64,
+    pub last_activity_at: u64,
+    pub state: &'static str,
+}
+
+struct Connection {
+    sender: mpsc::Sender<String>,
+    info: ConnectionInfo,
+}
+
 #[derive(Default)]
 pub struct ConnectionManager {
-    devices: DashMap<(Uuid, Uuid), HashMap<Uuid, mpsc::Sender<String>>>,
+    devices: DashMap<(Uuid, Uuid), HashMap<Uuid, Connection>>,
 }
 
 impl ConnectionManager {
     pub fn register(
         &self,
-        identity_id: Uuid,
-        device_id: Uuid,
-        connection_id: Uuid,
+        info: ConnectionInfo,
         sender: mpsc::Sender<String>,
         max_connections: usize,
     ) -> bool {
-        let mut connections = self.devices.entry((identity_id, device_id)).or_default();
+        let key = (info.identity_id, info.device_id);
+        let mut connections = self.devices.entry(key).or_default();
         if connections.len() >= max_connections {
             return false;
         }
-        connections.insert(connection_id, sender);
+        connections.insert(info.connection_id, Connection { sender, info });
         true
     }
 
@@ -46,7 +69,7 @@ impl ConnectionManager {
             .map(|connections| {
                 connections
                     .values()
-                    .filter(|sender| sender.try_send(message.to_owned()).is_ok())
+                    .filter(|connection| connection.sender.try_send(message.to_owned()).is_ok())
                     .count()
             })
             .unwrap_or(0)
@@ -58,6 +81,44 @@ impl ConnectionManager {
             .map(|connections| connections.len())
             .unwrap_or(0)
     }
+
+    pub fn touch(&self, identity_id: Uuid, device_id: Uuid, connection_id: Uuid) {
+        if let Some(mut connections) = self.devices.get_mut(&(identity_id, device_id)) {
+            if let Some(connection) = connections.get_mut(&connection_id) {
+                connection.info.last_activity_at = now_millis();
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<ConnectionInfo> {
+        self.devices
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .value()
+                    .values()
+                    .map(|connection| connection.info.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub fn connection(&self, connection_id: Uuid) -> Option<ConnectionInfo> {
+        self.devices.iter().find_map(|entry| {
+            entry
+                .value()
+                .get(&connection_id)
+                .map(|connection| connection.info.clone())
+        })
+    }
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 pub struct Deduplicator {
@@ -204,7 +265,7 @@ impl DeliveryTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionManager, Deduplicator, DeliveryTracker};
+    use super::{ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker};
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -233,10 +294,55 @@ mod tests {
         let device = Uuid::new_v4();
         let (sender, mut receiver) = mpsc::channel(1);
 
-        assert!(manager.register(identity, device, Uuid::new_v4(), sender, 1));
-        assert!(!manager.register(identity, device, Uuid::new_v4(), mpsc::channel(1).0, 1));
+        assert!(manager.register(info(identity, device, Uuid::new_v4()), sender, 1));
+        assert!(!manager.register(
+            info(identity, device, Uuid::new_v4()),
+            mpsc::channel(1).0,
+            1
+        ));
         assert_eq!(manager.deliver(identity, device, "packet"), 1);
         assert_eq!(receiver.try_recv().unwrap(), "packet");
+    }
+
+    fn info(identity_id: Uuid, device_id: Uuid, connection_id: Uuid) -> ConnectionInfo {
+        ConnectionInfo {
+            connection_id,
+            user_id: Some("42".to_owned()),
+            username: Some("alice".to_owned()),
+            identity_id,
+            identity_ref: Some("jchat:identity:v1:ed25519-sha256:".to_owned() + &"a".repeat(43)),
+            device_id,
+            device_name: Some("Android".to_owned()),
+            session_id: Some("session-1".to_owned()),
+            jti: Some("token-jti-1".to_owned()),
+            platform: Some("ANDROID".to_owned()),
+            connected_at: 1,
+            last_activity_at: 1,
+            state: "CONNECTED",
+        }
+    }
+
+    #[test]
+    fn stores_and_updates_only_active_connection_metadata() {
+        let manager = ConnectionManager::default();
+        let identity_id = Uuid::new_v4();
+        let device_id = Uuid::new_v4();
+        let connection_id = Uuid::new_v4();
+        let (sender, _receiver) = mpsc::channel(1);
+        assert!(manager.register(info(identity_id, device_id, connection_id), sender, 1));
+
+        manager.touch(identity_id, device_id, connection_id);
+        let connection = manager
+            .connection(connection_id)
+            .expect("connection is active");
+        assert_eq!(connection.user_id.as_deref(), Some("42"));
+        assert_eq!(connection.state, "CONNECTED");
+        assert!(connection.last_activity_at >= connection.connected_at);
+        assert_eq!(manager.snapshot().len(), 1);
+
+        assert!(manager.unregister(identity_id, device_id, connection_id));
+        assert!(manager.connection(connection_id).is_none());
+        assert!(manager.snapshot().is_empty());
     }
 
     #[test]

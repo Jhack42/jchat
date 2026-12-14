@@ -9,7 +9,8 @@ No descifra ni persiste mensajes.
 - Conexiones y presencia solo en memoria de este proceso.
 - Límite configurable por dispositivo, colas acotadas, ping/pong y timeout.
 - Deduplicación y rutas de ACK temporales, locales al proceso.
-- `GET /health/live`, `GET /health/ready` y `GET /ws`.
+- `GET /health/live`, `GET /health/ready`, `GET /ws` y un inventario
+  administrativo de conexiones protegido por bearer interno.
 - No incluye todavía NATS, Redis, persistencia de entregas, federación ni
   revocación distribuida inmediata. Un destinatario desconectado no recibe una
   entrega posterior; el emisor puede reintentar con el mismo `message_id`.
@@ -50,6 +51,51 @@ Puedes usar `REALTIME_JWT_PUBLIC_KEY_PATH` para cambiar la ruta pública. Para
 la generación y rotación también puedes establecer
 `REALTIME_JWT_PRIVATE_KEY_PATH`; el archivo privado debe permanecer fuera del
 repositorio y no se incluye en Docker.
+
+## Inventario administrativo de conexiones
+
+Quarkus consulta únicamente las rutas fijas `GET /admin/v1/status`,
+`GET /admin/v1/connections` y `GET /admin/v1/connections/{connectionId}`.
+Rust mantiene la lista en memoria y devuelve solo conexiones vivas de ese
+proceso. El ID de instancia se genera al arrancar; no existe agregación entre
+varios gateways.
+
+Configura el mismo secreto aleatorio de al menos 32 bytes en Quarkus y Rust
+como `REALTIME_ADMIN_TOKEN`. Si no está configurado, las rutas internas quedan
+deshabilitadas. Para un gateway en otra máquina, define
+`REALTIME_ADMIN_BASE_URL` en Quarkus con una URL HTTPS; HTTP solo se permite
+para `localhost`/loopback. Restringe además el puerto Rust a la red privada de
+Quarkus. El secreto autentica esta llamada interna y no es una credencial de
+usuario.
+
+En Windows PowerShell, genera un secreto para copiarlo de forma segura a las
+variables de entorno protegidas de ambos servicios:
+
+```powershell
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$adminToken = ([BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
+$rng.Dispose()
+$env:REALTIME_ADMIN_TOKEN = $adminToken
+```
+
+Usa el mismo valor en el entorno de los procesos Quarkus y Rust (por ejemplo,
+copiándolo a sus respectivas sesiones de PowerShell). Inicia Quarkus desde
+`backend` con `.\gradlew.bat quarkusDev`, Rust desde `realtime` con
+`cargo run --release -- run`, y Next.js desde `web` con `pnpm dev` y su
+`BACKEND_API_URL` habitual. Entra al panel como administrador. La página web sondea
+Quarkus cada cinco segundos; el navegador nunca se conecta directamente a
+Rust. Los timestamps son milisegundos Unix. `lastActivityAt` se actualiza al
+recibir frames WebSocket. La IP no se recopila: Rust no confía en headers de
+proxy enviados libremente y actualmente no registra una IP de origen confiable.
+
+Los JWT nuevos incluyen claims firmados de `user_id`, `username`,
+`identity_ref`, `device_name`, `platform` y `session_id`, además de `sub`
+(identity ID), `device_id` y `jti`. `session_id` es la sesión de autenticación
+de Quarkus; `jti` es el identificador distinto del JWT realtime. No se guarda
+ni devuelve el JWT completo. Tokens emitidos antes de este cambio pueden no
+tener esos claims hasta su renovación o reconexión.
 
 Para compilar y probar:
 

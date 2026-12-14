@@ -34,7 +34,9 @@ fun ChatsScreen(viewModel: AppViewModel, onOpen: (String) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("JChat", "Tus conversaciones", trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { onOpen("profile") }) { Text("J", fontWeight = FontWeight.Bold) }
+                TextButton(onClick = { onOpen("accounts") }) {
+                    MaterialSymbol("account_circle", color = MaterialTheme.colorScheme.primary)
+                }
                 Box {
                     TextButton(onClick = { menuExpanded = true }) {
                         MaterialSymbol("more_vert")
@@ -109,6 +111,7 @@ private fun ConversationItem(conversation: LocalConversation, onClick: () -> Uni
 @Composable
 fun ContactsScreen(
     serverUrl: String,
+    localAccountId: String,
     token: String,
     serverConnected: Boolean,
     viewModel: AppViewModel,
@@ -174,6 +177,7 @@ fun ContactsScreen(
                             try {
                                 val conversationId = viewModel.startDirectConversation(
                                     serverOrigin = serverUrl,
+                                    localAccountId = localAccountId,
                                     remoteUserId = contact.id.toString(),
                                     title = contact.displayName
                                 )
@@ -253,6 +257,7 @@ fun SettingsScreen(onOpen: (String) -> Unit, dark: Boolean, onDarkChange: (Boole
         SettingRow("palette", "Apariencia", "Tema, colores y visualización") { onOpen("appearance") }
         SettingRow("notifications", "Notificaciones", "Sonidos y alertas") { onOpen("notifications") }
         SettingRow("shield_lock", "Privacidad y seguridad", "Controla quién puede verte") { onOpen("privacy") }
+        SettingRow("key", "Identidad y recuperación", "Administra tus claves de identidad") { onOpen("identity-security") }
         SectionLabel("Cuenta")
         SettingRow("dns", "Servidor", "Dominio y detección automática del protocolo") { onOpen("server") }
         SettingRow("devices", "Dispositivos vinculados", "Administra tus sesiones activas") { onOpen("linked-devices") }

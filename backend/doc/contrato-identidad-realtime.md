@@ -43,9 +43,8 @@ El gateway Rust solo acepta el JWT de Realtime firmado por Quarkus con RS256.
    `identityPublicKey`, `identityProof`, `deviceSigningPublicKey`,
    `deviceProof` y opcionalmente `deviceEncryptionPublicKey`, además de los
    metadatos de nombre/tipo. El desafío es de un solo uso. El primer dispositivo
-   queda `ACTIVE` solo tras validar ambas firmas. La respuesta debe incluir el
-   `identityRef` calculado en el servidor junto con los IDs locales; la versión
-   actual aún debe añadir ese campo.
+   queda `ACTIVE` solo tras validar ambas firmas. La respuesta incluye el
+   `identityRef` calculado en el servidor junto con los IDs locales.
 
 Para registrar la misma identidad en otra instancia, el cliente repite el
 desafío y el alta contra esa instancia con la misma clave pública/privada de
@@ -94,12 +93,13 @@ Obtener un token con la sesión autenticada de la cuenta llamando a
 
 El JWT dura 300 segundos y lleva `alg=RS256`, `kid=realtime-rsa-1` (configurable),
 `iss` único por instancia (recomendado: su `canonicalOrigin`), `aud=jchat-realtime`,
-`sub` igual al UUID local de identidad, `identity_ref` con la referencia global,
-`device_id` local, `groups`, `permissions` (`realtime:connect` y
-`realtime:send`), `typ=access`, `iat`, `exp` y `jti`. El `iss` genérico
-`quarkus-java-native` no debe reutilizarse en despliegues federados.
-La implementación actual todavía debe añadir `identity_ref` a la emisión del
-token y configurar un emisor único por instancia.
+`sub` igual al UUID local de identidad, `identity_ref` derivada de la clave
+pública de identidad, `device_id` local, `user_id`, `username`, `device_name`,
+`platform`, `session_id` de la sesión de autenticación, `groups`, `permissions`
+(`realtime:connect` y `realtime:send`), `typ=access`, `iat`, `exp` y `jti`
+propio del JWT realtime. El `iss` genérico `quarkus-java-native` no debe
+reutilizarse en despliegues federados. Rust obtiene estos valores únicamente
+del token RS256 validado; no acepta esos identificadores del cliente WebSocket.
 
 Quarkus publica la clave pública en `/.well-known/jwks.json`; para emitir estos
 tokens se requieren el PEM público X.509 y el PEM privado PKCS#8 mediante
@@ -116,6 +116,24 @@ ese valor de logs.
 Los tokens emitidos antes de revocar un dispositivo pueden seguir siendo
 válidos hasta cinco minutos. No existe todavía una lista distribuida de
 revocación o cierre remoto de WebSockets.
+
+## Consulta administrativa de conexiones
+
+Quarkus expone `GET /api/admin/realtime/status`,
+`GET /api/admin/realtime/connections` y
+`GET /api/admin/realtime/connections/{connectionId}`. Cada endpoint autentica
+la sesión de JChat y exige `ROLE_ADMIN`; Next.js actúa como proxy de sesión y no
+conecta directamente a Rust. Quarkus llama únicamente las rutas internas fijas
+de Rust con el secreto compartido `REALTIME_ADMIN_TOKEN`, valida sus respuestas
+y no devuelve tokens completos ni claves privadas.
+
+Rust mantiene `connectionId`, los claims anteriores disponibles en el JWT,
+`connectedAt`, `lastActivityAt` y `state=CONNECTED` solo mientras el socket siga
+registrado. Los tiempos se expresan como milisegundos Unix; la actividad se
+actualiza al recibir frames. El inventario y los totales representan únicamente
+la instancia Rust consultada. No se recopilan IPs: no hay actualmente una
+frontera de proxy confiable para determinar la dirección del cliente. El
+frontend actualiza los datos mediante polling cada cinco segundos.
 
 ## Migración
 

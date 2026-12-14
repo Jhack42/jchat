@@ -14,8 +14,11 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   servidor no se incluyen en el APK.
 - Configuración de varias direcciones de servidor, selección de una instancia
   guardada y detección de la dirección del backend.
-- Tokens de sesión separados por servidor y cifrados con AES-GCM usando una
-  clave de Android Keystore.
+- Varias cuentas por servidor, con selección de la cuenta activa y opción de
+  quitar sesiones guardadas en este dispositivo. Cada token se cifra con
+  AES-GCM usando una clave de Android Keystore; quitar una cuenta no elimina la
+  cuenta del servidor. Las conversaciones locales también se separan por
+  cuenta al cambiar de sesión.
 - Indicador de conectividad. Si el backend deja de responder y hay una sesión
   local, la app conserva la pantalla autenticada en lugar de volver al login.
 - Búsqueda exacta de cuentas verificadas por correo en el servidor conectado.
@@ -61,13 +64,26 @@ solo existe en `poc/mls-android` y no se integra aquí; el E2EE está desactivad
 y no puede habilitarse como función. La pantalla de información lo señala y
 explica que TLS y SQLCipher no sustituyen E2EE.
 
+En Ajustes → Identidad y recuperación se puede crear y vincular una identidad
+Ed25519, registrar una Recovery Key y revocarla. La frase de 24 palabras se
+muestra solo durante el registro y no se persiste; Quarkus conserva únicamente
+la clave pública, desafíos de un solo uso y eventos firmados. La derivación usa
+el protocolo Argon2id versionado, con un vector de 24 palabras que Android y la
+prueba JVM derivan a la misma clave pública. La clave privada local de
+identidad/dispositivo se guarda en SQLCipher, cuya clave está envuelta con
+Android Keystore. Esta fase
+no implementa recuperación de una identidad perdida, rotación de claves ni la
+incorporación de una identidad ya existente a otro servidor. El cambio
+PostgreSQL es manual y está documentado en
+`../backend/doc/migracion_identity_recovery_key.sql`; no se aplica al arrancar.
+
 Los ajustes de notificación por conversación se guardan localmente, pero no
 generan notificaciones hasta que se conecte la recepción de mensajes. La
 sección de enlaces se deriva del texto local; envío/recepción de fotografías,
 vídeos y archivos aún no está implementado. También siguen pendientes:
 
-- alta segura de identidad/dispositivo desde Android y emisión/renovación del
-  token de Realtime;
+- incorporación de una identidad portable ya existente a otro servidor y
+  emisión/renovación del token de Realtime;
 - conexión WebSocket compartida por dispositivo, envío, recepción, ACK,
   reconexión y sincronización;
 - APIs de conversación/destinatarios en Quarkus y entrega pendiente duradera;

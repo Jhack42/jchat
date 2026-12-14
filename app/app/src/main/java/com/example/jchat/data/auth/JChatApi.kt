@@ -16,6 +16,34 @@ data class LinkedDevice(
     val current: Boolean
 )
 
+data class AccountProfile(
+    val userId: String,
+    val email: String,
+    val username: String,
+    val firstName: String,
+    val lastName: String
+) {
+    val displayName: String
+        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
+            .ifBlank { username.ifBlank { email } }
+}
+
+data class MobileAccountSession(val profile: AccountProfile, val token: String)
+
+data class SavedAccount(
+    val id: String,
+    val serverUrl: String,
+    val userId: String,
+    val email: String,
+    val username: String,
+    val firstName: String,
+    val lastName: String
+) {
+    val displayName: String
+        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
+            .ifBlank { username.ifBlank { email.ifBlank { "Cuenta guardada" } } }
+}
+
 data class ContactSearchResult(
     val id: Long,
     val username: String,
@@ -32,6 +60,38 @@ data class ContactSearchResult(
 data class QrDeviceDetails(val deviceName: String, val expiresAt: Long)
 data class GoogleOAuthConfig(val enabled: Boolean, val clientId: String)
 
+data class RemoteIdentityStatus(
+    val configured: Boolean,
+    val identityId: String?,
+    val identityRef: String?,
+    val status: String?,
+    val sessionDeviceId: String?
+)
+
+data class RemoteIdentityDevice(
+    val deviceId: String,
+    val signingPublicKey: String,
+    val status: String,
+    val name: String
+)
+
+data class RemoteRecoveryKeyStatus(
+    val configured: Boolean,
+    val status: String,
+    val keyId: String?,
+    val publicKey: String?,
+    val protocolVersion: Int?,
+    val registeredAt: String?,
+    val revokedAt: String?
+)
+
+data class IdentityBootstrapResult(
+    val identityId: String,
+    val identityRef: String,
+    val deviceId: String,
+    val accessToken: String
+)
+
 object JChatApi {
     suspend fun googleOAuthConfig(serverUrl: String): GoogleOAuthConfig {
         val response = request(serverUrl, "/api/mobile/auth/google/config", "GET")
@@ -41,12 +101,15 @@ object JChatApi {
         )
     }
 
-    suspend fun loginWithGoogle(serverUrl: String, idToken: String): String = request(
-        serverUrl = serverUrl,
-        path = "/api/mobile/auth/google",
-        method = "POST",
-        body = JSONObject().put("id_token", idToken)
-    ).getString("token")
+    suspend fun loginWithGoogle(serverUrl: String, idToken: String): MobileAccountSession =
+        parseAccountSession(
+            request(
+                serverUrl = serverUrl,
+                path = "/api/mobile/auth/google",
+                method = "POST",
+                body = JSONObject().put("id_token", idToken)
+            )
+        )
 
     suspend fun isServerReachable(serverUrl: String): Boolean = try {
         request(
@@ -104,12 +167,42 @@ object JChatApi {
         )
     }
 
-    suspend fun login(serverUrl: String, email: String, password: String): String = request(
-        serverUrl = serverUrl,
-        path = "/api/mobile/auth/login",
-        method = "POST",
-        body = JSONObject().put("email", email).put("password", password)
-    ).getString("token")
+    suspend fun login(serverUrl: String, email: String, password: String): MobileAccountSession =
+        parseAccountSession(
+            request(
+                serverUrl = serverUrl,
+                path = "/api/mobile/auth/login",
+                method = "POST",
+                body = JSONObject().put("email", email).put("password", password)
+            )
+        )
+
+    suspend fun currentAccount(serverUrl: String, token: String): AccountProfile? {
+        val response = request(serverUrl, "/api/mobile/auth/check", "GET", token = token)
+        if (!response.optBoolean("authenticated", false)) return null
+        return parseAccountProfile(response.optJSONObject("user")
+            ?: throw IllegalStateException("El servidor no devolvió los datos de la cuenta."))
+    }
+
+    private fun parseAccountSession(response: JSONObject): MobileAccountSession {
+        val token = response.optString("token").takeIf(String::isNotBlank)
+            ?: throw IllegalStateException("El servidor no devolvió el token de sesión.")
+        val user = response.optJSONObject("user")
+            ?: throw IllegalStateException("El servidor no devolvió los datos de la cuenta.")
+        return MobileAccountSession(parseAccountProfile(user), token)
+    }
+
+    private fun parseAccountProfile(user: JSONObject): AccountProfile {
+        val userId = user.optString("id").takeIf(String::isNotBlank)
+            ?: throw IllegalStateException("El servidor no devolvió el identificador de la cuenta.")
+        return AccountProfile(
+            userId = userId,
+            email = user.optString("correo"),
+            username = user.optString("nombreUsuario"),
+            firstName = user.optString("nombre"),
+            lastName = user.optString("apellido")
+        )
+    }
 
     suspend fun isSessionActive(serverUrl: String, token: String): Boolean =
         request(serverUrl, "/api/mobile/auth/check", "GET", token = token)
@@ -151,6 +244,269 @@ object JChatApi {
             )
         }
     }
+
+    suspend fun currentIdentity(serverUrl: String, token: String): RemoteIdentityStatus {
+        val response = request(serverUrl, "/api/identities/current", "GET", token = token)
+        return RemoteIdentityStatus(
+            configured = response.optBoolean("configured", false),
+            identityId = response.optString("identityId").takeIf(String::isNotBlank),
+            identityRef = response.optString("identityRef").takeIf(String::isNotBlank),
+            status = response.optString("status").takeIf(String::isNotBlank),
+            sessionDeviceId = response.optString("sessionDeviceId").takeIf(String::isNotBlank)
+        )
+    }
+
+    suspend fun identityDevices(serverUrl: String, token: String): List<RemoteIdentityDevice> {
+        val response = request(serverUrl, "/api/identities/devices/authorized", "GET", token = token)
+        val devices = response.getJSONArray("devices")
+        return (0 until devices.length()).map { index ->
+            val device = devices.getJSONObject(index)
+            RemoteIdentityDevice(
+                deviceId = device.getString("deviceId"),
+                signingPublicKey = device.getString("signingPublicKey"),
+                status = device.getString("status"),
+                name = device.optString("name")
+            )
+        }
+    }
+
+    suspend fun bootstrapIdentity(
+        serverUrl: String,
+        token: String,
+        userId: String,
+        identityPublicKey: ByteArray,
+        identityPrivateSeed: ByteArray,
+        devicePublicKey: ByteArray,
+        devicePrivateSeed: ByteArray,
+        displayName: String,
+        deviceName: String
+    ): IdentityBootstrapResult {
+        val identityPublicKeyEncoded = IdentityProtocol.encode(identityPublicKey)
+        val devicePublicKeyEncoded = IdentityProtocol.encode(devicePublicKey)
+        val challenge = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/bootstrap-challenges",
+            method = "POST",
+            token = token,
+            body = JSONObject()
+                .put("identityPublicKey", identityPublicKeyEncoded)
+                .put("deviceSigningPublicKey", devicePublicKeyEncoded)
+        )
+        val challengeId = challenge.getString("challengeId")
+        val identityId = challenge.getString("identityId")
+        val deviceId = challenge.getString("deviceId")
+        val nonce = challenge.getString("nonce")
+        val serverId = challenge.getString("serverId")
+        val expiresAt = challenge.getLong("expiresAt")
+        val expectedIdentityRef = IdentityRef.fromPublicKey(identityPublicKey)
+        check(challenge.getString("identityPublicKey") == identityPublicKeyEncoded &&
+            challenge.getString("deviceSigningPublicKey") == devicePublicKeyEncoded &&
+            challenge.getString("identityRef") == expectedIdentityRef) {
+            "El servidor devolvió claves distintas a las solicitadas."
+        }
+        val message = IdentityProtocol.identityBootstrapMessage(
+            userId = userId,
+            identityId = identityId,
+            challengeId = challengeId,
+            nonce = nonce,
+            identityPublicKey = identityPublicKey,
+            devicePublicKey = devicePublicKey,
+            deviceId = deviceId,
+            deviceEncryptionPublicKey = null,
+            serverId = serverId,
+            expiresAt = expiresAt
+        )
+        val identityProof = IdentityKeyService.sign(identityPrivateSeed, message)
+        val deviceProof = IdentityKeyService.sign(devicePrivateSeed, message)
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/bootstrap",
+            method = "POST",
+            token = token,
+            body = JSONObject()
+                .put("challengeId", challengeId)
+                .put("nonce", nonce)
+                .put("identityPublicKey", identityPublicKeyEncoded)
+                .put("identityProof", IdentityProtocol.encode(identityProof))
+                .put("deviceSigningPublicKey", devicePublicKeyEncoded)
+                .put("deviceProof", IdentityProtocol.encode(deviceProof))
+                .put("deviceEncryptionPublicKey", "")
+                .put("displayName", displayName)
+                .put("deviceName", deviceName)
+                .put("deviceType", "ANDROID")
+        )
+        val returnedIdentityRef = response.getString("identityRef")
+        check(returnedIdentityRef == expectedIdentityRef) {
+            "El servidor devolvió una referencia de identidad distinta."
+        }
+        return IdentityBootstrapResult(
+            identityId = response.getString("identityId"),
+            identityRef = returnedIdentityRef,
+            deviceId = response.getString("deviceId"),
+            accessToken = response.getString("accessToken")
+        )
+    }
+
+    suspend fun recoveryKeyStatus(serverUrl: String, token: String): RemoteRecoveryKeyStatus {
+        val response = request(serverUrl, "/api/identities/recovery-key", "GET", token = token)
+        return RemoteRecoveryKeyStatus(
+            configured = response.optBoolean("configured", false),
+            status = response.optString("status"),
+            keyId = response.optString("keyId").takeIf(String::isNotBlank),
+            publicKey = response.optString("publicKey").takeIf(String::isNotBlank),
+            protocolVersion = if (response.isNull("protocolVersion")) null
+            else response.optInt("protocolVersion"),
+            registeredAt = response.optString("registeredAt").takeIf(String::isNotBlank),
+            revokedAt = response.optString("revokedAt").takeIf(String::isNotBlank)
+        )
+    }
+
+    suspend fun requestRecoveryKeyChallenge(
+        serverUrl: String,
+        token: String,
+        recoveryPublicKey: ByteArray
+    ): RecoveryRegistrationChallenge {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/recovery-key/registration-challenges",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("recoveryPublicKey", IdentityProtocol.encode(recoveryPublicKey))
+        )
+        return recoveryChallenge(response)
+    }
+
+    suspend fun confirmRecoveryKey(
+        serverUrl: String,
+        token: String,
+        challengeId: String,
+        nonce: String,
+        identitySignature: ByteArray,
+        deviceSignature: ByteArray,
+        recoverySignature: ByteArray
+    ): RemoteRecoveryKeyStatus {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/recovery-key/confirm",
+            method = "POST",
+            token = token,
+            body = JSONObject()
+                .put("challengeId", challengeId)
+                .put("nonce", nonce)
+                .put("identitySignature", IdentityProtocol.encode(identitySignature))
+                .put("deviceSignature", IdentityProtocol.encode(deviceSignature))
+                .put("recoverySignature", IdentityProtocol.encode(recoverySignature))
+        )
+        return recoveryStatus(response)
+    }
+
+    suspend fun requestSessionDeviceBinding(
+        serverUrl: String,
+        token: String,
+        deviceId: String
+    ): SessionBindingChallenge {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/sessions/device-bind-challenges",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("deviceId", deviceId)
+        )
+        return SessionBindingChallenge(
+            challengeId = response.getString("challengeId"),
+            userId = response.getString("userId"),
+            sessionId = response.getString("sessionId"),
+            identityId = response.getString("identityId"),
+            identityRef = response.getString("identityRef"),
+            deviceId = response.getString("deviceId"),
+            serverId = response.getString("serverId"),
+            expiresAt = response.getLong("expiresAt"),
+            nonce = response.getString("nonce")
+        )
+    }
+
+    suspend fun confirmSessionDeviceBinding(
+        serverUrl: String,
+        token: String,
+        challenge: SessionBindingChallenge,
+        identitySignature: ByteArray,
+        deviceSignature: ByteArray
+    ): String {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/sessions/device-bind",
+            method = "POST",
+            token = token,
+            body = JSONObject()
+                .put("challengeId", challenge.challengeId)
+                .put("nonce", challenge.nonce)
+                .put("identitySignature", IdentityProtocol.encode(identitySignature))
+                .put("deviceSignature", IdentityProtocol.encode(deviceSignature))
+        )
+        return response.getString("accessToken")
+    }
+
+    suspend fun requestRecoveryKeyRevocation(
+        serverUrl: String,
+        token: String
+    ): RecoveryRegistrationChallenge {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/recovery-key/revocation-challenges",
+            method = "POST",
+            token = token
+        )
+        return recoveryChallenge(response)
+    }
+
+    suspend fun revokeRecoveryKey(
+        serverUrl: String,
+        token: String,
+        challenge: RecoveryRegistrationChallenge,
+        identitySignature: ByteArray,
+        deviceSignature: ByteArray
+    ): RemoteRecoveryKeyStatus {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/identities/recovery-key/revoke",
+            method = "POST",
+            token = token,
+            body = JSONObject()
+                .put("challengeId", challenge.challengeId)
+                .put("nonce", challenge.nonce)
+                .put("identitySignature", IdentityProtocol.encode(identitySignature))
+                .put("deviceSignature", IdentityProtocol.encode(deviceSignature))
+        )
+        return recoveryStatus(response)
+    }
+
+    private fun recoveryChallenge(response: JSONObject): RecoveryRegistrationChallenge =
+        RecoveryRegistrationChallenge(
+            challengeId = response.getString("challengeId"),
+            operation = response.getString("operation"),
+            userId = response.getString("userId"),
+            sessionId = response.getString("sessionId"),
+            identityId = response.getString("identityId"),
+            identityRef = response.getString("identityRef"),
+            deviceId = response.getString("deviceId"),
+            serverId = response.getString("serverId"),
+            expiresAt = response.getLong("expiresAt"),
+            nonce = response.getString("nonce"),
+            recoveryKeyId = response.getString("recoveryKeyId"),
+            recoveryPublicKey = response.getString("recoveryPublicKey")
+        )
+
+    private fun recoveryStatus(response: JSONObject): RemoteRecoveryKeyStatus =
+        RemoteRecoveryKeyStatus(
+            configured = response.optBoolean("configured", false),
+            status = response.optString("status"),
+            keyId = response.optString("keyId").takeIf(String::isNotBlank),
+            publicKey = response.optString("publicKey").takeIf(String::isNotBlank),
+            protocolVersion = if (response.isNull("protocolVersion")) null
+            else response.optInt("protocolVersion"),
+            registeredAt = response.optString("registeredAt").takeIf(String::isNotBlank),
+            revokedAt = response.optString("revokedAt").takeIf(String::isNotBlank)
+        )
 
     suspend fun unlinkDevice(serverUrl: String, token: String, sessionId: String): String {
         return request(

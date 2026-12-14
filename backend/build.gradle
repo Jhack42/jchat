@@ -21,6 +21,8 @@ dependencies {
     testImplementation 'io.quarkus:quarkus-junit'
     testImplementation 'io.quarkus:quarkus-jdbc-h2'
     testImplementation 'io.rest-assured:rest-assured'
+    testImplementation 'cash.z.ecc.android:kotlin-bip39:1.0.9'
+    testImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
 }
 
 group = 'org.benchmark'

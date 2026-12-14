@@ -22,6 +22,9 @@ public class AuthSession extends PanacheEntityBase {
     @Column(name = "identidad_id")
     public UUID identityId;
 
+    @Column(name = "dispositivo_id")
+    public UUID deviceId;
+
     @Column(name = "expires_at", nullable = false)
     public LocalDateTime expiresAt;
 

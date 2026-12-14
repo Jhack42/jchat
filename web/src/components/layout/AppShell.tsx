@@ -15,6 +15,7 @@ const pageTitles: Record<string, string> = {
   "/dashboard/settings": "Configuración",
   "/dashboard/settings/google": "Acceso con Google",
   "/admin/user": "Usuarios",
+  "/admin/realtime": "Conexiones Realtime",
   "/admin/settings/smtp": "Configuración SMTP",
   "/admin/settings/google": "Acceso con Google",
   "/admin/settings/qr": "Acceso con QR",

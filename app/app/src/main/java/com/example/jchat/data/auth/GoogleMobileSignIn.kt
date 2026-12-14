@@ -11,7 +11,7 @@ class GoogleMobileSignIn(context: Context) {
     private val appContext = context.applicationContext
     private val credentialManager = CredentialManager.create(appContext)
 
-    suspend fun signIn(serverUrl: String, clientId: String): String {
+    suspend fun signIn(serverUrl: String, clientId: String): MobileAccountSession {
         require(clientId.isNotBlank()) { "Google no está configurado en este servidor." }
         val option = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(false)

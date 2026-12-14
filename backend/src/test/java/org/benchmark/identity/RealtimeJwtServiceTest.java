@@ -1,12 +1,29 @@
 package org.benchmark.identity;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class RealtimeJwtServiceTest {
+    @TempDir
+    Path temporaryDirectory;
+
     @Test
     void startsWithoutRealtimeKeysWhenPathsAreNotConfigured() {
         RealtimeJwtService service = new RealtimeJwtService();
@@ -24,5 +41,57 @@ class RealtimeJwtServiceTest {
         service.publicKeyPath = "__not_configured__";
 
         assertThrows(IllegalStateException.class, service::loadKeys);
+    }
+
+    @Test
+    void signsTheMetadataRustNeedsToAttributeConnections() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair keyPair = generator.generateKeyPair();
+        Path privateKeyPath = temporaryDirectory.resolve("private.pem");
+        Path publicKeyPath = temporaryDirectory.resolve("public.pem");
+        Files.writeString(privateKeyPath, pem("PRIVATE KEY", keyPair.getPrivate().getEncoded()));
+        Files.writeString(publicKeyPath, pem("PUBLIC KEY", keyPair.getPublic().getEncoded()));
+
+        RealtimeJwtService service = new RealtimeJwtService();
+        service.objectMapper = new ObjectMapper();
+        service.privateKeyPath = privateKeyPath.toString();
+        service.publicKeyPath = publicKeyPath.toString();
+        service.issuer = "test-issuer";
+        service.keyId = "test-key";
+        service.loadKeys();
+
+        UUID identityId = UUID.randomUUID();
+        UUID deviceId = UUID.randomUUID();
+        var issued = service.issue(
+                identityId,
+                deviceId,
+                42L,
+                "alice",
+                "jchat:identity:v1:ed25519-sha256:" + "A".repeat(43),
+                "Android phone",
+                "ANDROID",
+                "auth-session-1",
+                List.of("ROLE_USER"));
+        String encodedClaims = issued.token().split("\\.")[1];
+        Map<String, Object> claims = service.objectMapper.readValue(
+                Base64.getUrlDecoder().decode(encodedClaims),
+                new TypeReference<>() {});
+
+        assertEquals(identityId.toString(), claims.get("sub"));
+        assertEquals(deviceId.toString(), claims.get("device_id"));
+        assertEquals("42", claims.get("user_id"));
+        assertEquals("alice", claims.get("username"));
+        assertEquals("jchat:identity:v1:ed25519-sha256:" + "A".repeat(43), claims.get("identity_ref"));
+        assertEquals("Android phone", claims.get("device_name"));
+        assertEquals("ANDROID", claims.get("platform"));
+        assertEquals("auth-session-1", claims.get("session_id"));
+        assertNotNull(claims.get("jti"));
+    }
+
+    private static String pem(String label, byte[] encoded) {
+        return "-----BEGIN " + label + "-----\n"
+                + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(encoded)
+                + "\n-----END " + label + "-----\n";
     }
 }

@@ -2,12 +2,14 @@ package com.example.jchat.data.local
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessageEncryptionMode
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +31,35 @@ class SqlCipherChatStoreTest {
         assertEquals(firstId, secondId)
         assertEquals("Contacto actualizado", conversation.title)
         assertEquals("42", conversation.remoteUserId)
+        store.close()
+    }
+
+    @Test
+    fun keepsConversationsSeparateBetweenLocalAccounts() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+
+        store.open()
+        val legacyId = store.startDirectConversation(serverOrigin, "42", "Anterior")
+        store.claimLegacyConversations(serverOrigin, "account-a")
+        val accountAId = store.startDirectConversation(
+            serverOrigin,
+            "42",
+            "Cuenta A",
+            "account-a"
+        )
+        val accountBId = store.startDirectConversation(
+            serverOrigin,
+            "42",
+            "Cuenta B",
+            "account-b"
+        )
+
+        assertEquals(legacyId, accountAId)
+        assertNotEquals(accountAId, accountBId)
+        assertEquals(listOf(legacyId), store.conversations("account-a").map { it.id })
+        assertEquals(listOf(accountBId), store.conversations("account-b").map { it.id })
         store.close()
     }
 
@@ -120,6 +151,84 @@ class SqlCipherChatStoreTest {
         assertEquals("content://settings/system/notification_sound", conversation.notificationSoundUri)
         assertFalse(conversation.vibrationEnabled)
         assertEquals(MessageEncryptionMode.E2EE, message.encryptionMode)
+        reopenedStore.close()
+    }
+
+    @Test
+    fun persistsIdentityAndDeviceSeedsOnlyInsideSqlCipher() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val remoteUserId = "user-${UUID.randomUUID()}"
+        val store = SqlCipherChatStore(context)
+        val material = IdentityKeyService.generate()
+        val proof = "identity-key-storage-test".toByteArray(Charsets.UTF_8)
+        val identitySignature = material.signIdentity(proof)
+        val deviceSignature = material.signDevice(proof)
+
+        store.open()
+        store.saveAccount(serverOrigin, remoteUserId, "$remoteUserId@example.invalid", null)
+        store.savePendingIdentityKeys(serverOrigin, remoteUserId, material)
+        store.close()
+        material.close()
+
+        val reopenedStore = SqlCipherChatStore(context)
+        reopenedStore.open()
+        val storedIdentity = requireNotNull(reopenedStore.identityKey(material.identityRef))
+        val storedDevice = requireNotNull(
+            reopenedStore.pendingDeviceKey(serverOrigin, remoteUserId, material.identityRef)
+        )
+        try {
+            assertTrue(
+                IdentityKeyService.verify(storedIdentity.publicKey, proof, identitySignature)
+            )
+            assertTrue(IdentityKeyService.verify(storedDevice.publicKey, proof, deviceSignature))
+            reopenedStore.markIdentityBootstrapped(
+                serverOrigin,
+                remoteUserId,
+                material.identityRef,
+                storedDevice.keyId,
+                UUID.randomUUID().toString()
+            )
+            assertTrue(
+                reopenedStore.activeDeviceKey(serverOrigin, remoteUserId, material.identityRef) != null
+            )
+            assertTrue(
+                reopenedStore.pendingDeviceKey(serverOrigin, remoteUserId, material.identityRef) == null
+            )
+        } finally {
+            storedIdentity.close()
+            storedDevice.close()
+            reopenedStore.close()
+        }
+    }
+
+    @Test
+    fun persistsRecoveryRegistrationStateInSqlCipher() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val remoteUserId = "42"
+        val identityRef =
+            "jchat:identity:v1:ed25519-sha256:Vkdap1RjR0wChd9dvyvKtz2mUTWIOem3dIGy6rEHcIw"
+        val store = SqlCipherChatStore(context)
+        store.open()
+        store.saveRecoveryState(
+            serverOrigin = serverOrigin,
+            remoteUserId = remoteUserId,
+            identityRef = identityRef,
+            status = "REGISTERED",
+            keyId = "rk1:example",
+            protocolVersion = 1,
+            configuredAt = 1_893_456_000_000
+        )
+        store.close()
+
+        val reopenedStore = SqlCipherChatStore(context)
+        reopenedStore.open()
+        val saved = requireNotNull(reopenedStore.recoveryState(serverOrigin, remoteUserId, identityRef))
+        assertEquals("REGISTERED", saved.status)
+        assertEquals("rk1:example", saved.keyId)
+        assertEquals(1, saved.protocolVersion)
+        assertEquals(1_893_456_000_000, saved.configuredAt)
         reopenedStore.close()
     }
 }

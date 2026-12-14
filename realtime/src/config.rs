@@ -18,6 +18,7 @@ pub struct Settings {
     pub jwt_audience: String,
     pub jwt_key_id: String,
     pub jwt_public_key: Vec<u8>,
+    pub admin_token: Option<String>,
     pub max_connections_per_device: usize,
     pub max_message_bytes: usize,
     pub outbound_queue_capacity: usize,
@@ -56,6 +57,7 @@ impl Settings {
             jwt_audience: value("REALTIME_JWT_AUDIENCE", "jchat-realtime"),
             jwt_key_id: value("REALTIME_JWT_KEY_ID", "realtime-rsa-1"),
             jwt_public_key,
+            admin_token: optional_admin_token()?,
             max_connections_per_device: number("REALTIME_MAX_CONNECTIONS_PER_DEVICE", 3)?,
             max_message_bytes: number("REALTIME_MAX_MESSAGE_BYTES", 262_144)?,
             outbound_queue_capacity: number("REALTIME_OUTBOUND_QUEUE_CAPACITY", 128)?,
@@ -70,8 +72,22 @@ impl Settings {
         {
             return Err(SettingsError::Invalid("REALTIME_* limits"));
         }
+
         Ok(settings)
     }
+}
+
+fn optional_admin_token() -> Result<Option<String>, SettingsError> {
+    let token = env::var("REALTIME_ADMIN_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+    if token
+        .as_ref()
+        .is_some_and(|value| value.len() < 32 || !value.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return Err(SettingsError::Invalid("REALTIME_ADMIN_TOKEN"));
+    }
+    Ok(token)
 }
 
 impl KeyPaths {

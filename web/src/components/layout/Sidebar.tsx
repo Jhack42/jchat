@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   Network,
   QrCode,
+  Radio,
   Server,
   Settings,
   Users,
@@ -59,6 +60,7 @@ export function Sidebar({
           title: "Administración",
           links: [
             { label: "Usuarios", href: "/admin/user", icon: Users },
+            { label: "Conexiones Realtime", href: "/admin/realtime", icon: Radio },
             { label: "Configuración SMTP", href: "/admin/settings/smtp", icon: Settings },
             { label: "Acceso con Google", href: "/admin/settings/google", icon: Fingerprint },
             { label: "Acceso con QR", href: "/admin/settings/qr", icon: QrCode },

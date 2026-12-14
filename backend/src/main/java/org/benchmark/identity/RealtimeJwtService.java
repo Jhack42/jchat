@@ -80,7 +80,16 @@ public class RealtimeJwtService {
         return path != null && !path.isBlank() && !UNCONFIGURED_KEY_PATH.equals(path);
     }
 
-    public IssuedToken issue(UUID identityId, UUID deviceId, List<String> groups) {
+    public IssuedToken issue(
+            UUID identityId,
+            UUID deviceId,
+            Long userId,
+            String username,
+            String identityRef,
+            String deviceName,
+            String platform,
+            String sessionId,
+            List<String> groups) {
         long issuedAt = Instant.now().getEpochSecond();
         long expiresAt = issuedAt + TOKEN_TTL_SECONDS;
         Map<String, Object> claims = new LinkedHashMap<>();
@@ -88,6 +97,12 @@ public class RealtimeJwtService {
         claims.put("aud", AUDIENCE);
         claims.put("sub", identityId.toString());
         claims.put("device_id", deviceId.toString());
+        claims.put("user_id", userId.toString());
+        claims.put("username", username);
+        claims.put("identity_ref", identityRef);
+        claims.put("device_name", deviceName);
+        claims.put("platform", platform);
+        claims.put("session_id", sessionId);
         claims.put("groups", groups);
         claims.put("permissions", List.of("realtime:connect", "realtime:send"));
         claims.put("typ", "access");

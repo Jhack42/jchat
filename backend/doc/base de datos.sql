@@ -939,29 +939,3 @@ END;
 $$;
 
 COMMIT;
--- Actualiza la tabla SMTP creada por versiones anteriores de la aplicación.
-BEGIN;
-
-ALTER TABLE public.smtp_settings
-    ALTER COLUMN id TYPE INTEGER USING id::INTEGER,
-    ALTER COLUMN password_ciphertext TYPE TEXT USING password_ciphertext::TEXT;
-
-ALTER TABLE public.smtp_settings
-    ADD COLUMN IF NOT EXISTS smtp_tested BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN IF NOT EXISTS smtp_tested_at TIMESTAMP;
-
-COMMIT;
-CREATE TABLE IF NOT EXISTS public.google_oauth_settings (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    enabled BOOLEAN NOT NULL DEFAULT FALSE,
-    client_id VARCHAR(512) NOT NULL DEFAULT '',
-    client_secret_ciphertext TEXT,
-    updated_by BIGINT,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS public.qr_login_settings (
-    id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    enabled BOOLEAN NOT NULL DEFAULT FALSE,
-    updated_by BIGINT REFERENCES public."user"(id) ON DELETE SET NULL,
-    updated_at TIMESTAMP NOT NULL DEFAULT now()
-);

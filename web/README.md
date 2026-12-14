@@ -59,6 +59,7 @@ El App Router convierte cada carpeta que contiene `page.tsx` en una ruta:
 - `src/app/dashboard/files/page.tsx` → `/dashboard/files`
 - `src/app/dashboard/settings/page.tsx` → `/dashboard/settings`
 - `src/app/admin/settings/backup/page.tsx` → `/admin/settings/backup`
+- `src/app/admin/realtime/page.tsx` → `/admin/realtime` (solo administradores)
 
 Los archivos `route.ts` definen endpoints HTTP, no páginas. Por ejemplo,
 `src/app/api/auth/login/route.ts` implementa `/api/auth/login` y
@@ -68,6 +69,12 @@ redirige a `/login` cuando no existe o ya no es válida. Tras iniciar sesión se
 abre `/`. El shell compartido de `src/components/layout` reúne la barra
 superior, navegación lateral y contenido; cada módulo vive en su propia ruta
 bajo `/dashboard` y hereda la misma protección de sesión.
+La sección `/admin/realtime` requiere `ROLE_ADMIN`, consulta Quarkus a través
+de Route Handlers protegidos y actualiza cada cinco segundos. Quarkus consulta
+el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
+[`../realtime/README.md`](../realtime/README.md) para configurarlo. La tabla
+solo muestra metadatos que Rust obtiene del JWT validado y del ciclo de vida
+del socket; no incluye direcciones IP.
 `src/app/api/auth/resend-verification/route.ts` implementa el reenvío del
 correo mediante `POST /api/auth/resend-verification` del backend.
 Las rutas `src/app/api/auth/qr/*` actúan como proxy del flujo QR y no exponen

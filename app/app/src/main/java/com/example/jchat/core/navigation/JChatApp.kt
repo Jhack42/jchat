@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,6 +36,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.AccountProfile
+import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.settings.ThemeModeStore
@@ -45,6 +48,8 @@ import com.example.jchat.features.ContactsScreen
 import com.example.jchat.features.DetailScreen
 import com.example.jchat.features.SettingsScreen
 import com.example.jchat.features.auth.LinkedDevicesScreen
+import com.example.jchat.features.auth.AccountsScreen
+import com.example.jchat.features.auth.IdentitySecurityScreen
 import com.example.jchat.features.auth.MobileAccountScreen
 import com.example.jchat.features.auth.ServerConnectionState
 import com.example.jchat.features.auth.ServerSettingsScreen
@@ -75,9 +80,6 @@ private val destinations = listOf(
 fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val context = LocalContext.current
     val localChatStore = remember(context) { (context.applicationContext as JChatApplication).localChatStore }
-    LaunchedEffect(appViewModel, localChatStore) {
-        appViewModel.attachLocalStore(localChatStore)
-    }
     val tokenStore = remember(context) { SecureTokenStore(context) }
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
@@ -86,10 +88,17 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val themeMode = ThemeMode.fromDarkSetting(darkSetting)
     var serverUrl by remember { mutableStateOf(serverStore.readUrl()) }
     var serverUrls by remember { mutableStateOf(serverStore.readUrls()) }
-    var mobileToken by remember(serverUrl) { mutableStateOf(tokenStore.readToken(serverUrl)) }
+    var mobileToken by remember { mutableStateOf<String?>(null) }
+    var accounts by remember { mutableStateOf<List<SavedAccount>>(emptyList()) }
+    var activeAccountId by remember { mutableStateOf<String?>(null) }
+    var addingAccount by remember { mutableStateOf(false) }
     var gate by remember { mutableStateOf(AppGate.SERVER) }
     var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
     var connectionMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(appViewModel, localChatStore, activeAccountId) {
+        appViewModel.attachLocalStore(localChatStore, activeAccountId)
+    }
 
     LaunchedEffect(themeModeStore) {
         appViewModel.setDarkTheme(themeModeStore.read().darkSetting)
@@ -98,6 +107,28 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     fun setThemeMode(mode: ThemeMode) {
         themeModeStore.save(mode)
         appViewModel.setDarkTheme(mode.darkSetting)
+    }
+
+    fun storeAccount(
+        address: String,
+        profile: AccountProfile,
+        token: String,
+        previousLegacyAccount: SavedAccount? = null
+    ): SavedAccount {
+        val hadAccount = tokenStore.accounts(address).isNotEmpty()
+        val saved = tokenStore.saveAccount(address, profile, token)
+        if (previousLegacyAccount != null) {
+            localChatStore.reassignConversations(
+                address,
+                previousLegacyAccount.id,
+                saved.id
+            )
+            tokenStore.removeAccount(previousLegacyAccount)
+        } else if (!hadAccount) {
+            localChatStore.claimLegacyConversations(address, saved.id)
+        }
+        appViewModel.setActiveAccount(saved.id)
+        return saved
     }
 
     suspend fun verifyServer(address: String) {
@@ -112,6 +143,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         }
         tokenStore.migrateLegacyToken(requestedUrl, serverStore.legacyUrl())
         val savedToken = tokenStore.readToken(requestedUrl)
+        val savedAccount = tokenStore.activeAccount(requestedUrl)
         try {
             val detectedUrl = JChatApi.detectServerUrl(requestedUrl)
             serverUrl = serverStore.saveUrl(detectedUrl)
@@ -119,7 +151,38 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             connectionState = ServerConnectionState.CONNECTED
             connectionMessage = serverUrl
 
-            val detectedToken = tokenStore.readToken(detectedUrl)
+            tokenStore.migrateLegacyToken(detectedUrl, serverStore.legacyUrl())
+            var detectedAccount = tokenStore.activeAccount(detectedUrl)
+            var detectedToken = detectedAccount?.let(tokenStore::readToken)
+                ?: tokenStore.readToken(detectedUrl)
+            if (!detectedToken.isNullOrBlank() &&
+                (detectedAccount == null || detectedAccount.userId == "legacy")
+            ) {
+                val profile = JChatApi.currentAccount(detectedUrl, detectedToken)
+                if (profile != null) {
+                    detectedAccount = storeAccount(
+                        detectedUrl,
+                        profile,
+                        detectedToken,
+                        detectedAccount?.takeIf { it.userId == "legacy" }
+                    )
+                } else if (detectedAccount == null) {
+                    detectedAccount = storeAccount(
+                        detectedUrl,
+                        AccountProfile("legacy", "", "", "", ""),
+                        detectedToken
+                    )
+                } else {
+                    detectedAccount?.let(tokenStore::removeAccount)
+                    tokenStore.clear(detectedUrl)
+                    detectedAccount = null
+                    detectedToken = null
+                }
+                detectedToken = detectedAccount?.let(tokenStore::readToken)
+            }
+            accounts = tokenStore.accounts(detectedUrl)
+            activeAccountId = detectedAccount?.id
+            detectedAccount?.let { appViewModel.setActiveAccount(it.id) }
             if (!detectedToken.isNullOrBlank()) {
                 mobileToken = detectedToken
                 gate = AppGate.AUTHENTICATED
@@ -133,13 +196,25 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             connectionState = ServerConnectionState.UNAVAILABLE
             serverUrl = serverStore.saveUrl(requestedUrl)
             serverUrls = serverStore.readUrls()
-            mobileToken = savedToken
+            var offlineAccount = savedAccount
+            val offlineToken = savedAccount?.let(tokenStore::readToken) ?: savedToken
+            if (!offlineToken.isNullOrBlank() && offlineAccount == null) {
+                offlineAccount = storeAccount(
+                    requestedUrl,
+                    AccountProfile("legacy", "", "", "", ""),
+                    offlineToken
+                )
+            }
+            accounts = tokenStore.accounts(requestedUrl)
+            activeAccountId = offlineAccount?.id
+            offlineAccount?.let { appViewModel.setActiveAccount(it.id) }
+            mobileToken = offlineAccount?.let(tokenStore::readToken) ?: offlineToken
             connectionMessage = exception.message
                 ?.lineSequence()
                 ?.firstOrNull()
                 ?.take(180)
                 ?: "No se pudo verificar el servidor."
-            gate = if (savedToken.isNullOrBlank()) AppGate.SERVER else AppGate.AUTHENTICATED
+            gate = if (offlineToken.isNullOrBlank()) AppGate.SERVER else AppGate.AUTHENTICATED
         }
     }
 
@@ -175,31 +250,91 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         AppGate.LOGIN -> MobileAccountScreen(
             serverUrl = serverUrl,
             serverConnected = connectionState == ServerConnectionState.CONNECTED,
-            onConfigureServer = { gate = AppGate.SERVER }
-        ) { token ->
-            tokenStore.writeToken(serverUrl, token)
-            mobileToken = token
-            gate = AppGate.AUTHENTICATED
-        }
-
-        AppGate.AUTHENTICATED -> AuthenticatedJChatApp(
-            appViewModel = appViewModel,
-            serverUrl = serverUrl,
-            serverUrls = serverUrls,
-            token = mobileToken.orEmpty(),
-            connectionState = connectionState,
-            connectionMessage = connectionMessage,
-            nextThemeIcon = themeMode.nextIcon,
-            onThemeChange = { selectedMode ->
-                setThemeMode(ThemeMode.fromDarkSetting(selectedMode))
-            },
-            onConnectServer = { address, onSameServer ->
-                scope.launch {
-                    verifyServer(address)
-                    onSameServer(gate == AppGate.AUTHENTICATED)
-                }
+            onConfigureServer = { gate = AppGate.SERVER },
+            onCancel = if (addingAccount && !mobileToken.isNullOrBlank()) {
+                { addingAccount = false; gate = AppGate.AUTHENTICATED }
+            } else null,
+            onLoggedIn = { session ->
+                val saved = storeAccount(serverUrl, session.profile, session.token)
+                accounts = tokenStore.accounts(serverUrl)
+                activeAccountId = saved.id
+                mobileToken = session.token
+                addingAccount = false
+                gate = AppGate.AUTHENTICATED
             }
         )
+
+        AppGate.AUTHENTICATED -> key(serverUrl, activeAccountId) {
+            AuthenticatedJChatApp(
+                appViewModel = appViewModel,
+                serverUrl = serverUrl,
+                serverUrls = serverUrls,
+                token = mobileToken.orEmpty(),
+                localChatStore = localChatStore,
+                accounts = accounts,
+                activeAccountId = activeAccountId,
+                onSelectAccount = { account ->
+                    val selectedToken = tokenStore.readToken(account)
+                    if (selectedToken.isNullOrBlank()) {
+                        addingAccount = true
+                        gate = AppGate.LOGIN
+                    } else {
+                        tokenStore.selectAccount(serverUrl, account.id)
+                        activeAccountId = account.id
+                        mobileToken = selectedToken
+                        appViewModel.setActiveAccount(account.id)
+                    }
+                },
+                onAddAccount = {
+                    addingAccount = true
+                    gate = AppGate.LOGIN
+                },
+                onRemoveAccount = { account ->
+                    tokenStore.removeAccount(account)
+                    accounts = tokenStore.accounts(serverUrl)
+                    if (account.id == activeAccountId) {
+                        val next = accounts.firstOrNull {
+                            !tokenStore.readToken(it).isNullOrBlank()
+                        }
+                        if (next == null) {
+                            activeAccountId = null
+                            mobileToken = null
+                            gate = AppGate.LOGIN
+                        } else {
+                            val nextToken = tokenStore.readToken(next)
+                            if (nextToken.isNullOrBlank()) {
+                                activeAccountId = null
+                                mobileToken = null
+                                addingAccount = true
+                                gate = AppGate.LOGIN
+                            } else {
+                                tokenStore.selectAccount(serverUrl, next.id)
+                                activeAccountId = next.id
+                                mobileToken = nextToken
+                                appViewModel.setActiveAccount(next.id)
+                            }
+                        }
+                    }
+                },
+                onSessionTokenUpdated = { updatedToken ->
+                    mobileToken = updatedToken
+                    val active = accounts.firstOrNull { it.id == activeAccountId }
+                    if (active != null) tokenStore.writeToken(active, updatedToken)
+                },
+                connectionState = connectionState,
+                connectionMessage = connectionMessage,
+                nextThemeIcon = themeMode.nextIcon,
+                onThemeChange = { selectedMode ->
+                    setThemeMode(ThemeMode.fromDarkSetting(selectedMode))
+                },
+                onConnectServer = { address, onSameServer ->
+                    scope.launch {
+                        verifyServer(address)
+                        onSameServer(gate == AppGate.AUTHENTICATED)
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -209,6 +344,13 @@ private fun AuthenticatedJChatApp(
     serverUrl: String,
     serverUrls: List<String>,
     token: String,
+    localChatStore: com.example.jchat.data.local.SqlCipherChatStore,
+    accounts: List<SavedAccount>,
+    activeAccountId: String?,
+    onSelectAccount: (SavedAccount) -> Unit,
+    onAddAccount: () -> Unit,
+    onRemoveAccount: (SavedAccount) -> Unit,
+    onSessionTokenUpdated: (String) -> Unit,
     connectionState: ServerConnectionState,
     connectionMessage: String?,
     nextThemeIcon: String,
@@ -289,10 +431,16 @@ private fun AuthenticatedJChatApp(
             startDestination = "chats",
             modifier = Modifier.padding(innerPadding)
         ) {
-            composable("chats") { ChatsScreen(appViewModel) { navController.navigate(it.asRoute()) } }
+            composable("chats") {
+                ChatsScreen(appViewModel) {
+                    if (it == "accounts") navController.navigate("accounts")
+                    else navController.navigate(it.asRoute())
+                }
+            }
             composable("contacts") {
                 ContactsScreen(
                     serverUrl = serverUrl,
+                    localAccountId = activeAccountId.orEmpty(),
                     token = token,
                     serverConnected = connectionState == ServerConnectionState.CONNECTED,
                     viewModel = appViewModel,
@@ -308,6 +456,21 @@ private fun AuthenticatedJChatApp(
                     dark = dark,
                     onDarkChange = { onThemeChange(it) }
                 )
+            }
+            composable("identity-security") {
+                val account = accounts.firstOrNull { it.id == activeAccountId }
+                if (account == null) {
+                    Text("No hay una cuenta activa.")
+                } else {
+                    IdentitySecurityScreen(
+                        serverUrl = serverUrl,
+                        account = account,
+                        initialToken = token,
+                        store = localChatStore,
+                        onSessionTokenUpdated = onSessionTokenUpdated,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
             composable("server") {
                 ServerSettingsScreen(
@@ -333,6 +496,16 @@ private fun AuthenticatedJChatApp(
             }
             composable("linked-devices") {
                 LinkedDevicesScreen(serverUrl, token)
+            }
+            composable("accounts") {
+                AccountsScreen(
+                    accounts = accounts,
+                    activeAccountId = activeAccountId,
+                    onBack = { navController.popBackStack() },
+                    onAddAccount = onAddAccount,
+                    onSelectAccount = onSelectAccount,
+                    onRemoveAccount = onRemoveAccount
+                )
             }
             composable(
                 "conversation/{id}",
