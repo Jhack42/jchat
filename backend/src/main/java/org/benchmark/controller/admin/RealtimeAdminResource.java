@@ -14,6 +14,8 @@ import jakarta.ws.rs.core.Response;
 import org.benchmark.auth.AuthService;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
+import org.eclipse.microprofile.config.Config;
+import org.eclipse.microprofile.config.ConfigValue;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
@@ -47,11 +49,14 @@ public class RealtimeAdminResource {
     @Inject
     ObjectMapper objectMapper;
 
+    @Inject
+    Config config;
+
     @ConfigProperty(name = "realtime.admin.base-url", defaultValue = "http://127.0.0.1:9020")
     String realtimeBaseUrl;
 
-    @ConfigProperty(name = "realtime.admin.token", defaultValue = "")
-    String realtimeAdminToken;
+    @ConfigProperty(name = "realtime.admin.token")
+    Optional<String> realtimeAdminToken = Optional.empty();
 
     private HttpClient httpClient;
 
@@ -110,10 +115,16 @@ public class RealtimeAdminResource {
     }
 
     private <T> Response get(String path, Class<T> responseType, Validator<T> validator) {
-        if (realtimeAdminToken == null
-                || realtimeAdminToken.getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 32
-                || realtimeAdminToken.chars().anyMatch(character -> character <= 0x20 || character > 0x7e)) {
+        Optional<String> configuredToken = realtimeAdminToken;
+        if (configuredToken == null || configuredToken.isEmpty()) {
+            if (isAdminTokenExplicitlyEmpty()) {
+                return error(503, "REALTIME_ADMIN_TOKEN está configurado vacío.");
+            }
             return error(503, "La consulta administrativa de Realtime no está configurada.");
+        }
+        String adminToken = configuredToken.get();
+        if (!isValidAdminToken(adminToken)) {
+            return error(503, "REALTIME_ADMIN_TOKEN no cumple los requisitos de formato.");
         }
 
         URI uri;
@@ -126,7 +137,7 @@ public class RealtimeAdminResource {
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(5))
                 .header("Accept", "application/json")
-                .header("Authorization", "Bearer " + realtimeAdminToken)
+                .header("Authorization", "Bearer " + adminToken)
                 .GET()
                 .build();
 
@@ -164,6 +175,17 @@ public class RealtimeAdminResource {
         return Response.ok(result)
                 .header("Cache-Control", "no-store")
                 .build();
+    }
+
+    private boolean isAdminTokenExplicitlyEmpty() {
+        if (config == null) return false;
+        ConfigValue tokenConfig = config.getConfigValue("realtime.admin.token");
+        return tokenConfig.getRawValue() != null && tokenConfig.getRawValue().isEmpty();
+    }
+
+    private static boolean isValidAdminToken(String token) {
+        return token.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= 32
+                && token.chars().noneMatch(character -> character <= 0x20 || character > 0x7e);
     }
 
     private URI resolveRealtimeUri(String path) {
