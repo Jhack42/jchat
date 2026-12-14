@@ -175,7 +175,7 @@
     <section class="hero" aria-labelledby="page-title">
         <div class="eyebrow">Reverse proxy · puerto 8080</div>
         <h1 id="page-title">Estado de infraestructura</h1>
-        <p>Comprobaciones en vivo de NGINX y de los servicios conectados.</p>
+        <p>Comprobaciones en vivo de NGINX, Quarkus y Rust.</p>
         <div class="updated"><span class="dot" data-state="checking"></span><span id="checked-at">Comprobando servicios...</span></div>
     </section>
 
@@ -213,19 +213,6 @@
             <div class="route-value">/bak/* → 127.0.0.1:9016</div>
         </article>
 
-        <article class="service-card" id="web-card">
-            <div class="service-top">
-                <div>
-                    <div class="service-kind">Frontend</div>
-                    <h3 class="service-name">Next.js Web</h3>
-                </div>
-                <span class="state" id="web-state" data-state="checking"><span class="dot"></span><span>Comprobando</span></span>
-            </div>
-            <p class="service-detail" id="web-detail">Consultando la aplicación web en NGINX.</p>
-            <div class="route-label">Destino</div>
-            <div class="route-value">/ → 127.0.0.1:3000</div>
-        </article>
-
         <article class="service-card" id="gateway-card">
             <div class="service-top">
                 <div>
@@ -248,14 +235,15 @@
     </div>
     <section class="routing" aria-label="Reglas de enrutamiento">
         <div class="route-row"><span class="route-path">/</span><span class="route-target">Panel NGINX · nginx/html/index.html</span></div>
-        <div class="route-row"><span class="route-path">/login, /admin/* y /api/*</span><span class="route-target">Next.js · 127.0.0.1:3000</span></div>
+        <div class="route-row"><span class="route-path">/bak/api/*</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
+        <div class="route-row"><span class="route-path">/api/*</span><span class="route-target">Quarkus · ruta compatible con clientes existentes · 127.0.0.1:9016</span></div>
         <div class="route-row"><span class="route-path">/bak/{api/*}</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
         <div class="route-row"><span class="route-path">/ws</span><span class="route-target">Rust WebSocket · 127.0.0.1:9020</span></div>
         <div class="route-row"><span class="route-path">/ws/{ruta Rust}</span><span class="route-target">Rust · NGINX quita /ws · 127.0.0.1:9020</span></div>
         <div class="route-row"><span class="route-path">/__health/diagnostics</span><span class="route-target">Esta página de diagnóstico</span></div>
     </section>
 
-    <p class="footnote">La web llega a Quarkus por /bak/{ruta API} y a las rutas HTTP de Rust por /ws/{ruta Rust}; NGINX elimina esos prefijos antes de reenviar. /ws conserva el endpoint WebSocket. La sonda de API valida conectividad, no la salud de la base de datos.</p>
+    <p class="footnote">NGINX no sirve ni reenvía la aplicación Next.js. Next.js consulta Quarkus a través de /bak/api/*; NGINX elimina /bak antes de reenviar. /api/* se conserva para clientes existentes. /ws conserva el WebSocket y /ws/{ruta Rust} llega a Rust sin el prefijo. La sonda de API valida conectividad, no la salud de la base de datos.</p>
 </main>
 <script>
     const refreshButton = document.getElementById("refresh");
@@ -312,21 +300,6 @@
         }
     }
 
-    async function checkWeb() {
-        try {
-            const response = await request("/login");
-            if (response.ok) {
-                showResult("web", "online", "Online", "Next.js respondió a través de NGINX.");
-            } else if (response.status === 502 || response.status === 504) {
-                showResult("web", "offline", "No disponible", `NGINX respondió HTTP ${response.status}; revisa Next.js en el puerto 3000.`);
-            } else {
-                showResult("web", "warning", "Con error", `Next.js respondió HTTP ${response.status}.`);
-            }
-        } catch {
-            showResult("web", "offline", "Sin respuesta", "No se pudo consultar Next.js a través de NGINX.");
-        }
-    }
-
     async function checkGateway() {
         try {
             const response = await request("/__health/gateway");
@@ -346,7 +319,7 @@
     async function refreshStatus() {
         refreshButton.disabled = true;
         document.getElementById("checked-at").textContent = "Comprobando servicios...";
-        await Promise.all([checkNginx(), checkBackend(), checkGateway(), checkWeb()]);
+        await Promise.all([checkNginx(), checkBackend(), checkGateway()]);
         document.getElementById("checked-at").textContent =
             `Última comprobación: ${new Date().toLocaleTimeString()}`;
         refreshButton.disabled = false;

@@ -44,10 +44,10 @@ Ejecuta el servidor de desarrollo desde esta carpeta:
 pnpm dev
 ```
 
-Next.js escucha en `http://localhost:3000`; para navegación normal abre el
-origen público de NGINX, normalmente `http://localhost:8080` en desarrollo o
-el dominio configurado en producción. Mantén el puerto `3000` accesible solo
-desde NGINX y no lo expongas a Internet.
+Next.js escucha en `http://localhost:3000` y se ejecuta por separado de NGINX.
+Abre la aplicación desde el origen donde Next.js esté publicado. NGINX escucha
+en `http://localhost:8080` para servir el panel de diagnóstico y recibir las
+llamadas backend del servidor Next.js; no actúa como proxy del frontend.
 
 ## Rutas
 
@@ -73,7 +73,7 @@ superior, navegación lateral y contenido; cada módulo vive en su propia ruta
 bajo `/dashboard` y hereda la misma protección de sesión.
 La sección `/admin/realtime` requiere `ROLE_ADMIN`, consulta Quarkus a través
 de Route Handlers protegidos y actualiza cada cinco segundos. El flujo es
-navegador → NGINX → Next.js → NGINX `/bak/api/...` → Quarkus → Rust.
+navegador → Next.js → Route Handler → NGINX `/bak/api/...` → Quarkus → Rust.
 Quarkus consulta el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
 [`../realtime/README.md`](../realtime/README.md) para configurarlo. La tabla
 solo muestra metadatos que Rust obtiene del JWT validado y del ciclo de vida

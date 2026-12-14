@@ -2,11 +2,12 @@
 
 Esta configuracion independiente vive en `nginx/` y enruta:
 
-- `/` sirve el panel `html/index.html`; las demas paginas web y `/api/` van
-  a Next.js en `127.0.0.1:3000`.
+- `/` sirve el panel de estado `html/index.html`.
 - `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
   reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
   `/api/auth/login`.
+- `/api/{ruta}` a Quarkus sin cambiar la ruta, para mantener compatibilidad
+  con clientes existentes. La web nueva usa `/bak/api/...`.
 - `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
   `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
 - Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
@@ -20,10 +21,11 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 
 ## Requisitos y binarios
 
-- Inicia Next.js en el puerto `3000`, Quarkus en `9016` y Rust en `9020`.
+- Inicia Quarkus en `9016` y Rust en `9020`. Next.js se ejecuta por separado;
+  NGINX no lo sirve ni lo reenvia.
 - Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
-  origen de NGINX; Next.js agrega `/bak/api/...` a las llamadas de Quarkus.
-  No apuntes Next.js directamente a Quarkus.
+  origen al que el servidor Next.js llama para llegar a Quarkus mediante
+  `/bak/api/...`; no apuntes la web directamente a Quarkus.
 - Usa una distribucion **nativa** de NGINX para cada sistema operativo; no
   compartas el ejecutable de Windows con Ubuntu ni a la inversa.
 - No se versiona ningun binario. Descarga NGINX desde
@@ -94,13 +96,11 @@ ejecucion con `chmod +x bin/linux/nginx`.
 
 El panel `html/index.html` se publica en `http://localhost:8080/` y tambien en
 `http://localhost:8080/__health/diagnostics`; se actualiza cada 15 segundos.
-Las paginas de Next.js permanecen disponibles en sus rutas, por ejemplo
-`http://localhost:8080/login` y `http://localhost:8080/admin/realtime`.
+Next.js no forma parte del proxy NGINX y se abre desde el origen donde se
+ejecute la web, por ejemplo `http://localhost:3000` durante desarrollo.
 
 - NGINX se comprueba mediante `GET /__health/nginx`.
-- Next.js se comprueba a traves de `/login`.
-- Quarkus se sondea mediante `/__health/backend`, una ruta de diagnostico que
-  llega al upstream y no reemplaza el proxy publico hacia Next.js.
+- Quarkus se sondea mediante `/__health/backend`.
 - Rust se comprueba con su endpoint real `/health/ready`, publicado por NGINX
   como `/__health/gateway`.
 
@@ -109,36 +109,33 @@ base de datos ni publica datos administrativos.
 
 ## Puertos, pruebas y Cloudflare Tunnel
 
-Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Next.js,
-Quarkus y Rust deben escuchar en `3000`, `9016` y `9020`.
+Antes de iniciar, el puerto `8080` debe estar libre para NGINX. Quarkus y Rust
+deben escuchar en `9016` y `9020`.
 
 Windows:
 
 ```powershell
-Get-NetTCPConnection -State Listen -LocalPort 3000,8080,9016,9020 -ErrorAction SilentlyContinue
+Get-NetTCPConnection -State Listen -LocalPort 8080,9016,9020 -ErrorAction SilentlyContinue
 Test-NetConnection 127.0.0.1 -Port 9016
 Test-NetConnection 127.0.0.1 -Port 9020
 ```
 
-Antes de iniciar NGINX, que no aparezca `8080` es lo esperado; Next.js,
-Quarkus y Rust deben estar escuchando.
+Antes de iniciar NGINX, que no aparezca `8080` es lo esperado; Quarkus y Rust
+deben estar escuchando.
 
 Ubuntu:
 
 ```bash
 sudo ss -ltnp 'sport = :8080'
-sudo ss -ltnp 'sport = :3000'
 sudo ss -ltnp 'sport = :9016'
 sudo ss -ltnp 'sport = :9020'
 ```
 
-Antes de arrancar NGINX, `8080` debe estar libre; `3000`, `9016` y `9020`
-deben tener listeners de Next.js, Quarkus y Rust. Comprueba la web,
-el panel de diagnostico y las sondas con:
+Antes de arrancar NGINX, `8080` debe estar libre; `9016` y `9020` deben tener
+listeners de Quarkus y Rust. Comprueba el panel de diagnostico y las sondas:
 
 ```bash
 curl -i http://127.0.0.1:8080/
-curl -i http://127.0.0.1:8080/login
 curl -i http://127.0.0.1:8080/__health/diagnostics
 curl -i http://127.0.0.1:8080/__health/nginx
 curl -i http://127.0.0.1:8080/__health/backend
@@ -158,7 +155,7 @@ telefono.
 Configura el hostname del tunel de Cloudflare para que el origen sea
 `http://127.0.0.1:8080`, por ejemplo. `cloudflared` establece `CF-Visitor` y
 NGINX usa ese valor para preservar el esquema publico al reenviar solicitudes
-a Next.js:
+a Quarkus:
 
 ```yaml
 ingress:

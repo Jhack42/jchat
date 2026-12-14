@@ -111,15 +111,16 @@ pnpm install
 pnpm dev
 ```
 
-Next.js escucha en `http://localhost:3000`; para usar la aplicación entra por
-NGINX en `http://localhost:8080`. Next.js consulta Quarkus por
-`/bak/api/...`; NGINX quita `/bak` y conserva las rutas actuales del backend.
-Las rutas web `/api/...` siguen yendo a Next.js. El endpoint WebSocket Rust
-permanece en `/ws`, y las rutas HTTP de Rust usan `/ws/{ruta}`. Agrega el
-origen público exacto de la web a `AUTH_CORS_ORIGINS` y `AUTH_FRONTEND_ORIGIN`
-en Quarkus. No uses `*` con cookies de sesión.
+Next.js escucha por separado en `http://localhost:3000`; NGINX no sirve la web.
+NGINX en `http://localhost:8080` muestra el panel de diagnóstico y recibe las
+llamadas backend desde Next.js en `/bak/api/...`; elimina `/bak` y conserva las
+rutas actuales de Quarkus. También mantiene `/api/...` para los clientes
+existentes. El endpoint WebSocket Rust permanece en `/ws`, y las rutas HTTP de
+Rust usan `/ws/{ruta}`. Agrega el origen exacto de la web a
+`AUTH_CORS_ORIGINS` y `AUTH_FRONTEND_ORIGIN` en Quarkus. No uses `*` con
+cookies de sesión.
 
-Desde `nginx/`, inicia NGINX después de Quarkus, Rust y Next.js:
+Desde `nginx/`, inicia NGINX después de Quarkus y Rust:
 
 ```powershell
 Set-Location nginx
