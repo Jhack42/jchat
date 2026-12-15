@@ -9,11 +9,24 @@ data class LocalConversation(
     val remoteUserId: String? = null,
     val peerIdentityId: String? = null,
     val peerDeviceId: String? = null,
+    val persistenceMode: MessagePersistenceMode = MessagePersistenceMode.NONE,
     val e2eeEnabled: Boolean = false,
     val notificationsEnabled: Boolean = true,
     val notificationSoundUri: String? = null,
     val vibrationEnabled: Boolean = true
 )
+
+enum class MessagePersistenceMode(val databaseValue: String) {
+    NONE("NONE"),
+    RUST_RAM("RUST_RAM"),
+    POSTGRESQL("POSTGRESQL");
+
+    companion object {
+        fun fromDatabase(value: String): MessagePersistenceMode =
+            entries.firstOrNull { it.databaseValue == value }
+                ?: error("Modo de persistencia no válido.")
+    }
+}
 
 enum class MessageEncryptionMode(val databaseValue: String) {
     PLAINTEXT("PLAINTEXT"),
@@ -35,14 +48,16 @@ data class LocalMessage(
     val deliveryState: String,
     val readAt: Long?,
     val isMine: Boolean,
-    val encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT
+    val encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT,
+    val deliveryDiagnostic: String? = null
 )
 
 data class ConversationSettings(
     val e2eeEnabled: Boolean,
     val notificationsEnabled: Boolean,
     val notificationSoundUri: String?,
-    val vibrationEnabled: Boolean
+    val vibrationEnabled: Boolean,
+    val persistenceMode: MessagePersistenceMode
 )
 
 data class PendingPacket(

@@ -10,6 +10,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,7 @@ import java.net.URI
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface RealtimeInboundEvent {
     data class Delivery(
@@ -45,6 +47,11 @@ sealed interface RealtimeInboundEvent {
         val senderIdentityId: String,
         val senderDeviceId: String
     ) : RealtimeInboundEvent
+
+    data class RecipientOnline(
+        val recipientIdentityId: String,
+        val recipientDeviceId: String
+    ) : RealtimeInboundEvent
 }
 
 enum class RealtimeConnectionState {
@@ -52,6 +59,12 @@ enum class RealtimeConnectionState {
     CONNECTING,
     CONNECTED,
     UNAVAILABLE
+}
+
+sealed interface RealtimeSendResult {
+    data class Acknowledged(val status: String) : RealtimeSendResult
+    data object NotConnected : RealtimeSendResult
+    data object Timeout : RealtimeSendResult
 }
 
 data class RealtimePresenceStatus(
@@ -76,6 +89,8 @@ class RealtimePresenceClient {
     val status: StateFlow<RealtimePresenceStatus> = mutableStatus.asStateFlow()
     @Volatile
     private var socket: WebSocket? = null
+    private val pendingAcknowledgments =
+        ConcurrentHashMap<String, CompletableDeferred<String>>()
 
     suspend fun maintain(
         serverUrl: String,
@@ -202,6 +217,47 @@ class RealtimePresenceClient {
         recipientIdentityId: String,
         recipientDeviceId: String,
         encryptedPayload: String
+    ): Boolean = sendFrame(
+        messageId,
+        recipientIdentityId,
+        recipientDeviceId,
+        encryptedPayload
+    )
+
+    suspend fun sendAndAwaitAcknowledgment(
+        messageId: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String,
+        encryptedPayload: String
+    ): RealtimeSendResult {
+        val acknowledgment = CompletableDeferred<String>()
+        val previous = pendingAcknowledgments.putIfAbsent(messageId, acknowledgment)
+        check(previous == null) { "Ya existe una confirmación pendiente para este mensaje." }
+        if (!sendFrame(
+                messageId,
+                recipientIdentityId,
+                recipientDeviceId,
+                encryptedPayload
+            )
+        ) {
+            pendingAcknowledgments.remove(messageId, acknowledgment)
+            return RealtimeSendResult.NotConnected
+        }
+        return try {
+            withTimeoutOrNull(ACKNOWLEDGMENT_TIMEOUT_MILLIS) {
+                acknowledgment.await()
+            }?.let(RealtimeSendResult::Acknowledged)
+                ?: RealtimeSendResult.Timeout
+        } finally {
+            pendingAcknowledgments.remove(messageId, acknowledgment)
+        }
+    }
+
+    private fun sendFrame(
+        messageId: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String,
+        encryptedPayload: String
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "send")
@@ -276,7 +332,11 @@ class RealtimePresenceClient {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                parseInboundEvent(text)?.let(onInboundEvent)
+                val event = parseInboundEvent(text)
+                if (event is RealtimeInboundEvent.Acknowledgment) {
+                    pendingAcknowledgments.remove(event.messageId)?.complete(event.status)
+                }
+                event?.let(onInboundEvent)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -343,6 +403,10 @@ class RealtimePresenceClient {
                 event.getString("message_id"),
                 event.getString("sender_identity_id"),
                 event.getString("sender_device_id")
+            )
+            "recipient_online" -> RealtimeInboundEvent.RecipientOnline(
+                event.getString("recipient_identity_id"),
+                event.getString("recipient_device_id")
             )
             else -> null
         }
@@ -431,6 +495,7 @@ class RealtimePresenceClient {
 
     private companion object {
         const val TAG = "JChatRealtime"
+        const val ACKNOWLEDGMENT_TIMEOUT_MILLIS = 10_000L
         const val INITIAL_RETRY_DELAY_MILLIS = 1_000L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
         const val MAX_DIAGNOSTIC_BODY_BYTES = 4_096L

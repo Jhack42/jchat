@@ -1,6 +1,7 @@
 package com.example.jchat.data.realtime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 
@@ -62,5 +63,30 @@ class RealtimePresenceClientTest {
             ),
             read
         )
+
+        val recipientOnline = client.parseInboundEvent(
+            """{"type":"recipient_online","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.RecipientOnline(
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003"
+            ),
+            recipientOnline
+        )
+    }
+
+    @Test
+    fun acknowledgmentStatusesKeepTheExpectedDeliveryStateSemantics() {
+        val accepted = client.parseInboundEvent(
+            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"accepted"}"""
+        ) as RealtimeInboundEvent.Acknowledgment
+        val offline = client.parseInboundEvent(
+            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"recipient_offline"}"""
+        ) as RealtimeInboundEvent.Acknowledgment
+
+        assertEquals("accepted", accepted.status)
+        assertEquals("recipient_offline", offline.status)
+        assertTrue(accepted.status != offline.status)
     }
 }

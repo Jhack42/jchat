@@ -175,6 +175,98 @@ pub struct DeliveryTracker {
     max_entries: usize,
 }
 
+#[derive(Clone)]
+struct WaitingSender {
+    sender: mpsc::Sender<String>,
+    created_at: Instant,
+}
+
+pub struct PresenceNotifier {
+    entries: DashMap<(Uuid, Uuid, Uuid, Uuid, Uuid), WaitingSender>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for PresenceNotifier {
+    fn default() -> Self {
+        Self {
+            entries: DashMap::new(),
+            ttl: Duration::from_secs(86_400),
+            max_entries: 100_000,
+        }
+    }
+}
+
+impl PresenceNotifier {
+    pub fn wait(
+        &self,
+        sender_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+        message_id: Uuid,
+        outbound: mpsc::Sender<String>,
+    ) -> bool {
+        let now = Instant::now();
+        self.entries
+            .retain(|_, waiting| now.duration_since(waiting.created_at) < self.ttl);
+        let key = (
+            recipient_id,
+            recipient_device_id,
+            sender_id,
+            sender_device_id,
+            message_id,
+        );
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            WaitingSender {
+                sender: outbound,
+                created_at: now,
+            },
+        );
+        true
+    }
+
+    pub fn release(
+        &self,
+        sender_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+        message_id: Uuid,
+    ) {
+        self.entries.remove(&(
+            recipient_id,
+            recipient_device_id,
+            sender_id,
+            sender_device_id,
+            message_id,
+        ));
+    }
+
+    pub fn notify_online(&self, recipient_id: Uuid, recipient_device_id: Uuid, event: &str) {
+        let waiting = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let key = entry.key();
+                key.0 == recipient_id && key.1 == recipient_device_id
+            })
+            .map(|entry| (*entry.key(), entry.value().sender.clone()))
+            .collect::<Vec<_>>();
+        for (key, sender) in waiting {
+            if sender.try_send(event.to_owned()).is_ok() {
+                self.entries.remove(&key);
+            } else {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 impl Default for DeliveryTracker {
     fn default() -> Self {
         Self {
@@ -282,7 +374,9 @@ impl DeliveryTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker};
+    use super::{
+        ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, PresenceNotifier,
+    };
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
     use uuid::Uuid;
@@ -383,5 +477,35 @@ mod tests {
         assert!(tracker.contains(sender, sender_device, recipient, recipient_device, message));
         tracker.release(sender, sender_device, recipient, recipient_device, message);
         assert!(!tracker.contains(sender, sender_device, recipient, recipient_device, message));
+    }
+
+    #[test]
+    fn presence_notifier_alerts_only_the_waiting_sender() {
+        let notifier = PresenceNotifier::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let recipient = Uuid::new_v4();
+        let recipient_device = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let (outbound, mut receiver) = mpsc::channel(1);
+
+        assert!(notifier.wait(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            message,
+            outbound,
+        ));
+        notifier.notify_online(recipient, recipient_device, "recipient_online");
+
+        assert_eq!(receiver.try_recv().unwrap(), "recipient_online");
+        assert!(!notifier.entries.contains_key(&(
+            recipient,
+            recipient_device,
+            sender,
+            sender_device,
+            message
+        )));
     }
 }

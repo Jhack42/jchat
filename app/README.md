@@ -59,7 +59,18 @@ La pantalla de conversación guarda los mensajes localmente y los transmite
 mediante el WebSocket autenticado de Realtime. Antes de enviar, Android resuelve
 la identidad y el dispositivo activo del destinatario mediante Quarkus. El
 gateway reenvía el sobre opaco y devuelve ACKs de aceptación y entrega. Android
-envía también un evento `read` cuando el mensaje se muestra en la conversación.
+espera el ACK de aceptación durante 10 segundos: si el destinatario está desconectado
+conserva el mensaje en `QUEUED`; Rust avisa cuando ese destinatario vuelve y Android
+reintenta automáticamente la cola local. Si no recibe respuesta, lo reintenta después
+de reconectar. Android envía también un evento `read` cuando el mensaje se muestra
+en la conversación.
+Cada mensaje incluye un botón para copiar su diagnóstico interno: identificador,
+estado, detalle del resultado, ruta del destinatario y estado devuelto por Rust.
+La información se guarda cifrada junto al mensaje y no incluye el contenido ni
+tokens. Información del chat permite elegir por conversación entre sin
+persistencia, persistencia temporal en RAM y persistencia duradera en PostgreSQL;
+las dos últimas requieren completar el contrato de servidor antes de afectar el
+envío real.
 El estado local usa `QUEUED`, `SENT`, `DELIVERED` y `FAILED`; la fecha de lectura
 convierte los dos checks grises en verdes. El E2EE todavía no está integrado:
 el payload actual contiene bytes UTF-8 codificados en base64url, no cifrado E2EE.

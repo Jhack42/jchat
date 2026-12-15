@@ -13,6 +13,7 @@ import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
+import com.example.jchat.data.realtime.RealtimeSendResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -127,13 +128,24 @@ class AppViewModel : ViewModel() {
         val accountId = activeAccountId ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
+            var pendingMessageId: String? = null
+            var pendingStore: SqlCipherChatStore? = null
             try {
                 val store = requireNotNull(chatStore)
+                pendingStore = store
                 val conversation = store.conversations(accountId)
                     .firstOrNull { it.id == conversationId }
                     ?: return@launch
                 val createdAt = System.currentTimeMillis()
                 val messageId = UUID.randomUUID().toString()
+                pendingMessageId = messageId
+                val initialDiagnostic = buildMessageDiagnostic(
+                    messageId = messageId,
+                    state = "QUEUED",
+                    detail = "Mensaje guardado localmente; esperando envío al gateway.",
+                    recipientIdentityId = conversation.peerIdentityId,
+                    recipientDeviceId = conversation.peerDeviceId
+                )
                 store.saveMessage(
                     messageId = messageId,
                     conversationId = conversationId,
@@ -143,21 +155,116 @@ class AppViewModel : ViewModel() {
                     plaintext = text,
                     encryptedEnvelope = text.toByteArray(Charsets.UTF_8),
                     deliveryState = "QUEUED",
-                    isMine = true
+                    isMine = true,
+                    deliveryDiagnostic = initialDiagnostic
                 )
                 Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
                 Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
                 ensureLocalRealtimeIdentity()
                 val route = ensureRealtimeRoute(store, conversation, accountId)
                 if (route != null) {
-                    realtimeClient?.send(
+                    val result = realtimeClient?.sendAndAwaitAcknowledgment(
                         messageId = messageId,
                         recipientIdentityId = route.identityId,
                         recipientDeviceId = route.deviceId,
                         encryptedPayload = Base64.getUrlEncoder().withoutPadding()
                             .encodeToString(text.toByteArray(Charsets.UTF_8))
-                    )?.also { sent ->
-                        if (sent) Log.i(TAG, "MESSAGE_SENT_TO_GATEWAY message_id=$messageId")
+                    )
+                    when (result) {
+                        is RealtimeSendResult.Acknowledged -> {
+                            when (result.status) {
+                                "accepted" -> {
+                                    store.updateDeliveryState(
+                                        messageId,
+                                        "SENT",
+                                        buildMessageDiagnostic(
+                                            messageId,
+                                            "SENT",
+                                            "Rust aceptó el paquete y lo envió a la conexión activa.",
+                                            route.identityId,
+                                            route.deviceId,
+                                            result.status
+                                        )
+                                    )
+                                    Log.i(TAG, "MESSAGE_SENT_TO_GATEWAY message_id=$messageId")
+                                }
+                                "recipient_offline" -> {
+                                    store.updateDeliveryState(
+                                        messageId,
+                                        "QUEUED",
+                                        buildMessageDiagnostic(
+                                            messageId,
+                                            "QUEUED",
+                                            "El destinatario está desconectado. El mensaje permanece pendiente para reintento.",
+                                            route.identityId,
+                                            route.deviceId,
+                                            result.status
+                                        )
+                                    )
+                                    Log.i(TAG, "MESSAGE_QUEUED_RECIPIENT_OFFLINE message_id=$messageId")
+                                }
+                                "duplicate_or_invalid" -> {
+                                    store.updateDeliveryState(
+                                        messageId,
+                                        "FAILED",
+                                        buildMessageDiagnostic(
+                                            messageId,
+                                            "FAILED",
+                                            "Rust rechazó el paquete.",
+                                            route.identityId,
+                                            route.deviceId,
+                                            result.status
+                                        )
+                                    )
+                                    Log.w(TAG, "MESSAGE_REJECTED_BY_GATEWAY message_id=$messageId")
+                                }
+                            }
+                        }
+                        RealtimeSendResult.NotConnected -> {
+                            store.updateDeliveryState(
+                                messageId,
+                                "QUEUED",
+                                buildMessageDiagnostic(
+                                    messageId,
+                                    "QUEUED",
+                                    "No hay conexión WebSocket; el mensaje espera reintento.",
+                                    route.identityId,
+                                    route.deviceId,
+                                    "not_connected"
+                                )
+                            )
+                            Log.w(TAG, "MESSAGE_RETRY_QUEUED_NO_CONNECTION message_id=$messageId")
+                        }
+                        RealtimeSendResult.Timeout -> {
+                            store.updateDeliveryState(
+                                messageId,
+                                "QUEUED",
+                                buildMessageDiagnostic(
+                                    messageId,
+                                    "QUEUED",
+                                    "Rust no respondió el ACK dentro de 10 segundos.",
+                                    route.identityId,
+                                    route.deviceId,
+                                    "ack_timeout"
+                                )
+                            )
+                            Log.w(TAG, "MESSAGE_RETRY_QUEUED_ACK_TIMEOUT message_id=$messageId")
+                        }
+                        null -> {
+                            store.updateDeliveryState(
+                                messageId,
+                                "QUEUED",
+                                buildMessageDiagnostic(
+                                    messageId,
+                                    "QUEUED",
+                                    "Realtime no está disponible.",
+                                    route.identityId,
+                                    route.deviceId,
+                                    "realtime_unavailable"
+                                )
+                            )
+                            Log.w(TAG, "MESSAGE_RETRY_QUEUED_REALTIME_UNAVAILABLE message_id=$messageId")
+                        }
                     }
                 }
                 if (activeAccountId == accountId) {
@@ -165,7 +272,23 @@ class AppViewModel : ViewModel() {
                     _conversations.value = store.conversations(accountId)
                 }
             } catch (exception: Exception) {
-                Log.w(TAG, "No se pudo enviar el mensaje; se conserva en cola.", exception)
+                val messageId = pendingMessageId
+                val store = pendingStore
+                if (messageId != null && store != null) {
+                    store.updateDeliveryState(
+                        messageId,
+                        "FAILED",
+                        buildMessageDiagnostic(
+                            messageId,
+                            "FAILED",
+                            "El envío no pudo completarse.",
+                            null,
+                            null,
+                            "local_error"
+                        )
+                    )
+                }
+                Log.w(TAG, "No se pudo enviar el mensaje.", exception)
             }
         }
     }
@@ -291,6 +414,14 @@ class AppViewModel : ViewModel() {
                     Log.i(TAG, "MESSAGE_READ message_id=${event.messageId}")
                     refreshActiveConversation(store, accountId)
                     }
+                    is RealtimeInboundEvent.RecipientOnline -> {
+                        Log.i(
+                            TAG,
+                            "RECIPIENT_ONLINE recipient_identity_id=${event.recipientIdentityId} " +
+                                "recipient_device_id=${event.recipientDeviceId}"
+                        )
+                        flushPendingMessages()
+                    }
                 }
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
@@ -370,6 +501,7 @@ class AppViewModel : ViewModel() {
             remoteUserId = remoteUserId,
             peerIdentityId = route.identityId,
             peerDeviceId = route.deviceId,
+            persistenceMode = conversation.persistenceMode,
             localAccountId = accountId
         )
         return route
@@ -391,6 +523,24 @@ class AppViewModel : ViewModel() {
             _conversations.value = store.conversations(accountId)
         }
     }
+
+    private fun buildMessageDiagnostic(
+        messageId: String,
+        state: String,
+        detail: String,
+        recipientIdentityId: String?,
+        recipientDeviceId: String?,
+        gatewayStatus: String? = null
+    ): String = buildString {
+        appendLine("JChat message delivery diagnostic")
+        appendLine("captured_at_utc=${Instant.now()}")
+        appendLine("message_id=$messageId")
+        appendLine("state=$state")
+        appendLine("detail=$detail")
+        appendLine("recipient_identity_id=${recipientIdentityId ?: "unresolved"}")
+        appendLine("recipient_device_id=${recipientDeviceId ?: "unresolved"}")
+        gatewayStatus?.let { appendLine("gateway_status=$it") }
+    }.trim()
 
     private companion object {
         const val TAG = "JChatMessaging"

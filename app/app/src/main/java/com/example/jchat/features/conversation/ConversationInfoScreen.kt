@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.ConversationSettings
+import com.example.jchat.data.local.MessagePersistenceMode
 
 @Composable
 fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Unit) {
@@ -118,6 +120,56 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
                     "Sin E2EE, el contenido puede ser leído por los servidores que lo transporten. "
                             + "El transporte TLS/WSS y el almacenamiento local SQLCipher son capas "
                             + "distintas y no sustituyen el cifrado de extremo a extremo.",
+                    Modifier.padding(top = 8.dp, bottom = 20.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Text("Persistencia de mensajes pendientes", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Elige qué ocurre cuando el destinatario está desconectado.",
+                    Modifier.padding(top = 4.dp, bottom = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                PersistenceOption(
+                    title = "Sin persistencia",
+                    description = "Los mensajes permanecen únicamente en el dispositivo emisor.",
+                    selected = conversation.persistenceMode == MessagePersistenceMode.NONE
+                ) {
+                    viewModel.updateConversationSettings(
+                        id,
+                        conversation.settings().copy(persistenceMode = MessagePersistenceMode.NONE)
+                    )
+                }
+                PersistenceOption(
+                    title = "Persistencia temporal (RAM)",
+                    description = "Rust conserva los mensajes mientras el proceso permanezca activo.",
+                    selected = conversation.persistenceMode == MessagePersistenceMode.RUST_RAM
+                ) {
+                    viewModel.updateConversationSettings(
+                        id,
+                        conversation.settings().copy(
+                            persistenceMode = MessagePersistenceMode.RUST_RAM
+                        )
+                    )
+                }
+                PersistenceOption(
+                    title = "Persistencia duradera (PostgreSQL)",
+                    description = "Recomendada para emergencias. Los mensajes sobreviven reinicios y esperan al destinatario.",
+                    selected = conversation.persistenceMode == MessagePersistenceMode.POSTGRESQL
+                ) {
+                    viewModel.updateConversationSettings(
+                        id,
+                        conversation.settings().copy(
+                            persistenceMode = MessagePersistenceMode.POSTGRESQL
+                        )
+                    )
+                }
+                Text(
+                    "La selección se guarda por conversación en este dispositivo. La persistencia en RAM "
+                            + "y PostgreSQL todavía necesita el contrato de servidor; mientras tanto, "
+                            + "los mensajes pendientes siguen en la cola local.",
                     Modifier.padding(top = 8.dp, bottom = 20.dp),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall
@@ -258,11 +310,38 @@ private fun PreferenceSwitch(
     }
 }
 
+@Composable
+private fun PersistenceOption(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onSelected: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelected)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onSelected)
+        Column(Modifier.padding(start = 8.dp)) {
+            Text(title)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 private fun com.example.jchat.data.local.LocalConversation.settings() = ConversationSettings(
     e2eeEnabled = e2eeEnabled,
     notificationsEnabled = notificationsEnabled,
     notificationSoundUri = notificationSoundUri,
-    vibrationEnabled = vibrationEnabled
+    vibrationEnabled = vibrationEnabled,
+    persistenceMode = persistenceMode
 )
 
 private val URL_PATTERN = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)

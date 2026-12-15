@@ -13,9 +13,13 @@ No descifra ni persiste mensajes.
   administrativo de conexiones protegido por bearer interno.
 - Reenvío de paquetes `send`, ACK de entrega y evento `read` entre conexiones
   activas del mismo proceso.
-- No incluye todavía NATS, Redis, persistencia de entregas, federación ni
+- Aviso temporal `recipient_online` a los emisores que tenían un envío pendiente
+  para esa ruta. El aviso contiene únicamente identidad/dispositivo del
+  destinatario; no conserva contenido ni se mantiene después de reiniciar Rust.
+- No incluye todavía NATS, Redis, persistencia duradera de entregas, federación ni
   revocación distribuida inmediata. Un destinatario desconectado no recibe una
-  entrega posterior; el emisor puede reintentar con el mismo `message_id`.
+  entrega posterior automáticamente: Rust avisa al emisor conectado cuando el
+  destinatario vuelve y el emisor reintenta con el mismo `message_id`.
 
 ## Ejecutar
 
@@ -153,6 +157,7 @@ El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 {"type":"send","message_id":"UUID","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url"}
 {"type":"acknowledgment","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 {"type":"read","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
+{"type":"recipient_online","recipient_identity_id":"UUID","recipient_device_id":"UUID"}
 ```
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el

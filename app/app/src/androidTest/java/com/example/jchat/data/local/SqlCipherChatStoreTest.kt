@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessageEncryptionMode
+import com.example.jchat.data.local.MessagePersistenceMode
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.assertEquals
@@ -98,6 +99,19 @@ class SqlCipherChatStoreTest {
         assertNull(pendingPacket.recipientDeviceId)
         reopenedStore.updateDeliveryState(messageId, "DELIVERED")
         assertTrue(reopenedStore.pendingPackets().none { it.messageId == messageId })
+        val failedMessageId = "failed-$suffix"
+        reopenedStore.saveMessage(
+            messageId = failedMessageId,
+            conversationId = conversationId,
+            senderIdentityRef = "identity-$suffix",
+            createdAt = System.currentTimeMillis(),
+            plaintext = "failed-$suffix",
+            encryptedEnvelope = byteArrayOf(4, 5, 6),
+            deliveryState = "QUEUED",
+            isMine = true
+        )
+        reopenedStore.updateDeliveryState(failedMessageId, "FAILED")
+        assertTrue(reopenedStore.pendingPackets().none { it.messageId == failedMessageId })
         val databaseFile = context.getDatabasePath("jchat-local.db")
         val header = String(databaseFile.readBytes().take(16).toByteArray(), Charsets.ISO_8859_1)
         assertFalse(header.startsWith("SQLite format 3"))
@@ -127,7 +141,8 @@ class SqlCipherChatStoreTest {
                 e2eeEnabled = true,
                 notificationsEnabled = false,
                 notificationSoundUri = "content://settings/system/notification_sound",
-                vibrationEnabled = false
+                vibrationEnabled = false,
+                persistenceMode = MessagePersistenceMode.POSTGRESQL
             )
         )
         store.saveMessage(
@@ -139,7 +154,8 @@ class SqlCipherChatStoreTest {
             encryptedEnvelope = byteArrayOf(1, 2, 3),
             deliveryState = "SENT",
             isMine = false,
-            encryptionMode = MessageEncryptionMode.E2EE
+            encryptionMode = MessageEncryptionMode.E2EE,
+            deliveryDiagnostic = "message_id=message-$suffix\nstate=SENT\ndetail=Rust aceptó el paquete."
         )
         store.close()
 
@@ -151,7 +167,12 @@ class SqlCipherChatStoreTest {
         assertFalse(conversation.notificationsEnabled)
         assertEquals("content://settings/system/notification_sound", conversation.notificationSoundUri)
         assertFalse(conversation.vibrationEnabled)
+        assertEquals(MessagePersistenceMode.POSTGRESQL, conversation.persistenceMode)
         assertEquals(MessageEncryptionMode.E2EE, message.encryptionMode)
+        assertEquals(
+            "message_id=message-$suffix\nstate=SENT\ndetail=Rust aceptó el paquete.",
+            message.deliveryDiagnostic
+        )
         reopenedStore.close()
     }
 

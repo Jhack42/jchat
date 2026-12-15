@@ -47,6 +47,10 @@ pub enum ServerEvent {
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
     },
+    RecipientOnline {
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+    },
     Error {
         code: &'static str,
         message: &'static str,
@@ -101,5 +105,28 @@ mod tests {
             sender_identity_id.to_string()
         );
         assert_eq!(decoded["sender_device_id"], sender_device_id.to_string());
+    }
+
+    #[test]
+    fn recipient_online_keeps_only_the_recipient_route() {
+        let recipient_identity_id = Uuid::from_u128(2);
+        let recipient_device_id = Uuid::from_u128(3);
+        let payload = ServerEvent::RecipientOnline {
+            recipient_identity_id,
+            recipient_device_id,
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["type"], "recipient_online");
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            recipient_identity_id.to_string()
+        );
+        assert_eq!(
+            decoded["recipient_device_id"],
+            recipient_device_id.to_string()
+        );
+        assert!(decoded.get("encrypted_payload").is_none());
     }
 }

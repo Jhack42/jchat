@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -27,12 +28,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.MessageEncryptionMode
+import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 
@@ -110,6 +117,14 @@ fun ConversationScreen(
 
 @Composable
 private fun MessageRow(message: LocalMessage) {
+    val clipboardManager = LocalClipboardManager.current
+    var diagnosticCopied by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp),
         horizontalArrangement = if (message.isMine) Arrangement.End else Arrangement.Start
@@ -130,12 +145,40 @@ private fun MessageRow(message: LocalMessage) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text(
-                DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(message.createdAt)),
+            Row(
                 Modifier.align(Alignment.End),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(message.createdAt)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                IconButton(
+                    onClick = {
+                        clipboardManager.setText(
+                            AnnotatedString(
+                                message.deliveryDiagnostic
+                                    ?: "message_id=${message.id}\nstate=${message.deliveryState}\n" +
+                                    "detail=No hay diagnóstico de entrega disponible."
+                            )
+                        )
+                        diagnosticCopied = true
+                    },
+                    modifier = Modifier.semantics {
+                        contentDescription = if (diagnosticCopied) {
+                            "Detalles del mensaje copiados"
+                        } else {
+                            "Copiar detalles internos del mensaje"
+                        }
+                    }
+                ) {
+                    MaterialSymbol(
+                        if (diagnosticCopied) "check" else "content_copy",
+                        size = 18.sp
+                    )
+                }
+            }
             if (message.isMine) {
                 Text(
                     when (message.deliveryState) {

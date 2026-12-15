@@ -1,7 +1,10 @@
 use crate::{
     auth::{Principal, TokenValidator},
     config::Settings,
-    connection::{ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, now_millis},
+    connection::{
+        ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, PresenceNotifier,
+        now_millis,
+    },
     protocol::{ClientEvent, ServerEvent},
 };
 use axum::{
@@ -29,6 +32,7 @@ struct AppState {
     connections: Arc<ConnectionManager>,
     deduplicator: Arc<Deduplicator>,
     deliveries: Arc<DeliveryTracker>,
+    presence: Arc<PresenceNotifier>,
     instance_id: Uuid,
 }
 
@@ -46,6 +50,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         connections: Arc::new(ConnectionManager::default()),
         deduplicator: Arc::new(Deduplicator::default()),
         deliveries: Arc::new(DeliveryTracker::default()),
+        presence: Arc::new(PresenceNotifier::default()),
         instance_id: Uuid::new_v4(),
     };
     let app = Router::new()
@@ -147,6 +152,15 @@ async fn handle_socket(
         let _ = sink.send(Message::Close(None)).await;
         return;
     }
+    state.presence.notify_online(
+        principal.identity_id,
+        principal.device_id,
+        &ServerEvent::RecipientOnline {
+            recipient_identity_id: principal.identity_id,
+            recipient_device_id: principal.device_id,
+        }
+        .json(),
+    );
     let connected = ServerEvent::Connected {
         connection_id,
         identity_id: principal.identity_id,
@@ -379,6 +393,14 @@ fn handle_client_event(
                 encrypted_payload,
             }
             .json();
+            let waiting = state.presence.wait(
+                principal.identity_id,
+                principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
+                message_id,
+                outbound.clone(),
+            );
             if !state.deliveries.record(
                 principal.identity_id,
                 principal.device_id,
@@ -386,6 +408,13 @@ fn handle_client_event(
                 recipient_device_id,
                 message_id,
             ) {
+                state.presence.release(
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    message_id,
+                );
                 state
                     .deduplicator
                     .release(principal.identity_id, message_id);
@@ -403,6 +432,13 @@ fn handle_client_event(
                     .connections
                     .deliver(recipient_identity_id, recipient_device_id, &delivery);
             if delivered == 0 {
+                if !waiting {
+                    tracing::warn!(
+                        event = "PRESENCE_WAIT_REJECTED",
+                        message_id = %message_id,
+                        reason = "capacity_reached"
+                    );
+                }
                 state.deliveries.release(
                     principal.identity_id,
                     principal.device_id,
@@ -420,6 +456,13 @@ fn handle_client_event(
                     reason = "recipient_offline"
                 );
             } else {
+                state.presence.release(
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    message_id,
+                );
                 send_ack(outbound, message_id, principal, "accepted");
                 tracing::info!(
                     event = "MESSAGE_FORWARDED",
