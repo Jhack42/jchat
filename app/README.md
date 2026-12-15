@@ -57,7 +57,10 @@ el acceso a los chats locales.
 
 La pantalla de conversación guarda los mensajes localmente y los transmite
 mediante el WebSocket autenticado de Realtime. Antes de enviar, Android resuelve
-la identidad y el dispositivo activo del destinatario mediante Quarkus. El
+la identidad y el dispositivo activo del destinatario mediante Quarkus. La ruta
+se guarda al crear la conversación y también se sincroniza al conectar Realtime,
+para que los mensajes entrantes puedan asociarse aunque el usuario local nunca
+haya enviado primero. El
 gateway reenvía el sobre opaco y devuelve ACKs de aceptación y entrega. Android
 espera el ACK de aceptación durante 10 segundos: si el destinatario está desconectado
 conserva el mensaje en `QUEUED`; Rust avisa cuando ese destinatario vuelve y Android

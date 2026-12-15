@@ -85,8 +85,16 @@ class AppViewModel : ViewModel() {
     ): String {
         require(activeAccountId == localAccountId) { "La cuenta activa cambió." }
         val store = checkNotNull(chatStore) { "El almacenamiento local no está listo." }
+        val route = ensureRealtimeRouteForUser(serverOrigin, localAccountId, remoteUserId)
         val conversationId = withContext(Dispatchers.IO) {
-            store.startDirectConversation(serverOrigin, remoteUserId, title, localAccountId)
+            store.startDirectConversation(
+                serverOrigin = serverOrigin,
+                remoteUserId = remoteUserId,
+                title = title,
+                localAccountId = localAccountId,
+                peerIdentityId = route?.identityId,
+                peerDeviceId = route?.deviceId
+            )
         }
         val conversations = withContext(Dispatchers.IO) {
             store.conversations(localAccountId)
@@ -307,6 +315,7 @@ class AppViewModel : ViewModel() {
         onRealtimeSessionTokenUpdated = onSessionTokenUpdated
         viewModelScope.launch(Dispatchers.IO) {
             ensureLocalRealtimeIdentity()
+            synchronizeRealtimeRoutes()
         }
     }
 
@@ -505,6 +514,48 @@ class AppViewModel : ViewModel() {
             localAccountId = accountId
         )
         return route
+    }
+
+    private suspend fun ensureRealtimeRouteForUser(
+        serverUrl: String,
+        accountId: String,
+        remoteUserId: String
+    ): com.example.jchat.data.auth.RealtimeRoute? {
+        val token = realtimeSessionToken ?: return null
+        val store = requireNotNull(chatStore)
+        val existing = store.conversations(accountId)
+            .firstOrNull { it.remoteUserId == remoteUserId }
+        if (
+            existing != null &&
+            !existing.peerIdentityId.isNullOrBlank() &&
+            !existing.peerDeviceId.isNullOrBlank()
+        ) {
+            return com.example.jchat.data.auth.RealtimeRoute(
+                existing.peerIdentityId,
+                "",
+                existing.peerDeviceId,
+                ""
+            )
+        }
+        return JChatApi.realtimeRoute(serverUrl, token, remoteUserId)
+    }
+
+    private suspend fun synchronizeRealtimeRoutes() {
+        val accountId = activeAccountId ?: return
+        val store = requireNotNull(chatStore)
+        store.conversations(accountId)
+            .filter { !it.remoteUserId.isNullOrBlank() }
+            .forEach { conversation ->
+                try {
+                    ensureRealtimeRoute(store, conversation, accountId)
+                } catch (exception: Exception) {
+                    Log.w(
+                        TAG,
+                        "No se pudo sincronizar la ruta Realtime de la conversación.",
+                        exception
+                    )
+                }
+            }
     }
 
     private suspend fun ensureLocalRealtimeIdentity() {
