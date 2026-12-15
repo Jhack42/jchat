@@ -79,10 +79,10 @@ see [`realtime/README.md`](../realtime/README.md). This token is server-to-serve
 configuration; it does not belong in `web/.env` or NGINX.
 
 Administrators can generate the initial Realtime RSA pair from **Perfil del
-servidor**. The private key remains on the backend filesystem and the public key
-is written to the default Rust key location for local development. The operation
-is one-time: the UI disables further generation when a pair already exists.
-After generation, restart Quarkus and Rust before using Realtime.
+servidor**. Both files remain outside the repository in the platform-specific
+secure key directory. The operation is one-time: the UI disables further
+generation when any key file already exists. After generation, restart Quarkus
+and Rust before using Realtime.
 
 After applying `backend/doc/migracion_configuracion_smtp.sql`, configure the
 shared configuration encryption key. In development mode, if `SMTP_CONFIG_ENCRYPTION_KEY` is

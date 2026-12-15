@@ -105,7 +105,8 @@ public class FederationServerProfileAdminResource {
             return Response.ok(Map.of(
                             "success", true,
                             "message", "Claves de Realtime generadas correctamente. "
-                                    + "Es necesario reiniciar Quarkus y Rust.",
+                                    + "Es necesario reiniciar Quarkus y Realtime Gateway (Rust) "
+                                    + "para que ambos servicios carguen las nuevas claves.",
                             "profile", profiles.generateRealtimeKeys()))
                     .header("Cache-Control", "no-store")
                     .build();

@@ -46,12 +46,14 @@ class RealtimeJwtServiceTest {
     }
 
     @Test
-    void rejectsConfigurationWithOnlyOneKeyPath() {
+    void toleratesConfigurationWithOnlyOneKeyPath() {
         RealtimeJwtService service = new RealtimeJwtService();
         service.privateKeyPath = "private.pem";
         service.publicKeyPath = "__not_configured__";
 
-        assertThrows(IllegalStateException.class, service::loadKeys);
+        assertDoesNotThrow(service::loadKeys);
+        assertEquals(RealtimeJwtService.KeyState.CONFIGURATION_ERROR,
+                service.keyStatus().state());
     }
 
     @Test
@@ -63,8 +65,9 @@ class RealtimeJwtServiceTest {
 
         RealtimeJwtService.KeyStatus generated = service.generateKeyPair();
 
-        assertTrue(generated.generated());
+        assertEquals(RealtimeJwtService.KeyState.VALID, generated.state());
         assertFalse(generated.configured());
+        assertFalse(generated.generationAllowed());
         assertTrue(generated.restartRequired());
         assertEquals("test-key", generated.keyId());
         assertTrue(Files.isRegularFile(temporaryDirectory.resolve("private.pem")));
@@ -74,6 +77,75 @@ class RealtimeJwtServiceTest {
                 RealtimeJwtService.KeyGenerationException.class,
                 service::generateKeyPair);
         assertEquals(409, duplicate.status());
+    }
+
+    @Test
+    void reportsIncompleteAndMismatchedKeyPairsWithoutGeneratingAnything() throws Exception {
+        Path privateKeyPath = temporaryDirectory.resolve("private.pem");
+        Path publicKeyPath = temporaryDirectory.resolve("public.pem");
+
+        RealtimeJwtService privateOnly = serviceWithPaths(privateKeyPath, publicKeyPath);
+        Files.writeString(privateKeyPath, pem("PRIVATE KEY", generatedKeyPair().getPrivate().getEncoded()));
+        assertEquals(RealtimeJwtService.KeyState.PRIVATE_ONLY,
+                privateOnly.keyStatus().state());
+        assertFalse(privateOnly.keyStatus().generationAllowed());
+
+        Files.delete(privateKeyPath);
+        Files.writeString(publicKeyPath, pem("PUBLIC KEY", generatedKeyPair().getPublic().getEncoded()));
+        RealtimeJwtService publicOnly = serviceWithPaths(privateKeyPath, publicKeyPath);
+        assertEquals(RealtimeJwtService.KeyState.PUBLIC_ONLY,
+                publicOnly.keyStatus().state());
+        assertFalse(publicOnly.keyStatus().generationAllowed());
+
+        KeyPair first = generatedKeyPair();
+        KeyPair second = generatedKeyPair();
+        Files.writeString(privateKeyPath, pem("PRIVATE KEY", first.getPrivate().getEncoded()));
+        Files.writeString(publicKeyPath, pem("PUBLIC KEY", second.getPublic().getEncoded()));
+        RealtimeJwtService mismatch = serviceWithPaths(privateKeyPath, publicKeyPath);
+        assertEquals(RealtimeJwtService.KeyState.MISMATCH, mismatch.keyStatus().state());
+        assertFalse(mismatch.keyStatus().generationAllowed());
+    }
+
+    @Test
+    void reportsAValidExistingPairAsPendingRestart() throws Exception {
+        KeyPair keyPair = generatedKeyPair();
+        Path privateKeyPath = temporaryDirectory.resolve("private.pem");
+        Path publicKeyPath = temporaryDirectory.resolve("public.pem");
+        Files.writeString(privateKeyPath, pem("PRIVATE KEY", keyPair.getPrivate().getEncoded()));
+        Files.writeString(publicKeyPath, pem("PUBLIC KEY", keyPair.getPublic().getEncoded()));
+
+        RealtimeJwtService service = serviceWithPaths(privateKeyPath, publicKeyPath);
+        RealtimeJwtService.KeyStatus status = service.keyStatus();
+
+        assertEquals(RealtimeJwtService.KeyState.VALID, status.state());
+        assertFalse(status.configured());
+        assertFalse(status.generationAllowed());
+        assertTrue(status.restartRequired());
+    }
+
+    @Test
+    void reportsInvalidKeyFilesAndUnsafePaths() throws Exception {
+        Path privateKeyPath = temporaryDirectory.resolve("private.pem");
+        Path publicKeyPath = temporaryDirectory.resolve("public.pem");
+        KeyPair keyPair = generatedKeyPair();
+
+        Files.writeString(privateKeyPath, "invalid private key");
+        Files.writeString(publicKeyPath, pem("PUBLIC KEY", keyPair.getPublic().getEncoded()));
+        RealtimeJwtService invalidPrivate = serviceWithPaths(privateKeyPath, publicKeyPath);
+        assertEquals(RealtimeJwtService.KeyState.INVALID_PRIVATE,
+                invalidPrivate.keyStatus().state());
+
+        Files.writeString(privateKeyPath, pem("PRIVATE KEY", keyPair.getPrivate().getEncoded()));
+        Files.writeString(publicKeyPath, "invalid public key");
+        RealtimeJwtService invalidPublic = serviceWithPaths(privateKeyPath, publicKeyPath);
+        assertEquals(RealtimeJwtService.KeyState.INVALID_PUBLIC,
+                invalidPublic.keyStatus().state());
+
+        Files.delete(publicKeyPath);
+        Files.createDirectory(publicKeyPath);
+        RealtimeJwtService unsafePath = serviceWithPaths(privateKeyPath, publicKeyPath);
+        assertEquals(RealtimeJwtService.KeyState.ACCESS_ERROR,
+                unsafePath.keyStatus().state());
     }
 
     @Test
@@ -145,5 +217,19 @@ class RealtimeJwtServiceTest {
         return "-----BEGIN " + label + "-----\n"
                 + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(encoded)
                 + "\n-----END " + label + "-----\n";
+    }
+
+    private RealtimeJwtService serviceWithPaths(Path privateKeyPath, Path publicKeyPath) {
+        RealtimeJwtService service = new RealtimeJwtService();
+        service.privateKeyPath = privateKeyPath.toString();
+        service.publicKeyPath = publicKeyPath.toString();
+        service.keyId = "test-key";
+        return service;
+    }
+
+    private static KeyPair generatedKeyPair() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        return generator.generateKeyPair();
     }
 }

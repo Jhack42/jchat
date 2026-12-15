@@ -8,7 +8,6 @@ use std::{
 };
 use thiserror::Error;
 
-const DEFAULT_JWT_PUBLIC_KEY_PATH: &str = "keys/realtime-public.pem";
 pub const MINIMUM_RSA_BITS: usize = 2048;
 
 #[derive(Clone)]
@@ -134,7 +133,7 @@ fn public_key_path(value: Option<OsString>) -> PathBuf {
     value
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(DEFAULT_JWT_PUBLIC_KEY_PATH).to_path_buf())
+        .unwrap_or_else(default_public_key_path)
 }
 
 fn private_key_path(value: Option<OsString>) -> Option<PathBuf> {
@@ -161,10 +160,39 @@ fn default_private_key_path() -> Option<PathBuf> {
         PathBuf::from(directory)
             .join(".config")
             .join("jchat")
+            .join("secrets")
             .join("realtime")
-            .join("keys")
             .join("realtime-private.pem")
     })
+}
+
+#[cfg(windows)]
+fn default_public_key_path() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("AppData")
+                .join("Local")
+        })
+        .join("JChat")
+        .join("Realtime")
+        .join("keys")
+        .join("realtime-public.pem")
+}
+
+#[cfg(not(windows))]
+fn default_public_key_path() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("jchat")
+        .join("secrets")
+        .join("realtime")
+        .join("realtime-public.pem")
 }
 
 fn value(name: &str, default: &str) -> String {
@@ -180,10 +208,7 @@ fn number<T: FromStr>(name: &'static str, default: T) -> Result<T, SettingsError
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DEFAULT_JWT_PUBLIC_KEY_PATH, SettingsError, load_public_key, public_key_path,
-        validate_public_key,
-    };
+    use super::{SettingsError, load_public_key, public_key_path, validate_public_key};
     use rand::rngs::OsRng;
     use rsa::{
         RsaPrivateKey,
@@ -193,13 +218,10 @@ mod tests {
 
     #[test]
     fn uses_internal_public_key_path_when_no_override_is_provided() {
+        assert!(public_key_path(None).ends_with("realtime-public.pem"));
         assert_eq!(
             public_key_path(None),
-            PathBuf::from(DEFAULT_JWT_PUBLIC_KEY_PATH)
-        );
-        assert_eq!(
-            public_key_path(Some(OsString::from(""))),
-            PathBuf::from(DEFAULT_JWT_PUBLIC_KEY_PATH)
+            public_key_path(Some(OsString::from("")))
         );
     }
 

@@ -3,8 +3,9 @@ $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $realtimeDirectory = Join-Path $repositoryRoot 'realtime'
 $backendDirectory = Join-Path $repositoryRoot 'backend'
-$publicKeyPath = Join-Path $realtimeDirectory 'keys\realtime-public.pem'
-$privateKeyPath = Join-Path $env:LOCALAPPDATA 'JChat\Realtime\keys\realtime-private.pem'
+$keyDirectory = Join-Path $env:LOCALAPPDATA 'JChat\Realtime\keys'
+$publicKeyPath = Join-Path $keyDirectory 'realtime-public.pem'
+$privateKeyPath = Join-Path $keyDirectory 'realtime-private.pem'
 $gradleWrapper = Join-Path $backendDirectory 'gradlew.bat'
 
 if (-not (Test-Path -LiteralPath $publicKeyPath -PathType Leaf)) {

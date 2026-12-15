@@ -23,10 +23,22 @@ type ServerProfile = {
   federationEnabled: boolean;
   signingKeyId: string | null;
   realtimeKeys: {
+    state:
+      | "MISSING"
+      | "VALID"
+      | "PRIVATE_ONLY"
+      | "PUBLIC_ONLY"
+      | "MISMATCH"
+      | "INVALID_PRIVATE"
+      | "INVALID_PUBLIC"
+      | "INVALID_PAIR"
+      | "ACCESS_ERROR"
+      | "CONFIGURATION_ERROR";
     configured: boolean;
-    generated: boolean;
+    generationAllowed: boolean;
     restartRequired: boolean;
     keyId: string;
+    message: string;
   };
   title: string | null;
   description: string | null;
@@ -43,10 +55,12 @@ const emptyProfile: ServerProfile = {
   federationEnabled: false,
   signingKeyId: null,
   realtimeKeys: {
+    state: "MISSING",
     configured: false,
-    generated: false,
+    generationAllowed: true,
     restartRequired: false,
     keyId: "",
+    message: "",
   },
   title: "",
   description: "",
@@ -69,10 +83,12 @@ function isServerProfile(value: unknown): value is ServerProfile {
     typeof value.federationEnabled === "boolean" &&
     (typeof value.signingKeyId === "string" || value.signingKeyId === null) &&
     isRecord(value.realtimeKeys) &&
+    typeof value.realtimeKeys.state === "string" &&
     typeof value.realtimeKeys.configured === "boolean" &&
-    typeof value.realtimeKeys.generated === "boolean" &&
+    typeof value.realtimeKeys.generationAllowed === "boolean" &&
     typeof value.realtimeKeys.restartRequired === "boolean" &&
     typeof value.realtimeKeys.keyId === "string" &&
+    typeof value.realtimeKeys.message === "string" &&
     (typeof value.title === "string" || value.title === null) &&
     (typeof value.description === "string" || value.description === null) &&
     (typeof value.imageUrl === "string" || value.imageUrl === null) &&
@@ -230,7 +246,8 @@ export function ServerProfileSettings() {
       setProfile(result.body.profile);
       sileo.success({
         title: "Claves de Realtime generadas",
-        description: "Es necesario reiniciar Quarkus y Rust para activarlas.",
+        description: "Es necesario reiniciar Quarkus y Realtime Gateway (Rust) "
+          + "para que ambos servicios carguen las nuevas claves.",
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -386,37 +403,37 @@ export function ServerProfileSettings() {
                   La clave privada nunca se envía al navegador.
                 </p>
               </div>
-              {profile.realtimeKeys.restartRequired && (
+              {profile.realtimeKeys.state === "VALID" && profile.realtimeKeys.restartRequired && (
                 <p className="rounded-xl border border-amber-300 bg-white/70 px-4 py-3 text-sm font-medium text-amber-900 dark:border-amber-800 dark:bg-[#202c33] dark:text-amber-200">
-                  Claves generadas correctamente. Es necesario reiniciar Quarkus y Rust
-                  para activarlas.
+                  {profile.realtimeKeys.message}
                 </p>
               )}
-              {profile.realtimeKeys.configured && (
+              {profile.realtimeKeys.state === "VALID" && profile.realtimeKeys.configured && (
                 <p className="text-xs text-slate-600 dark:text-[#aebac1]">
                   Estado: claves activas. Identificador: {profile.realtimeKeys.keyId}
                 </p>
               )}
-              <button
-                className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-700 px-5 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
-                disabled={
-                  isGeneratingRealtimeKeys ||
-                  isSaving ||
-                  isUploadingImage ||
-                  profile.realtimeKeys.generated
-                }
-                onClick={() => void generateRealtimeKeys()}
-                type="button"
-              >
-                {isGeneratingRealtimeKeys ? (
-                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-                ) : (
-                  <ShieldCheck aria-hidden="true" className="size-4" />
+              {profile.realtimeKeys.state !== "MISSING" &&
+                profile.realtimeKeys.state !== "VALID" && (
+                  <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300" role="alert">
+                    {profile.realtimeKeys.message}
+                  </p>
                 )}
-                {profile.realtimeKeys.generated
-                  ? "Claves ya generadas"
-                  : "Generar claves de Realtime"}
-              </button>
+              {profile.realtimeKeys.generationAllowed && (
+                <button
+                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-700 px-5 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled={isGeneratingRealtimeKeys || isSaving || isUploadingImage}
+                  onClick={() => void generateRealtimeKeys()}
+                  type="button"
+                >
+                  {isGeneratingRealtimeKeys ? (
+                    <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                  ) : (
+                    <ShieldCheck aria-hidden="true" className="size-4" />
+                  )}
+                  Generar claves de Realtime
+                </button>
+              )}
             </section>
             <div className="grid gap-5">
               <label className="block space-y-2">

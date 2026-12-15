@@ -25,13 +25,12 @@ Desde esta carpeta, genera el par una vez por entorno:
 cargo run -- keys generate
 ```
 
-El programa guarda la clave pública en `keys/realtime-public.pem` (ignorada por
-Git) y la privada fuera del proyecto, en
-`%LOCALAPPDATA%\JChat\Realtime\keys\realtime-private.pem`. La clave privada se
-usa únicamente para firmar tokens en Quarkus; el gateway solo carga la pública.
-El generador muestra los comandos de PowerShell para configurar las dos rutas
-en el entorno de Quarkus. Configúralas en la terminal que ejecuta Quarkus y
-reinicia ese servicio.
+El programa guarda la clave pública y la privada en el directorio seguro de
+claves del usuario. En Windows: `%LOCALAPPDATA%\JChat\Realtime\keys`. En Linux:
+`~/.config/jchat/secrets/realtime`. La clave privada se usa únicamente para
+firmar tokens en Quarkus; el gateway solo carga la pública. El generador muestra
+los comandos de PowerShell para configurar las dos rutas en el entorno de
+Quarkus. Configúralas en la terminal que ejecuta Quarkus y reinicia ese servicio.
 
 Luego inicia el gateway:
 
@@ -110,8 +109,7 @@ separado, configura el mismo par RSA y secreto en el entorno de ambos servicios
 y reinícialos.
 
 También puedes generar el par inicial desde **Perfil del servidor** en la web.
-Quarkus escribe la privada fuera del repositorio y la pública en
-`realtime/keys/realtime-public.pem` cuando se ejecuta en desarrollo. La
+Quarkus escribe ambas claves en el directorio seguro descrito arriba. La
 generación solo se permite una vez; después debes reiniciar Quarkus y Rust para
 cargar el nuevo par.
 
