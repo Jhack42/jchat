@@ -13,6 +13,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -40,6 +41,7 @@ import com.example.jchat.data.auth.AccountProfile
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
+import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.settings.ThemeModeStore
 import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
@@ -83,6 +85,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val tokenStore = remember(context) { SecureTokenStore(context) }
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
+    val realtimePresenceClient = remember { RealtimePresenceClient() }
     val scope = rememberCoroutineScope()
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val themeMode = ThemeMode.fromDarkSetting(darkSetting)
@@ -220,6 +223,16 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
 
     LaunchedEffect(Unit) {
         verifyServer(serverUrl)
+    }
+
+    DisposableEffect(realtimePresenceClient) {
+        onDispose { realtimePresenceClient.close() }
+    }
+
+    LaunchedEffect(gate, serverUrl, mobileToken, activeAccountId) {
+        if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
+        val sessionToken = mobileToken?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
+        realtimePresenceClient.maintain(serverUrl, sessionToken)
     }
 
     LaunchedEffect(gate, serverUrl) {

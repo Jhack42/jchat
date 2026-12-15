@@ -23,6 +23,10 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 
 - Inicia Quarkus en `9016` y Rust en `9020`. Next.js se ejecuta por separado;
   NGINX no lo sirve ni lo reenvia.
+- Configura Android con el origen de NGINX (por ejemplo
+  `http://<IP-LAN>:8080`): `/api/...` llega a Quarkus y `/ws` se actualiza a
+  WebSocket hacia Rust. No configures la app con los puertos directos `9016` o
+  `9020`. En producción, usa el dominio HTTPS para que Android conecte por WSS.
 - Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
   origen al que el servidor Next.js llama para llegar a Quarkus mediante
   `/bak/api/...`; no apuntes la web directamente a Quarkus.

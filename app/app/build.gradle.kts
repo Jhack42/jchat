@@ -25,7 +25,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val backendUrl = providers.gradleProperty("jchatBackendUrl")
-            .getOrElse("http://10.0.2.2:9016")
+            .getOrElse("http://10.0.2.2:8080")
         buildConfigField("String", "JCHAT_BACKEND_URL", "\"$backendUrl\"")
     }
 
@@ -57,6 +57,7 @@ dependencies {
     implementation(libs.androidx.sqlite)
     implementation(libs.bouncycastle)
     implementation(libs.kotlin.bip39)
+    implementation(libs.okhttp)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))

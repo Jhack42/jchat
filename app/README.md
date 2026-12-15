@@ -53,9 +53,11 @@ el acceso a los chats locales.
 ## Estado de mensajería y límites
 
 La pantalla de conversación todavía guarda los mensajes localmente; Android no
-está conectado al WebSocket de Realtime. Por tanto, **no se entregan mensajes a
-otras personas ni se sincronizan entre dispositivos**. Un estado local
-`QUEUED` no significa que el gateway lo haya recibido.
+envía ni recibe mensajes mediante Realtime. Mientras hay una sesión activa,
+Android sí abre un WebSocket autenticado para registrar presencia y aparecer en
+el panel de conexiones; requiere una identidad vinculada y una sesión asociada
+a un dispositivo autorizado. Un estado local `QUEUED` no significa que el
+gateway haya recibido el mensaje.
 
 La app muestra el modo de cifrado guardado por mensaje para que el receptor no
 use la preferencia local del usuario como sustituto de los metadatos del
@@ -82,10 +84,8 @@ generan notificaciones hasta que se conecte la recepción de mensajes. La
 sección de enlaces se deriva del texto local; envío/recepción de fotografías,
 vídeos y archivos aún no está implementado. También siguen pendientes:
 
-- incorporación de una identidad portable ya existente a otro servidor y
-  emisión/renovación del token de Realtime;
-- conexión WebSocket compartida por dispositivo, envío, recepción, ACK,
-  reconexión y sincronización;
+- incorporación de una identidad portable ya existente a otro servidor;
+- envío, recepción, ACK y sincronización de mensajes mediante Realtime;
 - APIs de conversación/destinatarios en Quarkus y entrega pendiente duradera;
 - conexiones WebSocket simultáneas a varios servidores;
 - alta y administración funcional de grupos;
@@ -93,10 +93,10 @@ vídeos y archivos aún no está implementado. También siguen pendientes:
 - sincronización del perfil, privacidad y preferencias de notificaciones.
 
 La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.
-Nginx ya enruta `/api/` a Quarkus y `/ws` al gateway con los encabezados de
-upgrade necesarios; no se modificó esa configuración. Para producción, el
-origen público debe usar HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante
-del Nginx documentado).
+NGINX enruta `/api/` a Quarkus y `/ws` al gateway, preservando el encabezado
+de autorización y el protocolo WebSocket. Para producción, el origen público
+debe usar HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante del NGINX
+documentado).
 
 ## Requisitos y configuración
 
@@ -105,20 +105,27 @@ del Nginx documentado).
 - Android 8.0 (API 26) o posterior.
 - Un backend Quarkus accesible desde el emulador o dispositivo.
 
-La URL del backend se configura con la propiedad Gradle
-`jchatBackendUrl`. Su valor predeterminado es `http://10.0.2.2:9016`, que
-corresponde a la computadora anfitriona desde el emulador Android. Para un
-dispositivo físico, usa un nombre DNS o una IP alcanzable desde la red del
-dispositivo, por ejemplo:
+La URL del servidor se configura con la propiedad Gradle `jchatBackendUrl`.
+Debe apuntar al origen de NGINX para que tanto `/api/` como el WebSocket `/ws`
+lleguen a sus servicios. El valor predeterminado es
+`http://10.0.2.2:8080` (NGINX en la computadora anfitriona desde el emulador).
+Para un dispositivo físico, usa la IP LAN del equipo que ejecuta NGINX:
 
 ```powershell
 Set-Location app
-.\gradlew.bat :app:assembleDebug "-PjchatBackendUrl=http://<IP-DEL-BACKEND>:9016"
+.\gradlew.bat :app:assembleDebug "-PjchatBackendUrl=http://<IP-DE-NGINX>:8080"
 ```
 
-No uses la dirección del frontend web en esta propiedad: debe ser la URL del
-backend. Para instalaciones de producción utiliza HTTPS y configura el
-certificado del servidor. El permiso de red está declarado en
+En Linux:
+
+```bash
+cd app
+./gradlew :app:assembleDebug -PjchatBackendUrl=http://<IP-DE-NGINX>:8080
+```
+
+En Ajustes → Servidor, configura ese mismo origen; no uses el puerto directo de
+Quarkus (`9016`) ni el de Rust (`9020`). En producción, usa el dominio HTTPS de
+NGINX; la app usará WSS automáticamente. El permiso de red está declarado en
 `app/src/main/AndroidManifest.xml`.
 
 El backend debe tener habilitado Google para que la app muestre el acceso

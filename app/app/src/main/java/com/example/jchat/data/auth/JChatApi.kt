@@ -256,6 +256,17 @@ object JChatApi {
         )
     }
 
+    suspend fun realtimeAccessToken(
+        serverUrl: String,
+        token: String,
+        deviceId: String
+    ): String = request(
+        serverUrl = serverUrl,
+        path = "/api/identities/devices/${URLEncoder.encode(deviceId, "UTF-8")}/realtime-token",
+        method = "POST",
+        token = token
+    ).getString("accessToken")
+
     suspend fun identityDevices(serverUrl: String, token: String): List<RemoteIdentityDevice> {
         val response = request(serverUrl, "/api/identities/devices/authorized", "GET", token = token)
         val devices = response.getJSONArray("devices")

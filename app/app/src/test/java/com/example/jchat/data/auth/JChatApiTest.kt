@@ -133,6 +133,37 @@ class JChatApiTest {
         }
     }
 
+    @Test
+    fun realtimeAccessTokenUsesTheBoundDeviceEndpoint() = runBlocking {
+        val requestPath = AtomicReference<String>()
+        val authorization = AtomicReference<String>()
+        val server = testServer(
+            "/api/identities/devices/00000000-0000-4000-8000-000000000003/realtime-token",
+            200,
+            JSONObject().put("accessToken", "short-lived-realtime-token")
+        ) {
+            requestPath.set(it.requestURI.path)
+            authorization.set(it.requestHeaders.getFirst("Authorization"))
+        }
+
+        try {
+            val accessToken = JChatApi.realtimeAccessToken(
+                serverUrl = serverOrigin(server),
+                token = "session-token",
+                deviceId = "00000000-0000-4000-8000-000000000003"
+            )
+
+            assertEquals(
+                "/api/identities/devices/00000000-0000-4000-8000-000000000003/realtime-token",
+                requestPath.get()
+            )
+            assertEquals("Bearer session-token", authorization.get())
+            assertEquals("short-lived-realtime-token", accessToken)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     private fun testServer(
         path: String,
         statusCode: Int,

@@ -97,9 +97,9 @@ fun ServerSettingsScreen(
             onValueChange = { address = it },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Dominio o dirección del servidor") },
-            placeholder = { Text("chat.ejemplo.com:9016") },
+            placeholder = { Text("chat.ejemplo.com:8080") },
             supportingText = {
-                Text("Acepta una URL con http:// o https://. Si no indicas protocolo, se detecta automáticamente.")
+                Text("Usa NGINX (puerto 8080 en local) para conectar API y Realtime; acepta http:// o https://.")
             },
             singleLine = true
         )

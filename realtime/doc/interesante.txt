@@ -19,7 +19,9 @@ No ejecutes el `.ps1`: es solo para Windows. Genera un secreto una vez:
 openssl rand -hex 32
 ```
 
-Copia el resultado y úsalo igual en dos terminales.
+El valor que generaste quedó expuesto en el chat: genera otro y no lo compartas.
+No pegues el secreto solo; reemplaza el texto entre comillas en los comandos
+de abajo y ejecuta la línea `export` en cada terminal.
 
 Terminal 1 (Rust):
 
