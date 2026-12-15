@@ -401,7 +401,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         serverOrigin: String,
         remoteUserId: String,
         title: String,
-        localAccountId: String = ""
+        localAccountId: String = "",
+        peerIdentityId: String? = null,
+        peerDeviceId: String? = null
     ): String {
         val normalizedOrigin = serverOrigin.trimEnd('/')
         require(normalizedOrigin.isNotBlank()) { "El servidor de la conversación es requerido." }
@@ -436,7 +438,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             kind = "DIRECT",
             title = title.trim(),
             remoteUserId = remoteUserId,
-            localAccountId = localAccountId
+            localAccountId = localAccountId,
+            peerIdentityId = peerIdentityId,
+            peerDeviceId = peerDeviceId
         )
         return conversationId
     }
@@ -496,6 +500,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         title: String,
         lastActivityAt: Long = 0,
         remoteUserId: String? = null,
+        peerIdentityId: String? = null,
+        peerDeviceId: String? = null,
         localAccountId: String = ""
     ) {
         require(kind == "DIRECT" || kind == "GROUP") { "Tipo de conversación no válido." }
@@ -505,6 +511,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             put("kind", kind)
             put("title", title)
             remoteUserId?.let { put("peer_remote_user_id", it) }
+            peerIdentityId?.let { put("peer_identity_id", it) }
+            peerDeviceId?.let { put("peer_device_id", it) }
             put("local_account_id", localAccountId)
             if (lastActivityAt > 0) put("last_activity_at", lastActivityAt)
         }
@@ -520,6 +528,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         messageId: String,
         conversationId: String,
         senderIdentityRef: String,
+        senderDeviceId: String? = null,
         createdAt: Long,
         plaintext: String,
         encryptedEnvelope: ByteArray,
@@ -536,6 +545,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 put("message_id", messageId)
                 put("conversation_id", conversationId)
                 put("sender_identity_ref", senderIdentityRef)
+                senderDeviceId?.let { put("sender_device_id", it) }
                 put("created_at", createdAt)
                 put("plaintext", plaintext)
                 put("encrypted_envelope", encryptedEnvelope)
@@ -642,6 +652,31 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
+    fun markMessageRead(messageId: String, readAt: Long = System.currentTimeMillis()) {
+        check(
+            requireDatabase().update(
+                "messages",
+                ContentValues().apply { put("read_at", readAt) },
+                "message_id = ?",
+                arrayOf(messageId)
+            ) == 1
+        ) { "El mensaje local no existe." }
+    }
+
+    fun conversationIdForMessage(messageId: String): String? = requireDatabase().rawQuery(
+        "SELECT conversation_id FROM messages WHERE message_id = ?",
+        arrayOf(messageId)
+    ).use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }
+
+    fun conversationForPeerIdentity(
+        localAccountId: String,
+        peerIdentityId: String
+    ): LocalConversation? = conversations(localAccountId).firstOrNull {
+        it.peerIdentityId == peerIdentityId
+    }
+
     fun conversations(localAccountId: String? = null): List<LocalConversation> {
         val cursor = requireDatabase().rawQuery(
             """
@@ -649,7 +684,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    (SELECT m.plaintext FROM messages m
                     WHERE m.conversation_id = c.conversation_id
                     ORDER BY m.created_at DESC LIMIT 1) AS last_message,
-                   c.peer_remote_user_id, c.e2ee_enabled, c.notifications_enabled,
+                   c.peer_remote_user_id, c.peer_identity_id, c.peer_device_id,
+                   c.e2ee_enabled, c.notifications_enabled,
                    c.notification_sound_uri, c.vibration_enabled
             FROM conversations c
             WHERE ? IS NULL OR c.local_account_id = ?
@@ -668,10 +704,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             lastMessage = if (rows.isNull(4)) null else rows.getString(4),
                             lastActivityAt = rows.getLong(3),
                             remoteUserId = if (rows.isNull(5)) null else rows.getString(5),
-                            e2eeEnabled = rows.getInt(6) == 1,
-                            notificationsEnabled = rows.getInt(7) == 1,
-                            notificationSoundUri = if (rows.isNull(8)) null else rows.getString(8),
-                            vibrationEnabled = rows.getInt(9) == 1
+                            peerIdentityId = if (rows.isNull(6)) null else rows.getString(6),
+                            peerDeviceId = if (rows.isNull(7)) null else rows.getString(7),
+                            e2eeEnabled = rows.getInt(8) == 1,
+                            notificationsEnabled = rows.getInt(9) == 1,
+                            notificationSoundUri = if (rows.isNull(10)) null else rows.getString(10),
+                            vibrationEnabled = rows.getInt(11) == 1
                         )
                     )
                 }
@@ -682,8 +720,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun messages(conversationId: String): List<LocalMessage> {
         val cursor = requireDatabase().rawQuery(
             """
-            SELECT message_id, sender_identity_ref, created_at, plaintext, delivery_state,
-                   sender_is_local, encryption_mode
+            SELECT message_id, sender_identity_ref, sender_device_id, created_at,
+                   plaintext, delivery_state, read_at, sender_is_local, encryption_mode
             FROM messages
             WHERE conversation_id = ?
             ORDER BY created_at
@@ -697,11 +735,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                         LocalMessage(
                             id = rows.getString(0),
                             senderIdentityRef = rows.getString(1),
-                            createdAt = rows.getLong(2),
-                            plaintext = rows.getString(3),
-                            deliveryState = rows.getString(4),
-                            isMine = rows.getInt(5) == 1,
-                            encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(6))
+                            senderDeviceId = if (rows.isNull(2)) null else rows.getString(2),
+                            createdAt = rows.getLong(3),
+                            plaintext = rows.getString(4),
+                            deliveryState = rows.getString(5),
+                            readAt = if (rows.isNull(6)) null else rows.getLong(6),
+                            isMine = rows.getInt(7) == 1,
+                            encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(8))
                         )
                     )
                 }
@@ -712,8 +752,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun pendingPackets(): List<PendingPacket> {
         val cursor = requireDatabase().rawQuery(
             """
-            SELECT message_id, route_server_origin, encrypted_envelope, created_at
-            FROM pending_packets
+            SELECT p.message_id, p.route_server_origin, p.encrypted_envelope, p.created_at,
+                   c.peer_identity_id, c.peer_device_id
+            FROM pending_packets p
+            JOIN conversations c ON c.conversation_id = (
+                SELECT conversation_id FROM messages WHERE message_id = p.message_id
+            )
             ORDER BY created_at
             """.trimIndent(),
             null
@@ -726,7 +770,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             messageId = rows.getString(0),
                             routeServerOrigin = rows.getString(1),
                             encryptedEnvelope = rows.getBlob(2),
-                            createdAt = rows.getLong(3)
+                            createdAt = rows.getLong(3),
+                            recipientIdentityId = rows.getString(4),
+                            recipientDeviceId = rows.getString(5)
                         )
                     )
                 }
@@ -808,6 +854,19 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 database.beginTransaction()
                 try {
                     createRecoveryStateTable(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            6 -> {
+                database.beginTransaction()
+                try {
+                    database.execSQL("ALTER TABLE conversations ADD COLUMN peer_identity_id TEXT")
+                    database.execSQL("ALTER TABLE conversations ADD COLUMN peer_device_id TEXT")
+                    database.execSQL("ALTER TABLE messages ADD COLUMN read_at INTEGER")
+                    database.execSQL("ALTER TABLE messages ADD COLUMN sender_device_id TEXT")
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -982,7 +1041,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 6
+        const val DATABASE_VERSION = 7
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"
@@ -1030,6 +1089,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 title TEXT NOT NULL,
                 last_activity_at INTEGER NOT NULL DEFAULT 0,
                 peer_remote_user_id TEXT,
+                peer_identity_id TEXT,
+                peer_device_id TEXT,
                 e2ee_enabled INTEGER NOT NULL DEFAULT 0,
                 notifications_enabled INTEGER NOT NULL DEFAULT 1,
                 notification_sound_uri TEXT,
@@ -1050,11 +1111,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 message_id TEXT PRIMARY KEY NOT NULL,
                 conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
                 sender_identity_ref TEXT NOT NULL,
+                sender_device_id TEXT,
                 sender_is_local INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 plaintext TEXT NOT NULL,
                 encrypted_envelope BLOB NOT NULL,
                 encryption_mode TEXT NOT NULL CHECK (encryption_mode IN ('PLAINTEXT', 'E2EE')),
+                read_at INTEGER,
                 delivery_state TEXT NOT NULL CHECK (
                     delivery_state IN ('QUEUED', 'SENT', 'DELIVERED', 'FAILED')
                 )

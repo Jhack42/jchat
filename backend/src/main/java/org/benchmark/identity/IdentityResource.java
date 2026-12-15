@@ -86,6 +86,34 @@ public class IdentityResource {
         return Map.of("serverId", localServerId());
     }
 
+    @GET
+    @Path("/realtime-route/{userId}")
+    @Transactional
+    public Map<String, Object> realtimeRoute(
+            @PathParam("userId") Long userId,
+            @Context HttpHeaders headers) throws Exception {
+        authenticatedVerifiedUser(headers);
+        UserIdentityLink link = entityManager.find(UserIdentityLink.class, userId);
+        require(link != null, 404, "El usuario no tiene una identidad configurada");
+        Identity identity = entityManager.find(Identity.class, link.identityId);
+        require(identity != null && "ACTIVE".equals(identity.status),
+                409, "La identidad del destinatario no está activa");
+        List<IdentityDevice> devices = entityManager.createQuery(
+                        "FROM IdentityDevice d WHERE d.identityId = :identityId "
+                                + "AND d.status = 'ACTIVE' ORDER BY d.createdAt DESC",
+                        IdentityDevice.class)
+                .setParameter("identityId", identity.id)
+                .setMaxResults(1)
+                .getResultList();
+        require(!devices.isEmpty(), 409, "El destinatario no tiene un dispositivo activo");
+        IdentityDevice device = devices.get(0);
+        return Map.of(
+                "identityId", identity.id,
+                "identityRef", IdentityCrypto.identityRef(identity.publicKey),
+                "deviceId", device.id,
+                "deviceName", device.name == null ? "" : device.name);
+    }
+
     @POST
     @Path("/bootstrap-challenges")
     @Transactional

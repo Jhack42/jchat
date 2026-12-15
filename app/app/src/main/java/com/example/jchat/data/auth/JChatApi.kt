@@ -77,6 +77,13 @@ data class RemoteIdentityDevice(
     val name: String
 )
 
+data class RealtimeRoute(
+    val identityId: String,
+    val identityRef: String,
+    val deviceId: String,
+    val deviceName: String
+)
+
 data class RemoteRecoveryKeyStatus(
     val configured: Boolean,
     val status: String,
@@ -296,6 +303,21 @@ object JChatApi {
                 name = device.optString("name")
             )
         }
+    }
+
+    suspend fun realtimeRoute(serverUrl: String, token: String, userId: String): RealtimeRoute {
+            val response = request(
+                serverUrl = serverUrl,
+                path = "/api/identities/realtime-route/${URLEncoder.encode(userId, "UTF-8")}",
+                method = "GET",
+                token = token
+            )
+            return RealtimeRoute(
+                identityId = response.getString("identityId"),
+                identityRef = response.getString("identityRef"),
+                deviceId = response.getString("deviceId"),
+                deviceName = response.optString("deviceName")
+            )
     }
 
     suspend fun bootstrapIdentity(

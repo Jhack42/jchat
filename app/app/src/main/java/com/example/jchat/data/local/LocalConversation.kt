@@ -7,6 +7,8 @@ data class LocalConversation(
     val lastMessage: String?,
     val lastActivityAt: Long,
     val remoteUserId: String? = null,
+    val peerIdentityId: String? = null,
+    val peerDeviceId: String? = null,
     val e2eeEnabled: Boolean = false,
     val notificationsEnabled: Boolean = true,
     val notificationSoundUri: String? = null,
@@ -27,9 +29,11 @@ enum class MessageEncryptionMode(val databaseValue: String) {
 data class LocalMessage(
     val id: String,
     val senderIdentityRef: String,
+    val senderDeviceId: String?,
     val createdAt: Long,
     val plaintext: String,
     val deliveryState: String,
+    val readAt: Long?,
     val isMine: Boolean,
     val encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT
 )
@@ -45,5 +49,7 @@ data class PendingPacket(
     val messageId: String,
     val routeServerOrigin: String,
     val encryptedEnvelope: ByteArray,
-    val createdAt: Long
+    val createdAt: Long,
+    val recipientIdentityId: String,
+    val recipientDeviceId: String
 )

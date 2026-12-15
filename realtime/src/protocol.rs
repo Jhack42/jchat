@@ -15,6 +15,11 @@ pub enum ClientEvent {
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
     },
+    Read {
+        message_id: Uuid,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +41,11 @@ pub enum ServerEvent {
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
         status: &'static str,
+    },
+    Read {
+        message_id: Uuid,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
     },
     Error {
         code: &'static str,
@@ -69,5 +79,27 @@ mod tests {
 
         assert_eq!(decoded["encrypted_payload"], ciphertext);
         assert!(!payload.contains("plaintext"));
+    }
+
+    #[test]
+    fn read_event_keeps_message_and_sender_identifiers() {
+        let message_id = Uuid::from_u128(1);
+        let sender_identity_id = Uuid::from_u128(2);
+        let sender_device_id = Uuid::from_u128(3);
+        let payload = ServerEvent::Read {
+            message_id,
+            sender_identity_id,
+            sender_device_id,
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["type"], "read");
+        assert_eq!(decoded["message_id"], message_id.to_string());
+        assert_eq!(
+            decoded["sender_identity_id"],
+            sender_identity_id.to_string()
+        );
+        assert_eq!(decoded["sender_device_id"], sender_device_id.to_string());
     }
 }

@@ -49,8 +49,9 @@ fun ConversationScreen(
     var draft by remember(id) { mutableStateOf("") }
     val listState = rememberLazyListState()
     LaunchedEffect(id) { viewModel.loadMessages(id) }
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(messages.size, id) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+        viewModel.markVisibleMessagesRead(id)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -135,6 +136,24 @@ private fun MessageRow(message: LocalMessage) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (message.isMine) {
+                Text(
+                    when (message.deliveryState) {
+                        "QUEUED" -> "◷"
+                        "SENT" -> "✓"
+                        "DELIVERED" -> "✓✓"
+                        else -> "!"
+                    },
+                    Modifier.align(Alignment.End),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (message.deliveryState) {
+                        "DELIVERED" -> if (message.readAt != null)
+                            MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
         }
     }
 }

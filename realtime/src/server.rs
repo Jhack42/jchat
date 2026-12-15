@@ -366,6 +366,12 @@ fn handle_client_event(
                 send_ack(outbound, message_id, principal, "duplicate_or_invalid");
                 return Ok(());
             }
+            tracing::info!(
+                event = "MESSAGE_RECEIVED_BY_GATEWAY",
+                message_id = %message_id,
+                sender_identity_id = %principal.identity_id,
+                sender_device_id = %principal.device_id
+            );
             let delivery = ServerEvent::Delivery {
                 message_id,
                 sender_identity_id: principal.identity_id,
@@ -386,6 +392,12 @@ fn handle_client_event(
                 send_ack(outbound, message_id, principal, "duplicate_or_invalid");
                 return Ok(());
             }
+            tracing::info!(
+                event = "MESSAGE_VALIDATED",
+                message_id = %message_id,
+                recipient_identity_id = %recipient_identity_id,
+                recipient_device_id = %recipient_device_id
+            );
             let delivered =
                 state
                     .connections
@@ -402,8 +414,19 @@ fn handle_client_event(
                     .deduplicator
                     .release(principal.identity_id, message_id);
                 send_ack(outbound, message_id, principal, "recipient_offline");
+                tracing::warn!(
+                    event = "MESSAGE_DELIVERY_FAILED",
+                    message_id = %message_id,
+                    reason = "recipient_offline"
+                );
             } else {
                 send_ack(outbound, message_id, principal, "accepted");
+                tracing::info!(
+                    event = "MESSAGE_FORWARDED",
+                    message_id = %message_id,
+                    recipient_identity_id = %recipient_identity_id,
+                    recipient_device_id = %recipient_device_id
+                );
             }
         }
         ClientEvent::Acknowledgment {
@@ -425,6 +448,12 @@ fn handle_client_event(
                 );
                 return Ok(());
             }
+            tracing::info!(
+                event = "MESSAGE_ACKNOWLEDGED",
+                message_id = %message_id,
+                recipient_identity_id = %principal.identity_id,
+                recipient_device_id = %principal.device_id
+            );
             let ack = ServerEvent::Acknowledgment {
                 message_id,
                 recipient_identity_id: principal.identity_id,
@@ -437,6 +466,51 @@ fn handle_client_event(
                 .deliver(sender_identity_id, sender_device_id, &ack);
             if delivered == 0 {
                 send_ack(outbound, message_id, principal, "sender_offline");
+            }
+        }
+        ClientEvent::Read {
+            message_id,
+            sender_identity_id,
+            sender_device_id,
+        } => {
+            if !state.deliveries.contains(
+                sender_identity_id,
+                sender_device_id,
+                principal.identity_id,
+                principal.device_id,
+                message_id,
+            ) {
+                send_error(
+                    outbound,
+                    "unknown_delivery",
+                    "No existe una entrega pendiente",
+                );
+                return Ok(());
+            }
+            let read = ServerEvent::Read {
+                message_id,
+                sender_identity_id,
+                sender_device_id,
+            }
+            .json();
+            if state
+                .connections
+                .deliver(sender_identity_id, sender_device_id, &read)
+                == 0
+            {
+                send_error(outbound, "sender_offline", "El remitente no está conectado");
+            } else {
+                state.deliveries.release(
+                    sender_identity_id,
+                    sender_device_id,
+                    principal.identity_id,
+                    principal.device_id,
+                    message_id,
+                );
+                tracing::info!(
+                    event = "MESSAGE_RECEIVED_BY_RECIPIENT",
+                    message_id = %message_id
+                );
             }
         }
     }

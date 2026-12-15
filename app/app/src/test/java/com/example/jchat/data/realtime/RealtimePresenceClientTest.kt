@@ -2,6 +2,7 @@ package com.example.jchat.data.realtime
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import com.example.jchat.data.realtime.RealtimeInboundEvent
 
 class RealtimePresenceClientTest {
     private val client = RealtimePresenceClient()
@@ -19,6 +20,47 @@ class RealtimePresenceClientTest {
         assertEquals(
             "wss://chat.example.com/ws",
             client.webSocketUrl("https://chat.example.com")
+        )
+    }
+
+    @Test
+    fun parsesDeliveryAcknowledgmentAndReadEvents() {
+        val delivery = client.parseInboundEvent(
+            """{"type":"delivery","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","encrypted_payload":"aGVsbG8"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.Delivery(
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003",
+                "aGVsbG8"
+            ),
+            delivery
+        )
+
+        val acknowledgment = client.parseInboundEvent(
+            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"delivered"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.Acknowledgment(
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003",
+                "delivered"
+            ),
+            acknowledgment
+        )
+
+        val read = client.parseInboundEvent(
+            """{"type":"read","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.Read(
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003"
+            ),
+            read
         )
     }
 }

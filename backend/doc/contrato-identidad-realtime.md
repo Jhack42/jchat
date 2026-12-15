@@ -113,6 +113,12 @@ subprotocolo `jchat.v1`. En navegadores sin soporte de headers, se permite
 `jchat.auth.<accessToken>` como subprotocolo adicional; el proxy debe redactar
 ese valor de logs.
 
+Quarkus expone `GET /api/identities/realtime-route/{userId}` para que Android
+resuelva la identidad local y el dispositivo activo del destinatario antes de
+enviar. El endpoint exige una sesión móvil verificada y no devuelve claves
+privadas. El gateway recibe únicamente `identityId`, `deviceId`, `messageId` y
+el payload opaco.
+
 Los tokens emitidos antes de revocar un dispositivo pueden seguir siendo
 válidos hasta cinco minutos. No existe todavía una lista distribuida de
 revocación o cierre remoto de WebSockets.

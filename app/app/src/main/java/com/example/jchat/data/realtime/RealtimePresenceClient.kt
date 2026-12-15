@@ -17,11 +17,34 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+sealed interface RealtimeInboundEvent {
+    data class Delivery(
+        val messageId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
+        val encryptedPayload: String
+    ) : RealtimeInboundEvent
+
+    data class Acknowledgment(
+        val messageId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val status: String
+    ) : RealtimeInboundEvent
+
+    data class Read(
+        val messageId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String
+    ) : RealtimeInboundEvent
+}
 
 enum class RealtimeConnectionState {
     IDLE,
@@ -50,8 +73,15 @@ class RealtimePresenceClient {
         .build()
     private val mutableStatus = MutableStateFlow(RealtimePresenceStatus.IDLE)
     val status: StateFlow<RealtimePresenceStatus> = mutableStatus.asStateFlow()
+    @Volatile
+    private var socket: WebSocket? = null
 
-    suspend fun maintain(serverUrl: String, sessionToken: String) {
+    suspend fun maintain(
+        serverUrl: String,
+        sessionToken: String,
+        onInboundEvent: (RealtimeInboundEvent) -> Unit,
+        onConnected: () -> Unit = {}
+    ) {
         var retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
         try {
             while (currentCoroutineContext().isActive) {
@@ -93,7 +123,7 @@ class RealtimePresenceClient {
                         RealtimeConnectionState.CONNECTING,
                         "Intentando el handshake WebSocket con Rust."
                     )
-                    val connected = awaitSocket(serverUrl, accessToken)
+                    val connected = awaitSocket(serverUrl, accessToken, onInboundEvent, onConnected)
                     if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
                     delay(INITIAL_RETRY_DELAY_MILLIS)
                 } catch (cancelled: CancellationException) {
@@ -127,7 +157,53 @@ class RealtimePresenceClient {
         httpClient.dispatcher.executorService.shutdown()
     }
 
-    private suspend fun awaitSocket(serverUrl: String, accessToken: String): Boolean {
+    fun send(
+        messageId: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String,
+        encryptedPayload: String
+    ): Boolean = socket?.send(
+        JSONObject()
+            .put("type", "send")
+            .put("message_id", messageId)
+            .put("recipient_identity_id", recipientIdentityId)
+            .put("recipient_device_id", recipientDeviceId)
+            .put("encrypted_payload", encryptedPayload)
+            .toString()
+    ) ?: false
+
+    fun acknowledge(
+        messageId: String,
+        senderIdentityId: String,
+        senderDeviceId: String
+    ): Boolean = socket?.send(
+        JSONObject()
+            .put("type", "acknowledgment")
+            .put("message_id", messageId)
+            .put("sender_identity_id", senderIdentityId)
+            .put("sender_device_id", senderDeviceId)
+            .toString()
+    ) ?: false
+
+    fun markRead(
+        messageId: String,
+        senderIdentityId: String,
+        senderDeviceId: String
+    ): Boolean = socket?.send(
+        JSONObject()
+            .put("type", "read")
+            .put("message_id", messageId)
+            .put("sender_identity_id", senderIdentityId)
+            .put("sender_device_id", senderDeviceId)
+            .toString()
+    ) ?: false
+
+    private suspend fun awaitSocket(
+        serverUrl: String,
+        accessToken: String,
+        onInboundEvent: (RealtimeInboundEvent) -> Unit,
+        onConnected: () -> Unit
+    ): Boolean {
         val terminated = CompletableDeferred<Unit>()
         val opened = AtomicBoolean(false)
         val url = webSocketUrl(serverUrl)
@@ -138,6 +214,7 @@ class RealtimePresenceClient {
             .build()
         val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                socket = webSocket
                 opened.set(true)
                 mutableStatus.value = RealtimePresenceStatus(
                     RealtimeConnectionState.CONNECTED,
@@ -155,6 +232,11 @@ class RealtimePresenceClient {
                     }.trim()
                 )
                 Log.i(TAG, "Conexión Realtime establecida.")
+                onConnected()
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                parseInboundEvent(text)?.let(onInboundEvent)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -168,6 +250,7 @@ class RealtimePresenceClient {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socket === webSocket) socket = null
                 mutableStatus.value = RealtimePresenceStatus(
                     RealtimeConnectionState.UNAVAILABLE,
                     "WebSocket cerrado: código=$code, razón=${sanitize(reason)}",
@@ -177,6 +260,7 @@ class RealtimePresenceClient {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (socket === webSocket) socket = null
                 val diagnostic = handshakeFailureDiagnostic(serverUrl, url, t, response)
                 val message = response?.let { "Handshake HTTP ${it.code}: ${it.message}" }
                     ?: "${t.javaClass.name}: ${t.message.orEmpty()}"
@@ -189,6 +273,7 @@ class RealtimePresenceClient {
                     RealtimeFailureException(message, diagnostic, t)
                 )
             }
+
         })
 
         return try {
@@ -197,6 +282,33 @@ class RealtimePresenceClient {
         } finally {
             socket.cancel()
         }
+    }
+
+    internal fun parseInboundEvent(text: String): RealtimeInboundEvent? = try {
+        val event = JSONObject(text)
+        when (event.getString("type")) {
+            "delivery" -> RealtimeInboundEvent.Delivery(
+                event.getString("message_id"),
+                event.getString("sender_identity_id"),
+                event.getString("sender_device_id"),
+                event.getString("encrypted_payload")
+            )
+            "acknowledgment" -> RealtimeInboundEvent.Acknowledgment(
+                event.getString("message_id"),
+                event.getString("recipient_identity_id"),
+                event.getString("recipient_device_id"),
+                event.getString("status")
+            )
+            "read" -> RealtimeInboundEvent.Read(
+                event.getString("message_id"),
+                event.getString("sender_identity_id"),
+                event.getString("sender_device_id")
+            )
+            else -> null
+        }
+    } catch (exception: Exception) {
+        Log.w(TAG, "Se ignoró un evento Realtime inválido.", exception)
+        null
     }
 
     private fun diagnosticHeader(serverUrl: String, step: String): String = buildString {

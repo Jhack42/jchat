@@ -234,14 +234,14 @@ impl DeliveryTracker {
         message_id: Uuid,
     ) -> bool {
         self.entries
-            .remove(&(
+            .get(&(
                 sender_id,
                 sender_device_id,
                 recipient_id,
                 recipient_device_id,
                 message_id,
             ))
-            .map(|(_, created_at)| created_at.elapsed() < self.ttl)
+            .map(|created_at| created_at.elapsed() < self.ttl)
             .unwrap_or(false)
     }
 
@@ -260,6 +260,23 @@ impl DeliveryTracker {
             recipient_device_id,
             message_id,
         ));
+    }
+
+    pub fn contains(
+        &self,
+        sender_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+        message_id: Uuid,
+    ) -> bool {
+        self.entries.contains_key(&(
+            sender_id,
+            sender_device_id,
+            recipient_id,
+            recipient_device_id,
+            message_id,
+        ))
     }
 }
 
@@ -363,6 +380,8 @@ mod tests {
             message
         ));
         assert!(tracker.acknowledge(sender, sender_device, recipient, recipient_device, message));
-        assert!(!tracker.acknowledge(sender, sender_device, recipient, recipient_device, message));
+        assert!(tracker.contains(sender, sender_device, recipient, recipient_device, message));
+        tracker.release(sender, sender_device, recipient, recipient_device, message);
+        assert!(!tracker.contains(sender, sender_device, recipient, recipient_device, message));
     }
 }

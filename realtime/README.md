@@ -11,6 +11,8 @@ No descifra ni persiste mensajes.
 - Deduplicación y rutas de ACK temporales, locales al proceso.
 - `GET /health/live`, `GET /health/ready`, `GET /ws` y un inventario
   administrativo de conexiones protegido por bearer interno.
+- Reenvío de paquetes `send`, ACK de entrega y evento `read` entre conexiones
+  activas del mismo proceso.
 - No incluye todavía NATS, Redis, persistencia de entregas, federación ni
   revocación distribuida inmediata. Un destinatario desconectado no recibe una
   entrega posterior; el emisor puede reintentar con el mismo `message_id`.
@@ -150,8 +152,11 @@ El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 ```json
 {"type":"send","message_id":"UUID","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url"}
 {"type":"acknowledgment","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
+{"type":"read","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 ```
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el
 permiso `realtime:send`; el token también debe incluir `realtime:connect`.
 Entregas y ACKs se aceptan solo mientras la ruta del mensaje exista en memoria.
+El evento `read` se acepta únicamente para una entrega pendiente y reenvía
+`ServerEvent::Read` al remitente. El gateway no descifra ni persiste el payload.

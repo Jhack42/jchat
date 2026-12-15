@@ -332,7 +332,13 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     LaunchedEffect(gate, serverUrl, mobileToken, activeAccountId) {
         if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
         val sessionToken = mobileToken?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
-        realtimePresenceClient.maintain(serverUrl, sessionToken)
+        appViewModel.configureRealtime(serverUrl, sessionToken, realtimePresenceClient)
+        realtimePresenceClient.maintain(
+            serverUrl,
+            sessionToken,
+            appViewModel::onRealtimeEvent,
+            appViewModel::flushPendingMessages
+        )
     }
 
     LaunchedEffect(gate, serverUrl) {

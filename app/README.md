@@ -55,12 +55,17 @@ el acceso a los chats locales.
 
 ## Estado de mensajería y límites
 
-La pantalla de conversación todavía guarda los mensajes localmente; Android no
-envía ni recibe mensajes mediante Realtime. Mientras hay una sesión activa,
-Android sí abre un WebSocket autenticado para registrar presencia y aparecer en
-el panel de conexiones; requiere una identidad vinculada y una sesión asociada
-a un dispositivo autorizado. Un estado local `QUEUED` no significa que el
-gateway haya recibido el mensaje.
+La pantalla de conversación guarda los mensajes localmente y los transmite
+mediante el WebSocket autenticado de Realtime. Antes de enviar, Android resuelve
+la identidad y el dispositivo activo del destinatario mediante Quarkus. El
+gateway reenvía el sobre opaco y devuelve ACKs de aceptación y entrega. Android
+envía también un evento `read` cuando el mensaje se muestra en la conversación.
+El estado local usa `QUEUED`, `SENT`, `DELIVERED` y `FAILED`; la fecha de lectura
+convierte los dos checks grises en verdes. El E2EE todavía no está integrado:
+el payload actual contiene bytes UTF-8 codificados en base64url, no cifrado E2EE.
+Mientras hay una sesión activa, Android mantiene el WebSocket para presencia,
+mensajería y ACKs; requiere una identidad vinculada y una sesión asociada a un
+dispositivo autorizado.
 En Ajustes → Servidor se muestran por separado la conexión autenticada con
 Quarkus y el estado real del WebSocket con Rust, además de `server_id`,
 `user_id`, `session_id`, `identity_ref`, `identity_id`, `device_id` e

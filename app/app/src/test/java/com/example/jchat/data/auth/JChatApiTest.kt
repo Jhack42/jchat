@@ -158,6 +158,39 @@ class JChatApiTest {
             authorization.set(it.requestHeaders.getFirst("Authorization"))
         }
 
+        @Test
+        fun realtimeRouteUsesTheAuthenticatedRecipientEndpoint() = runBlocking {
+            val requestPath = AtomicReference<String>()
+            val authorization = AtomicReference<String>()
+            val server = testServer(
+                "/api/identities/realtime-route/42",
+                200,
+                JSONObject()
+                    .put("identityId", "00000000-0000-4000-8000-000000000001")
+                    .put("identityRef", "jchat:identity:v1:ed25519-sha256:" + "A".repeat(43))
+                    .put("deviceId", "00000000-0000-4000-8000-000000000002")
+                    .put("deviceName", "Android")
+            ) {
+                requestPath.set(it.requestURI.path)
+                authorization.set(it.requestHeaders.getFirst("Authorization"))
+            }
+
+            try {
+                val route = JChatApi.realtimeRoute(
+                    serverOrigin(server),
+                    "session-token",
+                    "42"
+                )
+
+                assertEquals("/api/identities/realtime-route/42", requestPath.get())
+                assertEquals("Bearer session-token", authorization.get())
+                assertEquals("00000000-0000-4000-8000-000000000001", route.identityId)
+                assertEquals("00000000-0000-4000-8000-000000000002", route.deviceId)
+            } finally {
+                server.stop(0)
+            }
+        }
+
         try {
             val accessToken = JChatApi.realtimeAccessToken(
                 serverUrl = serverOrigin(server),
