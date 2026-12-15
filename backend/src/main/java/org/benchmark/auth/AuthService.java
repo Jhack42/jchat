@@ -7,6 +7,7 @@ import jakarta.persistence.LockModeType;
 import jakarta.transaction.Transactional;
 import org.mindrot.jbcrypt.BCrypt;
 import org.benchmark.identity.UserIdentityLink;
+import org.jboss.logging.Logger;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -23,6 +24,7 @@ import java.util.stream.Stream;
 
 @ApplicationScoped
 public class AuthService {
+    private static final Logger LOG = Logger.getLogger(AuthService.class);
     private static final int MAX_FAILED_ATTEMPTS = 5;
     private static final long ACCOUNT_REGISTRATION_LOCK_ID = 0x4A43484154L;
     private static final Duration WEB_TOKEN_TTL = Duration.ofDays(7);
@@ -39,6 +41,12 @@ public class AuthService {
     SmtpConfigurationService smtpConfiguration;
 
     public record LoginResult(UserAccount user, List<String> roles, String token) {
+    }
+
+    public record AuthenticationResult(UserAccount user, AuthSession session, String failureReason) {
+        public boolean authenticated() {
+            return user != null && session != null;
+        }
     }
 
     public record AdministratorUser(
@@ -371,14 +379,7 @@ public class AuthService {
 
     @Transactional
     public Optional<AuthSession> currentSession(String token) {
-        if (currentUser(token).isEmpty()) {
-            return Optional.empty();
-        }
-        Optional<Map<String, Object>> claims = tokenService.verify(token);
-        if (claims.isEmpty() || !(claims.get().get("jti") instanceof String sessionId)) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(entityManager.find(AuthSession.class, sessionId));
+        return Optional.ofNullable(authenticateSession(token).session());
     }
 
     @Transactional
@@ -519,64 +520,110 @@ public class AuthService {
 
     @Transactional
     public Optional<UserAccount> currentUser(String token) {
-        Optional<Map<String, Object>> verified = tokenService.verify(token);
-        if (verified.isEmpty()) {
-            return Optional.empty();
+        return Optional.ofNullable(authenticateSession(token).user());
+    }
+
+    @Transactional
+    public AuthenticationResult authenticateSession(String token) {
+        AuthenticationResult result = validateSession(token);
+        if (!result.authenticated() && token != null && !token.isBlank()) {
+            LOG.warnf("Authentication rejected: reason=%s", result.failureReason());
         }
-        Map<String, Object> claims = verified.get();
+        return result;
+    }
+
+    private AuthenticationResult validateSession(String token) {
+        AuthTokenService.VerificationResult verification = tokenService.verifyDetailed(token);
+        if (!verification.verified()) {
+            return rejected(verification.failureReason());
+        }
+        Map<String, Object> claims = verification.claims();
         if (!"access".equals(claims.get("typ")) || !(claims.get("sub") instanceof String subject)
                 || !(claims.get("jti") instanceof String jti)) {
-            return Optional.empty();
+            return rejected("token_claims_invalid");
         }
         Long accountId = numericClaim(claims.get("account_id"));
         long userId;
         try {
             userId = accountId == null ? Long.parseLong(subject) : accountId;
         } catch (NumberFormatException e) {
-            return Optional.empty();
+            return rejected("token_subject_invalid");
         }
         String audience = claims.get("aud") instanceof String value ? value : null;
         if (accountId != null && isUuid(subject)) {
             if (!"jchat-api".equals(audience)) {
-                return Optional.empty();
+                return rejected("token_audience_invalid");
             }
         } else if (accountId != null && !"jchat-migration".equals(audience)) {
-            return Optional.empty();
+            return rejected("token_audience_invalid");
         }
         AuthSession session = entityManager.find(AuthSession.class, jti);
-        if (session == null || session.revoked || session.expiresAt.isBefore(LocalDateTime.now())) {
-            return Optional.empty();
+        if (session == null) {
+            return rejected("session_missing");
+        }
+        if (session.revoked) {
+            return rejected("session_revoked");
+        }
+        if (!session.expiresAt.isAfter(LocalDateTime.now())) {
+            return rejected("session_expired");
+        }
+        if (session.userId == null || !session.userId.equals(userId)) {
+            return rejected("session_account_mismatch");
         }
         if (session.deviceId != null) {
             if (session.identityId == null) {
-                return Optional.empty();
+                return rejected("session_device_mismatch");
             }
-            List<?> activeDevice = entityManager.createNativeQuery(
-                            "SELECT identidad_id FROM public.identidad_dispositivos "
-                                    + "WHERE dispositivo_id = :deviceId AND estado = 'ACTIVE'")
+            List<?> deviceRows = entityManager.createNativeQuery(
+                            "SELECT identidad_id, estado FROM public.identidad_dispositivos "
+                                    + "WHERE dispositivo_id = :deviceId")
                     .setParameter("deviceId", session.deviceId)
                     .getResultList();
-            if (activeDevice.isEmpty()
-                    || !session.identityId.toString().equals(activeDevice.get(0).toString())) {
-                return Optional.empty();
+            if (deviceRows.isEmpty()) {
+                return rejected("device_missing");
+            }
+            Object row = deviceRows.get(0);
+            if (!(row instanceof Object[] values) || values.length < 2) {
+                return rejected("device_state_unavailable");
+            }
+            String deviceIdentityId = values[0] == null ? null : values[0].toString();
+            String deviceStatus = values[1] == null ? null : values[1].toString();
+            if ("REVOKED".equals(deviceStatus)) {
+                return rejected("device_revoked");
+            }
+            if (!"ACTIVE".equals(deviceStatus)) {
+                return rejected("device_inactive");
+            }
+            if (!session.identityId.toString().equals(deviceIdentityId)) {
+                return rejected("session_device_mismatch");
             }
         }
         if (session.identityId != null && !session.identityId.toString().equals(subject)) {
-            return Optional.empty();
+            return rejected("session_identity_mismatch");
         }
         UserAccount user = entityManager.find(UserAccount.class, userId);
-        if (user == null || !user.enabled || user.blocked) {
-            return Optional.empty();
+        if (user == null) {
+            return rejected("account_missing");
+        }
+        if (!user.enabled) {
+            return rejected("account_disabled");
+        }
+        if (user.blocked) {
+            return rejected("account_blocked");
         }
         if (accountId != null && isUuid(subject)) {
             UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
             if (link == null || !link.identityId.toString().equals(subject)) {
-                return Optional.empty();
+                return rejected("identity_link_mismatch");
             }
         } else if (accountId != null && !Long.toString(userId).equals(subject)) {
-            return Optional.empty();
+            return rejected("token_account_mismatch");
         }
-        return Optional.of(user);
+        return new AuthenticationResult(user, session, null);
+    }
+
+    private static AuthenticationResult rejected(String reason) {
+        return new AuthenticationResult(null, null, reason == null ? "token_invalid" : reason);
     }
 
     @Transactional

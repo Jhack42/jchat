@@ -20,6 +20,7 @@ import org.benchmark.auth.AuthService;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
+import org.jboss.logging.Logger;
 
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -33,6 +34,7 @@ import java.util.UUID;
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public class IdentityResource {
+    private static final Logger LOG = Logger.getLogger(IdentityResource.class);
     private static final long CHALLENGE_TTL_SECONDS = 300;
     private static final List<String> DEVICE_TYPES = List.of("ANDROID", "IOS", "WEB", "DESKTOP", "UNKNOWN");
 
@@ -52,10 +54,10 @@ public class IdentityResource {
     @Path("/current")
     @Transactional
     public Map<String, Object> currentIdentity(@Context HttpHeaders headers) throws Exception {
-        UserAccount user = authenticatedVerifiedUser(headers);
-        String sessionToken = authControllerSupport.tokenFrom(headers);
-        AuthSession session = auth.currentSession(sessionToken)
-                .orElseThrow(() -> error(401, "Autenticación requerida"));
+        AuthService.AuthenticationResult authentication = authenticatedSession(headers);
+        UserAccount user = authentication.user();
+        AuthSession session = authentication.session();
+        require(user.emailVerified, 403, "Verifica el correo antes de administrar una identidad");
         UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
         if (link == null) {
             return Map.of(
@@ -483,10 +485,21 @@ public class IdentityResource {
     }
 
     private UserAccount authenticatedVerifiedUser(HttpHeaders headers) {
-        String token = authControllerSupport.tokenFrom(headers);
-        UserAccount user = auth.currentUser(token).orElseThrow(() -> error(401, "Autenticación requerida"));
+        UserAccount user = authenticatedSession(headers).user();
         require(user.emailVerified, 403, "Verifica el correo antes de administrar una identidad");
         return user;
+    }
+
+    private AuthService.AuthenticationResult authenticatedSession(HttpHeaders headers) {
+        String token = authControllerSupport.tokenFrom(headers);
+        AuthService.AuthenticationResult authentication = auth.authenticateSession(token);
+        if (!authentication.authenticated()) {
+            if (token == null || token.isBlank()) {
+                LOG.warnf("Identity API authentication rejected: reason=%s", authentication.failureReason());
+            }
+            throw error(401, "Autenticación requerida");
+        }
+        return authentication;
     }
 
     private Identity identityFor(UserAccount user) {

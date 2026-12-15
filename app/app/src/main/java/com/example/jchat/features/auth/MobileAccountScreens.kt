@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 fun MobileAccountScreen(
     serverUrl: String,
     serverConnected: Boolean,
+    loginNotice: String? = null,
     onConfigureServer: () -> Unit,
     onLoggedIn: (MobileAccountSession) -> Unit,
     onCancel: (() -> Unit)? = null
@@ -124,6 +125,13 @@ fun MobileAccountScreen(
                     }
                 }
                 Text("Inicia sesión para continuar", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                loginNotice?.let {
+                    Text(
+                        it,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it },

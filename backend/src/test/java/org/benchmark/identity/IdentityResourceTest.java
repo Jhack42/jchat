@@ -4,6 +4,7 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.TypedQuery;
 import jakarta.ws.rs.core.HttpHeaders;
 import org.benchmark.auth.AuthService;
+import org.benchmark.auth.AuthSession;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.junit.jupiter.api.Test;
@@ -11,7 +12,6 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -24,6 +24,9 @@ class IdentityResourceTest {
         user.id = 1L;
         user.email = "alice@example.com";
         user.emailVerified = true;
+        AuthSession session = new AuthSession();
+        session.id = "test-session";
+        session.userId = user.id;
         List<Object> persisted = new ArrayList<>();
         List<String> operations = new ArrayList<>();
         UUID serverId = UUID.randomUUID();
@@ -36,8 +39,8 @@ class IdentityResourceTest {
         };
         resource.auth = new AuthService() {
             @Override
-            public Optional<UserAccount> currentUser(String token) {
-                return Optional.of(user);
+            public AuthenticationResult authenticateSession(String token) {
+                return new AuthenticationResult(user, session, null);
             }
         };
         resource.authControllerSupport = new AuthControllerSupport() {

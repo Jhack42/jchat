@@ -118,6 +118,11 @@ Outside dev mode, set `AUTH_JWT_SECRET` to the same persistent value on every
 application instance; it must contain at least 32 UTF-8 bytes. Changing this
 secret invalidates existing JWTs even though their session records remain in
 PostgreSQL.
+Authentication failures are logged with a safe reason code such as
+`token_invalid`, `token_expired`, `session_missing`, `session_revoked`,
+`device_revoked`, or `session_device_mismatch`. The log does not include the
+JWT, cookie, or user identifiers; protected endpoints keep returning a generic
+authentication error.
 
 ## Packaging and running the application
 

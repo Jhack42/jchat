@@ -68,6 +68,10 @@ class SecureTokenStore(context: Context) {
         writeEncryptedToken(accountTokenKey(account.id), token)
     }
 
+    fun clearToken(account: SavedAccount) {
+        preferences.edit().remove(accountTokenKey(account.id)).apply()
+    }
+
     fun saveAccount(serverUrl: String, profile: AccountProfile, token: String): SavedAccount {
         val normalizedServer = ServerConfigStore.normalizeServerUrl(serverUrl)
         val id = accountId(normalizedServer, profile.userId)

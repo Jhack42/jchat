@@ -21,6 +21,9 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   cuenta al cambiar de sesión.
 - Indicador de conectividad. Si el backend deja de responder y hay una sesión
   local, la app conserva la pantalla autenticada en lugar de volver al login.
+- Al reconectar, la app valida la sesión guardada contra esa instancia y cuenta;
+  si el servidor la rechaza, borra solo el token local y solicita iniciar sesión
+  otra vez, conservando la cuenta y sus datos locales.
 - Búsqueda exacta de cuentas verificadas por correo en el servidor conectado.
 - Inicio de una conversación directa local desde un resultado de búsqueda.
 - Pantalla local de información por conversación, preferencias guardadas de

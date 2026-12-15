@@ -149,7 +149,8 @@ public class AuthControllerSupport {
         if (authorization == null || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)) {
             return null;
         }
-        return authorization.substring(7).trim();
+        String token = authorization.substring(7).trim();
+        return token.isEmpty() ? null : token;
     }
 
     public String authCookie(String token, long maxAge) {

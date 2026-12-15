@@ -128,36 +128,47 @@ public class RealtimeJwtService {
     }
 
     public Optional<Map<String, Object>> verifyClaims(String token) {
-        if (publicKey == null || token == null) {
-            return Optional.empty();
+        return Optional.ofNullable(verifyClaimsDetailed(token).claims());
+    }
+
+    public VerificationResult verifyClaimsDetailed(String token) {
+        if (token == null || token.isBlank()) {
+            return new VerificationResult(null, "token_missing");
+        }
+        if (publicKey == null) {
+            return new VerificationResult(null, "token_invalid");
         }
         try {
             String[] parts = token.split("\\.", -1);
             if (parts.length != 3) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_invalid");
             }
             Map<String, Object> header = objectMapper.readValue(
                     Base64.getUrlDecoder().decode(parts[0]), new TypeReference<>() {});
             if (!"RS256".equals(header.get("alg")) || !"JWT".equals(header.get("typ"))
                     || !keyId.equals(header.get("kid"))) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_invalid");
             }
             Signature verifier = Signature.getInstance("SHA256withRSA");
             verifier.initVerify(publicKey);
             verifier.update((parts[0] + "." + parts[1]).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             if (!verifier.verify(Base64.getUrlDecoder().decode(parts[2]))) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_invalid");
             }
             Map<String, Object> claims = objectMapper.readValue(
                     Base64.getUrlDecoder().decode(parts[1]), new TypeReference<>() {});
-            if (!issuer.equals(claims.get("iss"))
-                    || !(claims.get("exp") instanceof Number expiration)
-                    || expiration.longValue() <= Instant.now().getEpochSecond()) {
-                return Optional.empty();
+            if (!issuer.equals(claims.get("iss"))) {
+                return new VerificationResult(null, "token_issuer_mismatch");
             }
-            return Optional.of(claims);
+            if (!(claims.get("exp") instanceof Number expiration)) {
+                return new VerificationResult(null, "token_invalid");
+            }
+            if (expiration.longValue() <= Instant.now().getEpochSecond()) {
+                return new VerificationResult(null, "token_expired");
+            }
+            return new VerificationResult(claims, null);
         } catch (Exception e) {
-            return Optional.empty();
+            return new VerificationResult(null, "token_invalid");
         }
     }
 
@@ -179,6 +190,12 @@ public class RealtimeJwtService {
     }
 
     public record IssuedToken(String token, long expiresAt) {
+    }
+
+    public record VerificationResult(Map<String, Object> claims, String failureReason) {
+        public boolean verified() {
+            return claims != null;
+        }
     }
 
     private String encodeJson(Object value) throws Exception {

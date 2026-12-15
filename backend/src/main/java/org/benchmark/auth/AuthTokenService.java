@@ -47,6 +47,12 @@ public class AuthTokenService {
 
     private String secret;
 
+    public record VerificationResult(Map<String, Object> claims, String failureReason) {
+        public boolean verified() {
+            return claims != null;
+        }
+    }
+
     @ConfigProperty(name = "auth.jwt.issuer")
     String issuer;
 
@@ -152,45 +158,53 @@ public class AuthTokenService {
     }
 
     public Optional<Map<String, Object>> verify(String token) {
-        if (token == null) {
-            return Optional.empty();
+        return Optional.ofNullable(verifyDetailed(token).claims());
+    }
+
+    public VerificationResult verifyDetailed(String token) {
+        if (token == null || token.isBlank()) {
+            return new VerificationResult(null, "token_missing");
         }
         String[] parts = token.split("\\.", -1);
         if (parts.length != 3) {
-            return Optional.empty();
+            return new VerificationResult(null, "token_invalid");
         }
         Map<String, Object> header;
         try {
             header = objectMapper.readValue(DECODER.decode(parts[0]), new TypeReference<Map<String, Object>>() {});
         } catch (Exception e) {
-            return Optional.empty();
+            return new VerificationResult(null, "token_invalid");
         }
         if ("RS256".equals(header.get("alg"))) {
-            return realtimeJwtService.verifyClaims(token);
+            RealtimeJwtService.VerificationResult result = realtimeJwtService.verifyClaimsDetailed(token);
+            return new VerificationResult(result.claims(), result.failureReason());
         }
         if (!legacyHmacEnabled || secret == null || !"HS256".equals(header.get("alg"))) {
-            return Optional.empty();
+            return new VerificationResult(null, "token_invalid");
         }
         byte[] key = secret.getBytes(StandardCharsets.UTF_8);
         try {
             byte[] expected = mac(key, (parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII));
             if (!MessageDigest.isEqual(expected, DECODER.decode(parts[2]))) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_invalid");
             }
             if (!"HS256".equals(header.get("alg")) || !"JWT".equals(header.get("typ"))) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_invalid");
             }
             Map<String, Object> claims = objectMapper.readValue(DECODER.decode(parts[1]), new TypeReference<Map<String, Object>>() {});
             if (!issuer.equals(claims.get("iss"))) {
-                return Optional.empty();
+                return new VerificationResult(null, "token_issuer_mismatch");
             }
             Object expiry = claims.get("exp");
-            if (!(expiry instanceof Number number) || number.longValue() <= Instant.now().getEpochSecond()) {
-                return Optional.empty();
+            if (!(expiry instanceof Number number)) {
+                return new VerificationResult(null, "token_invalid");
             }
-            return Optional.of(claims);
+            if (number.longValue() <= Instant.now().getEpochSecond()) {
+                return new VerificationResult(null, "token_expired");
+            }
+            return new VerificationResult(claims, null);
         } catch (Exception e) {
-            return Optional.empty();
+            return new VerificationResult(null, "token_invalid");
         }
     }
 

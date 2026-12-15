@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -171,6 +172,7 @@ class JChatApiTest {
 
     @Test
     fun currentIdentityMapsTheServerSessionAndIdentityIdentifiers() = runBlocking {
+        val authorization = AtomicReference<String>()
         val server = testServer(
             "/api/identities/current",
             200,
@@ -182,15 +184,37 @@ class JChatApiTest {
                 .put("identityRef", "jchat:identity:v1:ed25519-sha256:fingerprint")
                 .put("status", "ACTIVE")
                 .put("sessionDeviceId", "device-1")
-        )
+        ) {
+            authorization.set(it.requestHeaders.getFirst("Authorization"))
+        }
 
         try {
             val identity = JChatApi.currentIdentity(serverOrigin(server), "session-token")
 
+            assertEquals("Bearer session-token", authorization.get())
             assertEquals("42", identity.userId)
             assertEquals("session-1", identity.sessionId)
             assertEquals("identity-1", identity.identityId)
             assertEquals("device-1", identity.sessionDeviceId)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun currentAccountRejectsAStoredTokenWhenTheServerReportsAnInactiveSession() = runBlocking {
+        val authorization = AtomicReference<String>()
+        val server = testServer(
+            "/api/mobile/auth/check",
+            200,
+            JSONObject().put("authenticated", false)
+        ) {
+            authorization.set(it.requestHeaders.getFirst("Authorization"))
+        }
+
+        try {
+            assertNull(JChatApi.currentAccount(serverOrigin(server), "stale-session-token"))
+            assertEquals("Bearer stale-session-token", authorization.get())
         } finally {
             server.stop(0)
         }

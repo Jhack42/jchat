@@ -100,6 +100,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     var accounts by remember { mutableStateOf<List<SavedAccount>>(emptyList()) }
     var activeAccountId by remember { mutableStateOf<String?>(null) }
     var addingAccount by remember { mutableStateOf(false) }
+    var loginNotice by remember { mutableStateOf<String?>(null) }
     var gate by remember { mutableStateOf(AppGate.SERVER) }
     var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
     var connectionMessage by remember { mutableStateOf<String?>(null) }
@@ -146,6 +147,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     suspend fun verifyServer(address: String) {
         connectionState = ServerConnectionState.CHECKING
         connectionMessage = null
+        loginNotice = null
         val requestedUrl = try {
             ServerConfigStore.normalizeServerUrl(address)
         } catch (exception: Exception) {
@@ -167,30 +169,38 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             var detectedAccount = tokenStore.activeAccount(detectedUrl)
             var detectedToken = detectedAccount?.let(tokenStore::readToken)
                 ?: tokenStore.readToken(detectedUrl)
-            if (!detectedToken.isNullOrBlank() &&
-                (detectedAccount == null || detectedAccount.userId == "legacy")
-            ) {
+            if (!detectedToken.isNullOrBlank()) {
                 val profile = JChatApi.currentAccount(detectedUrl, detectedToken)
                 if (profile != null) {
-                    detectedAccount = storeAccount(
-                        detectedUrl,
-                        profile,
-                        detectedToken,
-                        detectedAccount?.takeIf { it.userId == "legacy" }
-                    )
-                } else if (detectedAccount == null) {
-                    detectedAccount = storeAccount(
-                        detectedUrl,
-                        AccountProfile("legacy", "", "", "", ""),
-                        detectedToken
-                    )
+                    if (detectedAccount == null || detectedAccount.userId == "legacy") {
+                        detectedAccount = storeAccount(
+                            detectedUrl,
+                            profile,
+                            detectedToken,
+                            detectedAccount?.takeIf { it.userId == "legacy" }
+                        )
+                    } else if (detectedAccount.userId != profile.userId) {
+                        tokenStore.clearToken(detectedAccount)
+                        tokenStore.clear(detectedUrl)
+                        detectedToken = null
+                        loginNotice = "La sesión guardada pertenece a otra cuenta. Inicia sesión de nuevo."
+                    }
                 } else {
-                    detectedAccount?.let(tokenStore::removeAccount)
                     tokenStore.clear(detectedUrl)
-                    detectedAccount = null
+                    if (detectedAccount?.userId == "legacy") {
+                        tokenStore.removeAccount(detectedAccount)
+                        detectedAccount = null
+                    } else if (detectedAccount != null) {
+                        tokenStore.clearToken(detectedAccount)
+                    }
                     detectedToken = null
+                    loginNotice = "La sesión guardada ya no es válida. Inicia sesión de nuevo."
                 }
-                detectedToken = detectedAccount?.let(tokenStore::readToken)
+                detectedToken = if (detectedAccount != null) {
+                    tokenStore.readToken(detectedAccount)
+                } else {
+                    tokenStore.readToken(detectedUrl)
+                }
             }
             accounts = tokenStore.accounts(detectedUrl)
             activeAccountId = detectedAccount?.id
@@ -276,13 +286,27 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             throw cancelled
         } catch (exception: Exception) {
             serverIdentifiers = null
-            identifiersError = (exception as? JChatApiException)?.let {
-                "HTTP ${it.statusCode} ${it.method} ${it.path}: ${it.message}"
-            } ?: exception.message
-                ?.lineSequence()
-                ?.firstOrNull()
-                ?.take(180)
-                ?: "No se pudieron consultar los identificadores."
+            val apiException = exception as? JChatApiException
+            if (apiException?.statusCode == 401) {
+                val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
+                if (activeAccount != null) {
+                    tokenStore.clearToken(activeAccount)
+                } else {
+                    tokenStore.clear(serverUrl)
+                }
+                mobileToken = null
+                gate = AppGate.LOGIN
+                loginNotice = "El servidor rechazó la sesión. Inicia sesión de nuevo."
+                identifiersError = null
+            } else {
+                identifiersError = apiException?.let {
+                    "HTTP ${it.statusCode} ${it.method} ${it.path}: ${it.message}"
+                } ?: exception.message
+                    ?.lineSequence()
+                    ?.firstOrNull()
+                    ?.take(180)
+                    ?: "No se pudieron consultar los identificadores."
+            }
         } finally {
             identifiersLoading = false
         }
@@ -340,6 +364,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         AppGate.LOGIN -> MobileAccountScreen(
             serverUrl = serverUrl,
             serverConnected = connectionState == ServerConnectionState.CONNECTED,
+            loginNotice = loginNotice,
             onConfigureServer = { gate = AppGate.SERVER },
             onCancel = if (addingAccount && !mobileToken.isNullOrBlank()) {
                 { addingAccount = false; gate = AppGate.AUTHENTICATED }
@@ -349,6 +374,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 accounts = tokenStore.accounts(serverUrl)
                 activeAccountId = saved.id
                 mobileToken = session.token
+                loginNotice = null
                 addingAccount = false
                 gate = AppGate.AUTHENTICATED
             }
