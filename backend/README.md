@@ -62,6 +62,21 @@ export DATABASE_PASSWORD
 unset DATABASE_PASSWORD
 ```
 
+## Realtime administration
+
+The admin endpoints under `/api/admin/realtime/*` return HTTP 503 when
+Quarkus has no `REALTIME_ADMIN_TOKEN`. Set the same random token of at least
+32 bytes in both the Quarkus and Rust process environments, then restart both
+services. `REALTIME_ADMIN_BASE_URL` is configured in Quarkus and defaults to
+`http://127.0.0.1:9020`.
+
+For local Windows development, run `.\realtime\scripts\start-local-stack.ps1`
+from the repository root to generate a temporary shared token and start both
+services. It requires the Rust public key and the usual Quarkus environment
+variables to be configured. For separate service launches and deployment
+instructions, see [`realtime/README.md`](../realtime/README.md). This token is
+server-to-server configuration; it does not belong in `web/.env` or NGINX.
+
 After applying `backend/doc/migracion_configuracion_smtp.sql`, configure the
 shared configuration encryption key. In development mode, if `SMTP_CONFIG_ENCRYPTION_KEY` is
 unset, Quarkus creates and reuses a 32-byte key at
