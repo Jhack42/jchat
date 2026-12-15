@@ -32,6 +32,24 @@ class AdminUsersResourceTest {
     }
 
     @Test
+    void deniesIdentityDeletionToNonAdministrators() {
+        AdminUsersResource resource = resourceForNonAdministrator();
+
+        Response response = resource.deleteIdentity(2L, null);
+
+        assertEquals(403, response.getStatus());
+    }
+
+    @Test
+    void allowsAdministratorToDeleteIdentity() {
+        AdminUsersResource resource = resourceForAdministrator();
+
+        Response response = resource.deleteIdentity(2L, null);
+
+        assertEquals(200, response.getStatus());
+    }
+
+    @Test
     void deniesRoleAssignmentToNonAdministrators() {
         AdminUsersResource resource = resourceForNonAdministrator();
 
@@ -111,6 +129,11 @@ class AdminUsersResourceTest {
                     long currentAdministratorId,
                     long targetUserId,
                     String targetRole) {
+                return true;
+            }
+
+            @Override
+            public boolean deleteUserIdentity(long targetUserId) {
                 return true;
             }
 

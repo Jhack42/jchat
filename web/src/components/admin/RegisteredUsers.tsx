@@ -6,6 +6,7 @@ import {
   LoaderCircle,
   ShieldCheck,
   Trash2,
+  Unlink,
   Users,
 } from "lucide-react";
 import { sileo } from "sileo";
@@ -85,6 +86,7 @@ export function RegisteredUsers() {
   const [users, setUsers] = useState<RegisteredUser[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deletingIdentityId, setDeletingIdentityId] = useState<number | null>(null);
   const [changingRoleId, setChangingRoleId] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
 
@@ -128,7 +130,12 @@ export function RegisteredUsers() {
   }, []);
 
   async function handleDelete(user: RegisteredUser) {
-    if (!user.puedeBorrar || deletingId !== null || changingRoleId !== null) return;
+    if (
+      !user.puedeBorrar ||
+      deletingId !== null ||
+      deletingIdentityId !== null ||
+      changingRoleId !== null
+    ) return;
     if (!window.confirm(`¿Seguro que deseas borrar a ${user.nombre} (${user.correo})?`)) {
       return;
     }
@@ -157,8 +164,57 @@ export function RegisteredUsers() {
     }
   }
 
+  async function handleIdentityDelete(user: RegisteredUser) {
+    if (
+      !user.identityRef ||
+      deletingIdentityId !== null ||
+      deletingId !== null ||
+      changingRoleId !== null
+    ) return;
+    if (
+      !window.confirm(
+        `¿Eliminar la identidad de ${user.nombre}? Esta acción elimina sus dispositivos y la Recovery Key registrada. La cuenta continuará activa.`,
+      )
+    ) {
+      return;
+    }
+
+    setDeletingIdentityId(user.id);
+    setErrorMessage("");
+    try {
+      const response = await fetch(`/api/admin/users/${user.id}/identity`, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(15_000),
+      });
+      const result: unknown = await readJson(response);
+      if (
+        !response.ok ||
+        !isRecord(result) ||
+        result.success !== true ||
+        !isUsersResponse(result)
+      ) {
+        throw new Error(responseMessage(result, "No se pudo eliminar la identidad."));
+      }
+
+      setUsers(result.users);
+      sileo.success({ title: "Identidad eliminada" });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "No se pudo eliminar la identidad.";
+      setErrorMessage(message);
+      sileo.error({ title: "Error al eliminar identidad", description: message });
+    } finally {
+      setDeletingIdentityId(null);
+    }
+  }
+
   async function handleRoleChange(user: RegisteredUser) {
-    if (!user.puedeCambiarRol || changingRoleId !== null || deletingId !== null) return;
+    if (
+      !user.puedeCambiarRol ||
+      changingRoleId !== null ||
+      deletingId !== null ||
+      deletingIdentityId !== null
+    ) return;
     const targetRole = user.esAdministrador ? "ROLE_USER" : "ROLE_ADMIN";
     const targetLabel = user.esAdministrador ? "Usuario" : "Administrador";
     const confirmation = `¿Cambiar el rol de ${user.nombre} a ${targetLabel}?`;
@@ -353,6 +409,30 @@ export function RegisteredUsers() {
                     </td>
                     <td className="px-5 py-4">
                       <div className="flex justify-end gap-2">
+                        {user.identityRef && (
+                          <button
+                            aria-label={`Eliminar identidad de ${user.nombre}`}
+                            className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-sm font-semibold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-900/70 dark:text-rose-300 dark:hover:bg-rose-950/40"
+                            disabled={
+                              deletingIdentityId !== null ||
+                              deletingId !== null ||
+                              changingRoleId !== null
+                            }
+                            onClick={() => void handleIdentityDelete(user)}
+                            title="Eliminar identidad, dispositivos y Recovery Key"
+                            type="button"
+                          >
+                            {deletingIdentityId === user.id ? (
+                              <LoaderCircle
+                                aria-hidden="true"
+                                className="size-4 animate-spin"
+                              />
+                            ) : (
+                              <Unlink aria-hidden="true" className="size-4" />
+                            )}
+                            Eliminar identidad
+                          </button>
+                        )}
                         {user.puedeCambiarRol && (
                           <button
                             aria-label={
@@ -365,7 +445,11 @@ export function RegisteredUsers() {
                                 ? "border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-[#374248] dark:text-[#d1d7db] dark:hover:bg-[#202c33]"
                                 : "border-indigo-200 text-indigo-700 hover:bg-indigo-50 dark:border-indigo-900/70 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
                             }`}
-                            disabled={changingRoleId !== null || deletingId !== null}
+                            disabled={
+                              changingRoleId !== null ||
+                              deletingId !== null ||
+                              deletingIdentityId !== null
+                            }
                             onClick={() => void handleRoleChange(user)}
                             type="button"
                           >
@@ -383,7 +467,12 @@ export function RegisteredUsers() {
                         <button
                           aria-label={`Borrar usuario ${user.nombre}`}
                           className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-sm font-semibold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-900/70 dark:text-rose-300 dark:hover:bg-rose-950/40"
-                          disabled={!user.puedeBorrar || deletingId !== null || changingRoleId !== null}
+                          disabled={
+                            !user.puedeBorrar ||
+                            deletingId !== null ||
+                            deletingIdentityId !== null ||
+                            changingRoleId !== null
+                          }
                           onClick={() => void handleDelete(user)}
                           title={
                             user.puedeBorrar

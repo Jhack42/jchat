@@ -69,6 +69,26 @@ public class AdminUsersResource {
         }
     }
 
+    @DELETE
+    @Path("/{userId}/identity")
+    @Blocking
+    public Response deleteIdentity(
+            @PathParam("userId") long userId,
+            @Context HttpHeaders headers) {
+        Authorization authorization = authorize(headers);
+        if (authorization.error() != null) return authorization.error();
+
+        if (!auth.deleteUserIdentity(userId)) {
+            return authSupport.error(404, "El usuario no tiene una identidad vinculada.");
+        }
+        return Response.ok(Map.of(
+                        "success", true,
+                        "message", "Identidad eliminada.",
+                        "users", auth.administratorUsers(authorization.administrator().id)))
+                .header("Cache-Control", "no-store")
+                .build();
+    }
+
     @PATCH
     @Path("/{userId}/role")
     @Consumes(MediaType.APPLICATION_JSON)

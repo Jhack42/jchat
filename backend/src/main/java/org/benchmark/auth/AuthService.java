@@ -776,6 +776,33 @@ public class AuthService {
     }
 
     @Transactional
+    public boolean deleteUserIdentity(long targetUserId) {
+        UserIdentityLink identityLink = entityManager.find(UserIdentityLink.class, targetUserId);
+        if (identityLink == null) {
+            return false;
+        }
+
+        UUID identityId = identityLink.identityId;
+        entityManager.createNativeQuery(
+                        "DELETE FROM identidad_eventos_recuperacion WHERE identidad_id = :identityId")
+                .setParameter("identityId", identityId)
+                .executeUpdate();
+        entityManager.createNativeQuery(
+                        "DELETE FROM identidad_claves_recuperacion WHERE identidad_id = :identityId")
+                .setParameter("identityId", identityId)
+                .executeUpdate();
+        entityManager.createNativeQuery(
+                        "UPDATE auth_sessions SET revoked = TRUE WHERE user_id = :userId")
+                .setParameter("userId", targetUserId)
+                .executeUpdate();
+        entityManager.createNativeQuery(
+                        "DELETE FROM identidades WHERE identidad_id = :identityId")
+                .setParameter("identityId", identityId)
+                .executeUpdate();
+        return true;
+    }
+
+    @Transactional
     public boolean deleteRegisteredUser(long currentAdministratorId, long targetUserId) {
         entityManager.createNativeQuery("SELECT pg_advisory_xact_lock(:lockId)")
                 .setParameter("lockId", ACCOUNT_REGISTRATION_LOCK_ID)
