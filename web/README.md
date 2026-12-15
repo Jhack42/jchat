@@ -81,7 +81,9 @@ navegador → Next.js → Route Handler → NGINX `/bak/api/...` → Quarkus →
 Quarkus consulta el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
 [`../realtime/README.md`](../realtime/README.md) para configurarlo. La tabla
 solo muestra metadatos que Rust obtiene del JWT validado y del ciclo de vida
-del socket; no incluye direcciones IP.
+del socket; no incluye direcciones IP. La cabecera muestra indicadores
+independientes: Backend comprueba `/api/status` a través de NGINX y Rust
+comprueba el status administrativo completo de Quarkus hacia el gateway.
 `src/app/api/auth/resend-verification/route.ts` implementa el reenvío del
 correo mediante `POST /api/auth/resend-verification` del backend.
 Las rutas `src/app/api/auth/qr/*` actúan como proxy del flujo QR y no exponen

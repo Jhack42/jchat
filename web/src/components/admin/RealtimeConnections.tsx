@@ -52,6 +52,12 @@ type GatewayStatus = {
   observedAt: number;
 };
 
+type ConnectionState = "checking" | "connected" | "disconnected";
+
+type JsonFetchResult =
+  | { response: Response; body: unknown }
+  | { error: Error };
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -121,6 +127,24 @@ async function readJson(response: Response): Promise<unknown> {
       throw new Error(`El servidor devolvió una respuesta inválida (HTTP ${response.status}).`);
     }
     throw error;
+  }
+}
+
+async function fetchJson(path: string): Promise<JsonFetchResult> {
+  try {
+    const response = await fetch(path, {
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(8_000),
+    });
+    return { response, body: await readJson(response) };
+  } catch (error) {
+    return {
+      error:
+        error instanceof Error
+          ? error
+          : new Error("No se pudo consultar el servidor."),
+    };
   }
 }
 
@@ -198,9 +222,54 @@ function DetailField({ label, value }: { label: string; value: string }) {
   );
 }
 
+function ConnectionIndicator({
+  label,
+  state,
+  icon: Icon,
+  detail,
+}: {
+  label: string;
+  state: ConnectionState;
+  icon: typeof Server;
+  detail: string;
+}) {
+  const stateLabel =
+    state === "connected"
+      ? "Conectado"
+      : state === "disconnected"
+        ? "Sin conexión"
+        : "Comprobando";
+  const stateClass =
+    state === "connected"
+      ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/30 dark:text-emerald-300"
+      : state === "disconnected"
+        ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/30 dark:text-rose-300"
+        : "border-slate-200 bg-slate-50 text-slate-600 dark:border-[#34434a] dark:bg-[#202c33] dark:text-[#aebac1]";
+
+  return (
+    <div
+      aria-label={`${label}: ${stateLabel}. ${detail}`}
+      className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm ${stateClass}`}
+      role="status"
+      title={detail}
+    >
+      <Icon aria-hidden="true" className="size-4 shrink-0" />
+      <span className="font-medium">{label}</span>
+      <span aria-hidden="true" className="text-xs">
+        {stateLabel}
+      </span>
+    </div>
+  );
+}
+
 export function RealtimeConnections() {
   const [data, setData] = useState<ConnectionsResponse | null>(null);
   const [gateway, setGateway] = useState<GatewayStatus | null>(null);
+  const [backendConnection, setBackendConnection] =
+    useState<ConnectionState>("checking");
+  const [gatewayConnection, setGatewayConnection] =
+    useState<ConnectionState>("checking");
+  const [gatewayError, setGatewayError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -224,43 +293,71 @@ export function RealtimeConnections() {
       loading = true;
       setIsRefreshing(true);
       try {
-        const [connectionsResponse, statusResponse] = await Promise.all([
-          fetch("/api/admin/realtime/connections", {
-            cache: "no-store",
-            credentials: "same-origin",
-            signal: AbortSignal.timeout(8_000),
-          }),
-          fetch("/api/admin/realtime/status", {
-            cache: "no-store",
-            credentials: "same-origin",
-            signal: AbortSignal.timeout(8_000),
-          }),
+        const [backendResult, connectionsResult, statusResult] = await Promise.all([
+          fetchJson("/api/status"),
+          fetchJson("/api/admin/realtime/connections"),
+          fetchJson("/api/admin/realtime/status"),
         ]);
-        const [connectionsBody, statusBody] = await Promise.all([
-          readJson(connectionsResponse),
-          readJson(statusResponse),
-        ]);
+
+        const backendConnected =
+          "response" in backendResult &&
+          backendResult.response.ok &&
+          isRecord(backendResult.body) &&
+          backendResult.body.connected === true;
+        const gatewayConnected =
+          "response" in statusResult &&
+          statusResult.response.ok &&
+          isGatewayStatus(statusResult.body);
+        const nextGatewayError = gatewayConnected
+          ? ""
+          : "error" in statusResult
+            ? statusResult.error.message
+            : messageFrom(
+                statusResult.body,
+                `No se pudo consultar Rust Realtime (HTTP ${statusResult.response.status}).`,
+              );
+        if (active) {
+          setBackendConnection(
+            backendConnected ? "connected" : "disconnected",
+          );
+          setGatewayConnection(
+            gatewayConnected ? "connected" : "disconnected",
+          );
+          setGateway(
+            gatewayConnected && "response" in statusResult &&
+              isGatewayStatus(statusResult.body)
+              ? statusResult.body
+              : null,
+          );
+          setGatewayError(nextGatewayError);
+        }
+
+        if ("error" in statusResult) {
+          throw statusResult.error;
+        }
+        if (!statusResult.response.ok || !gatewayConnected) {
+          throw new Error(nextGatewayError);
+        }
+        if ("error" in connectionsResult) {
+          throw connectionsResult.error;
+        }
         if (
-          !connectionsResponse.ok ||
-          !isConnectionsResponse(connectionsBody) ||
-          !statusResponse.ok ||
-          !isGatewayStatus(statusBody)
+          !connectionsResult.response.ok ||
+          !isConnectionsResponse(connectionsResult.body)
         ) {
           throw new Error(
             messageFrom(
-              !connectionsResponse.ok ? connectionsBody : statusBody,
-              "No se pudo consultar el estado del gateway Rust Realtime.",
+              connectionsResult.body,
+              `No se pudieron consultar las conexiones Realtime (HTTP ${connectionsResult.response.status}).`,
             ),
           );
         }
         if (active) {
-          setData(connectionsBody);
-          setGateway(statusBody);
+          setData(connectionsResult.body);
           setErrorMessage("");
         }
       } catch (error) {
         if (active) {
-          setGateway(null);
           setErrorMessage(
             error instanceof Error
               ? error.message
@@ -364,15 +461,32 @@ export function RealtimeConnections() {
             Conexiones WebSocket activas registradas en el proceso Rust consultado.
           </p>
         </div>
-        <button
-          className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-60 dark:border-[#34434a] dark:bg-[#202c33] dark:text-[#e9edef] dark:hover:bg-[#26343b]"
-          disabled={isRefreshing}
-          onClick={() => setRefreshSignal((value) => value + 1)}
-          type="button"
-        >
-          <RefreshCw aria-hidden="true" className={`size-4 ${isRefreshing ? "animate-spin" : ""}`} />
-          Actualizar
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ConnectionIndicator
+            detail="Comprobación independiente mediante /api/status → Nginx → Quarkus."
+            icon={Server}
+            label="Backend"
+            state={backendConnection}
+          />
+          <ConnectionIndicator
+            detail={
+              gatewayError ||
+              `Consulta administrativa a través de Quarkus → Rust. Instancia ${gateway?.instanceId ?? "no disponible"}.`
+            }
+            icon={Radio}
+            label="Rust"
+            state={gatewayConnection}
+          />
+          <button
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-60 dark:border-[#34434a] dark:bg-[#202c33] dark:text-[#e9edef] dark:hover:bg-[#26343b]"
+            disabled={isRefreshing}
+            onClick={() => setRefreshSignal((value) => value + 1)}
+            type="button"
+          >
+            <RefreshCw aria-hidden="true" className={`size-4 ${isRefreshing ? "animate-spin" : ""}`} />
+            Actualizar
+          </button>
+        </div>
       </div>
 
       {errorMessage && (
