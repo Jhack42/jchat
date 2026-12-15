@@ -227,10 +227,12 @@ export function RealtimeConnections() {
         const [connectionsResponse, statusResponse] = await Promise.all([
           fetch("/api/admin/realtime/connections", {
             cache: "no-store",
+            credentials: "same-origin",
             signal: AbortSignal.timeout(8_000),
           }),
           fetch("/api/admin/realtime/status", {
             cache: "no-store",
+            credentials: "same-origin",
             signal: AbortSignal.timeout(8_000),
           }),
         ]);
@@ -318,7 +320,11 @@ export function RealtimeConnections() {
     try {
       const response = await fetch(
         `/api/admin/realtime/connections/${encodeURIComponent(connectionId)}`,
-        { cache: "no-store", signal: AbortSignal.timeout(8_000) },
+        {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(8_000),
+        },
       );
       const body: unknown = await readJson(response);
       if (
