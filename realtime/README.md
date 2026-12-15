@@ -91,6 +91,22 @@ Rust. Los timestamps son milisegundos Unix. `lastActivityAt` se actualiza al
 recibir frames WebSocket. La IP no se recopila: Rust no confía en headers de
 proxy enviados libremente y actualmente no registra una IP de origen confiable.
 
+En Windows, para evitar que Quarkus y Rust arranquen con secretos distintos,
+puedes iniciar ambos desde la raíz del repositorio con:
+
+```powershell
+.\realtime\scripts\start-local-stack.ps1
+```
+
+El script genera un secreto aleatorio solo en memoria y lo heredan los dos
+procesos; no lo imprime ni lo guarda. Abre una ventana para cada servicio y
+fija la URL local de Rust en Quarkus. Requiere que los puertos 9016 y 9020 estén
+libres, que la clave pública Rust ya exista y que las variables necesarias para
+Quarkus (por ejemplo, las de PostgreSQL) estén configuradas en la sesión que
+ejecuta el script. No inicia NGINX, Next.js ni PostgreSQL. Cierra las instancias
+previas antes de usarlo. Para despliegues o servicios iniciados por separado,
+configura el mismo secreto en el entorno de ambos servicios y reinícialos.
+
 Los JWT nuevos incluyen claims firmados de `user_id`, `username`,
 `identity_ref`, `device_name`, `platform` y `session_id`, además de `sub`
 (identity ID), `device_id` y `jti`. `session_id` es la sesión de autenticación
