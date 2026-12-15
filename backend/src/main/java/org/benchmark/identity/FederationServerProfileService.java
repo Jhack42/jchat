@@ -29,6 +29,9 @@ public class FederationServerProfileService {
     @Inject
     FederationServerProfileImageStore imageStore;
 
+    @Inject
+    RealtimeJwtService realtimeJwt;
+
     public record ProfileSettings(
             String title,
             String description,
@@ -40,7 +43,8 @@ public class FederationServerProfileService {
             String updatedAt,
             String serverId,
             boolean federationEnabled,
-            String signingKeyId) {
+            String signingKeyId,
+            RealtimeJwtService.KeyStatus realtimeKeys) {
     }
 
     public record DescriptorSignature(String algorithm, String keyId, String value) {
@@ -103,7 +107,14 @@ public class FederationServerProfileService {
                 row[6] == null ? null : row[6].toString(),
                 stringValue(row[7]),
                 Boolean.TRUE.equals(row[8]),
-                stringValue(row[9]));
+                stringValue(row[9]),
+                realtimeJwt.keyStatus());
+    }
+
+    @Transactional
+    public ProfileSettings generateRealtimeKeys() {
+        realtimeJwt.generateKeyPair();
+        return getSettings();
     }
 
     @Transactional

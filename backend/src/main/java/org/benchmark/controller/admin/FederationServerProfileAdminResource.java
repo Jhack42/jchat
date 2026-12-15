@@ -17,6 +17,7 @@ import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.identity.FederationServerProfileImageStore;
 import org.benchmark.identity.FederationServerProfileService;
+import org.benchmark.identity.RealtimeJwtService;
 
 import java.util.Map;
 import java.util.Optional;
@@ -88,6 +89,27 @@ public class FederationServerProfileAdminResource {
                     .header("Cache-Control", "no-store")
                     .build();
         } catch (FederationServerProfileService.ProfileException exception) {
+            return authSupport.error(exception.status(), exception.getMessage());
+        } catch (IllegalStateException exception) {
+            return authSupport.error(503, exception.getMessage());
+        }
+    }
+
+    @POST
+    @Path("/realtime-keys")
+    @Blocking
+    public Response generateRealtimeKeys(@Context HttpHeaders headers) {
+        Authorization authorization = authorize(headers);
+        if (authorization.error() != null) return authorization.error();
+        try {
+            return Response.ok(Map.of(
+                            "success", true,
+                            "message", "Claves de Realtime generadas correctamente. "
+                                    + "Es necesario reiniciar Quarkus y Rust.",
+                            "profile", profiles.generateRealtimeKeys()))
+                    .header("Cache-Control", "no-store")
+                    .build();
+        } catch (RealtimeJwtService.KeyGenerationException exception) {
             return authSupport.error(exception.status(), exception.getMessage());
         } catch (IllegalStateException exception) {
             return authSupport.error(503, exception.getMessage());

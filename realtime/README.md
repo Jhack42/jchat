@@ -100,12 +100,20 @@ puedes iniciar ambos desde la raíz del repositorio con:
 
 El script genera un secreto aleatorio solo en memoria y lo heredan los dos
 procesos; no lo imprime ni lo guarda. Abre una ventana para cada servicio y
-fija la URL local de Rust en Quarkus. Requiere que los puertos 9016 y 9020 estén
-libres, que la clave pública Rust ya exista y que las variables necesarias para
-Quarkus (por ejemplo, las de PostgreSQL) estén configuradas en la sesión que
-ejecuta el script. No inicia NGINX, Next.js ni PostgreSQL. Cierra las instancias
-previas antes de usarlo. Para despliegues o servicios iniciados por separado,
-configura el mismo secreto en el entorno de ambos servicios y reinícialos.
+fija la URL local de Rust en Quarkus. También pasa las rutas de la clave pública
+y privada al mismo par RSA que usan ambos servicios. Requiere que los puertos
+9016 y 9020 estén libres, que el par RSA ya exista y que las variables necesarias
+para Quarkus (por ejemplo, las de PostgreSQL) estén configuradas en la sesión
+que ejecuta el script. No inicia NGINX, Next.js ni PostgreSQL. Cierra las
+instancias previas antes de usarlo. Para despliegues o servicios iniciados por
+separado, configura el mismo par RSA y secreto en el entorno de ambos servicios
+y reinícialos.
+
+También puedes generar el par inicial desde **Perfil del servidor** en la web.
+Quarkus escribe la privada fuera del repositorio y la pública en
+`realtime/keys/realtime-public.pem` cuando se ejecuta en desarrollo. La
+generación solo se permite una vez; después debes reiniciar Quarkus y Rust para
+cargar el nuevo par.
 
 Los JWT nuevos incluyen claims firmados de `user_id`, `username`,
 `identity_ref`, `device_name`, `platform` y `session_id`, además de `sub`

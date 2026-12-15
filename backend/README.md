@@ -72,10 +72,17 @@ services. `REALTIME_ADMIN_BASE_URL` is configured in Quarkus and defaults to
 
 For local Windows development, run `.\realtime\scripts\start-local-stack.ps1`
 from the repository root to generate a temporary shared token and start both
-services. It requires the Rust public key and the usual Quarkus environment
-variables to be configured. For separate service launches and deployment
-instructions, see [`realtime/README.md`](../realtime/README.md). This token is
-server-to-server configuration; it does not belong in `web/.env` or NGINX.
+services. It requires the matching Rust public/private key pair and the usual
+Quarkus environment variables to be configured, and passes both key paths to
+Quarkus and Rust. For separate service launches and deployment instructions,
+see [`realtime/README.md`](../realtime/README.md). This token is server-to-server
+configuration; it does not belong in `web/.env` or NGINX.
+
+Administrators can generate the initial Realtime RSA pair from **Perfil del
+servidor**. The private key remains on the backend filesystem and the public key
+is written to the default Rust key location for local development. The operation
+is one-time: the UI disables further generation when a pair already exists.
+After generation, restart Quarkus and Rust before using Realtime.
 
 After applying `backend/doc/migracion_configuracion_smtp.sql`, configure the
 shared configuration encryption key. In development mode, if `SMTP_CONFIG_ENCRYPTION_KEY` is

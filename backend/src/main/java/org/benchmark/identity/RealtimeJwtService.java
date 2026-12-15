@@ -8,8 +8,15 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
@@ -27,6 +34,7 @@ import java.util.UUID;
 @ApplicationScoped
 public class RealtimeJwtService {
     private static final long TOKEN_TTL_SECONDS = 300;
+    private static final int RSA_KEY_BITS = 3072;
     private static final String AUDIENCE = "jchat-realtime";
     private static final String UNCONFIGURED_KEY_PATH = "__not_configured__";
 
@@ -48,6 +56,26 @@ public class RealtimeJwtService {
     private PrivateKey privateKey;
     private RSAPublicKey publicKey;
 
+    public record KeyStatus(
+            boolean configured,
+            boolean generated,
+            boolean restartRequired,
+            String keyId) {
+    }
+
+    public static final class KeyGenerationException extends RuntimeException {
+        private final int status;
+
+        public KeyGenerationException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+
+        public int status() {
+            return status;
+        }
+    }
+
     @PostConstruct
     void loadKeys() {
         boolean hasPrivateKeyPath = isConfiguredKeyPath(privateKeyPath);
@@ -58,10 +86,14 @@ public class RealtimeJwtService {
         if (hasPrivateKeyPath != hasPublicKeyPath) {
             throw new IllegalStateException("Configure both REALTIME_JWT_PRIVATE_KEY_PATH and REALTIME_JWT_PUBLIC_KEY_PATH");
         }
+        loadKeyPair(new KeyPaths(Path.of(privateKeyPath), Path.of(publicKeyPath)));
+    }
+
+    private void loadKeyPair(KeyPaths paths) {
         try {
             KeyFactory factory = KeyFactory.getInstance("RSA");
-            privateKey = factory.generatePrivate(new PKCS8EncodedKeySpec(readPem(privateKeyPath, "PRIVATE KEY")));
-            publicKey = (RSAPublicKey) factory.generatePublic(new X509EncodedKeySpec(readPem(publicKeyPath, "PUBLIC KEY")));
+            privateKey = factory.generatePrivate(new PKCS8EncodedKeySpec(readPem(paths.privateKey(), "PRIVATE KEY")));
+            publicKey = (RSAPublicKey) factory.generatePublic(new X509EncodedKeySpec(readPem(paths.publicKey(), "PUBLIC KEY")));
             if (publicKey.getModulus().bitLength() < 2048) {
                 throw new IllegalStateException("Realtime JWT RSA key must be at least 2048 bits");
             }
@@ -74,6 +106,123 @@ public class RealtimeJwtService {
         } catch (Exception e) {
             throw new IllegalStateException("Could not load the configured realtime JWT RSA key pair", e);
         }
+    }
+
+    public KeyStatus keyStatus() {
+        boolean configured = isConfigured();
+        KeyPaths paths = keyPaths();
+        boolean generated = Files.isRegularFile(paths.privateKey(), LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(paths.publicKey(), LinkOption.NOFOLLOW_LINKS);
+        return new KeyStatus(configured, generated, generated && !configured, keyId);
+    }
+
+    public synchronized KeyStatus generateKeyPair() {
+        if (isConfigured()) {
+            throw new KeyGenerationException(409, "Las claves de Realtime ya están configuradas.");
+        }
+
+        KeyPaths paths = keyPaths();
+        if (Files.exists(paths.privateKey(), LinkOption.NOFOLLOW_LINKS)
+                || Files.exists(paths.publicKey(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new KeyGenerationException(
+                    409,
+                    "Ya existe al menos una clave de Realtime. No se sobrescribirá ningún archivo.");
+        }
+
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(RSA_KEY_BITS);
+            KeyPair keyPair = generator.generateKeyPair();
+            Path parent = paths.privateKey().getParent();
+            if (parent == null || paths.publicKey().getParent() == null) {
+                throw new KeyGenerationException(503, "Las rutas de claves de Realtime deben incluir una carpeta.");
+            }
+            Files.createDirectories(parent);
+            Files.createDirectories(paths.publicKey().getParent());
+
+            Path stagedPrivate = Files.createTempFile(parent, ".jchat-realtime-private-", ".tmp");
+            Path stagedPublic = Files.createTempFile(paths.publicKey().getParent(), ".jchat-realtime-public-", ".tmp");
+            boolean privateInstalled = false;
+            boolean publicInstalled = false;
+            try {
+                writePrivatePem(stagedPrivate, keyPair.getPrivate().getEncoded());
+                writePublicPem(stagedPublic, keyPair.getPublic().getEncoded());
+                Files.move(stagedPrivate, paths.privateKey(), StandardCopyOption.ATOMIC_MOVE);
+                privateInstalled = true;
+                Files.move(stagedPublic, paths.publicKey(), StandardCopyOption.ATOMIC_MOVE);
+                publicInstalled = true;
+            } catch (Exception exception) {
+                if (privateInstalled) Files.deleteIfExists(paths.privateKey());
+                if (publicInstalled) Files.deleteIfExists(paths.publicKey());
+                throw exception;
+            } finally {
+                Files.deleteIfExists(stagedPrivate);
+                Files.deleteIfExists(stagedPublic);
+            }
+            return keyStatus();
+        } catch (KeyGenerationException exception) {
+            throw exception;
+        } catch (Exception exception) {
+            throw new KeyGenerationException(503, "No se pudieron generar las claves RSA de Realtime.");
+        }
+    }
+
+    private KeyPaths keyPaths() {
+        boolean hasPrivateKeyPath = isConfiguredKeyPath(privateKeyPath);
+        boolean hasPublicKeyPath = isConfiguredKeyPath(publicKeyPath);
+        if (hasPrivateKeyPath != hasPublicKeyPath) {
+            throw new KeyGenerationException(
+                    503,
+                    "Configura ambas rutas REALTIME_JWT_PRIVATE_KEY_PATH y REALTIME_JWT_PUBLIC_KEY_PATH.");
+        }
+        if (hasPrivateKeyPath) {
+            return new KeyPaths(Path.of(privateKeyPath).toAbsolutePath().normalize(),
+                    Path.of(publicKeyPath).toAbsolutePath().normalize());
+        }
+        return defaultKeyPaths();
+    }
+
+    private static KeyPaths defaultKeyPaths() {
+        String userHome = System.getProperty("user.home");
+        if (userHome == null || userHome.isBlank()) {
+            throw new KeyGenerationException(503, "No se pudo determinar la carpeta de claves de Realtime.");
+        }
+        Path privateKey = Path.of(userHome, ".jchat", "realtime-private.pem");
+        Path publicKey = defaultPublicKeyPath();
+        return new KeyPaths(privateKey.toAbsolutePath().normalize(), publicKey.toAbsolutePath().normalize());
+    }
+
+    private static Path defaultPublicKeyPath() {
+        Path workingDirectory = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        Path directoryName = workingDirectory.getFileName();
+        if (directoryName != null && "backend".equalsIgnoreCase(directoryName.toString())) {
+            return workingDirectory.resolve("../realtime/keys/realtime-public.pem").normalize();
+        }
+        if (directoryName != null && "realtime".equalsIgnoreCase(directoryName.toString())) {
+            return workingDirectory.resolve("keys/realtime-public.pem").normalize();
+        }
+        return workingDirectory.resolve("realtime/keys/realtime-public.pem").normalize();
+    }
+
+    private static void writePrivatePem(Path path, byte[] encoded) throws Exception {
+        Files.writeString(path, pem("PRIVATE KEY", encoded), StandardCharsets.UTF_8,
+                StandardOpenOption.TRUNCATE_EXISTING);
+        try {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows does not expose POSIX permissions.
+        }
+    }
+
+    private static void writePublicPem(Path path, byte[] encoded) throws Exception {
+        Files.writeString(path, pem("PUBLIC KEY", encoded), StandardCharsets.UTF_8,
+                StandardOpenOption.TRUNCATE_EXISTING);
+    }
+
+    private static String pem(String label, byte[] encoded) {
+        return "-----BEGIN " + label + "-----\n"
+                + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(encoded)
+                + "\n-----END " + label + "-----\n";
     }
 
     private static boolean isConfiguredKeyPath(String path) {
@@ -214,8 +363,8 @@ public class RealtimeJwtService {
                 .encodeToString(java.util.Arrays.copyOfRange(bytes, start, bytes.length));
     }
 
-    private static byte[] readPem(String path, String label) throws Exception {
-        String pem = Files.readString(Path.of(path));
+    private static byte[] readPem(Path path, String label) throws Exception {
+        String pem = Files.readString(path);
         String begin = "-----BEGIN " + label + "-----";
         String end = "-----END " + label + "-----";
         if (!pem.contains(begin) || !pem.contains(end)) {
@@ -224,5 +373,8 @@ public class RealtimeJwtService {
         String encoded = pem.substring(pem.indexOf(begin) + begin.length(), pem.indexOf(end))
                 .replaceAll("\\s", "");
         return Base64.getDecoder().decode(encoded);
+    }
+
+    private record KeyPaths(Path privateKey, Path publicKey) {
     }
 }

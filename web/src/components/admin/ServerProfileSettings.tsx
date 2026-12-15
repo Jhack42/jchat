@@ -22,6 +22,12 @@ type ServerProfile = {
   serverId: string;
   federationEnabled: boolean;
   signingKeyId: string | null;
+  realtimeKeys: {
+    configured: boolean;
+    generated: boolean;
+    restartRequired: boolean;
+    keyId: string;
+  };
   title: string | null;
   description: string | null;
   imageUrl: string | null;
@@ -36,6 +42,12 @@ const emptyProfile: ServerProfile = {
   serverId: "",
   federationEnabled: false,
   signingKeyId: null,
+  realtimeKeys: {
+    configured: false,
+    generated: false,
+    restartRequired: false,
+    keyId: "",
+  },
   title: "",
   description: "",
   imageUrl: "",
@@ -56,6 +68,11 @@ function isServerProfile(value: unknown): value is ServerProfile {
     typeof value.serverId === "string" &&
     typeof value.federationEnabled === "boolean" &&
     (typeof value.signingKeyId === "string" || value.signingKeyId === null) &&
+    isRecord(value.realtimeKeys) &&
+    typeof value.realtimeKeys.configured === "boolean" &&
+    typeof value.realtimeKeys.generated === "boolean" &&
+    typeof value.realtimeKeys.restartRequired === "boolean" &&
+    typeof value.realtimeKeys.keyId === "string" &&
     (typeof value.title === "string" || value.title === null) &&
     (typeof value.description === "string" || value.description === null) &&
     (typeof value.imageUrl === "string" || value.imageUrl === null) &&
@@ -100,6 +117,7 @@ export function ServerProfileSettings() {
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [isSettingUpIdentity, setIsSettingUpIdentity] = useState(false);
+  const [isGeneratingRealtimeKeys, setIsGeneratingRealtimeKeys] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
   useEffect(() => {
@@ -193,6 +211,33 @@ export function ServerProfileSettings() {
       sileo.error({ title: "No se pudo configurar la firma", description: message });
     } finally {
       setIsSettingUpIdentity(false);
+    }
+  }
+
+  async function generateRealtimeKeys() {
+    setIsGeneratingRealtimeKeys(true);
+    setErrorMessage("");
+    try {
+      const response = await fetch("/api/admin/federation/profile/realtime-keys", {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+      });
+      const result = await readBackendResponse(response);
+      if (!response.ok || !isRecord(result.body) || result.body.success !== true ||
+          !isServerProfile(result.body.profile)) {
+        throw new Error(responseMessage(result, response));
+      }
+      setProfile(result.body.profile);
+      sileo.success({
+        title: "Claves de Realtime generadas",
+        description: "Es necesario reiniciar Quarkus y Rust para activarlas.",
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setErrorMessage(message);
+      sileo.error({ title: "No se pudieron generar las claves", description: message });
+    } finally {
+      setIsGeneratingRealtimeKeys(false);
     }
   }
 
@@ -329,6 +374,48 @@ export function ServerProfileSettings() {
                     : profile.signingKeyId
                       ? "Verificar firma y habilitar federación"
                       : "Generar firma y habilitar federación"}
+              </button>
+            </section>
+            <section className="space-y-4 rounded-2xl border border-amber-200 bg-amber-50/60 p-5 dark:border-amber-900/50 dark:bg-amber-950/20">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-[#e9edef]">
+                  Claves RSA de Realtime
+                </h2>
+                <p className="mt-1 text-sm leading-5 text-slate-600 dark:text-[#aebac1]">
+                  Estas claves permiten a Quarkus emitir tokens para el gateway Rust.
+                  La clave privada nunca se envía al navegador.
+                </p>
+              </div>
+              {profile.realtimeKeys.restartRequired && (
+                <p className="rounded-xl border border-amber-300 bg-white/70 px-4 py-3 text-sm font-medium text-amber-900 dark:border-amber-800 dark:bg-[#202c33] dark:text-amber-200">
+                  Claves generadas correctamente. Es necesario reiniciar Quarkus y Rust
+                  para activarlas.
+                </p>
+              )}
+              {profile.realtimeKeys.configured && (
+                <p className="text-xs text-slate-600 dark:text-[#aebac1]">
+                  Estado: claves activas. Identificador: {profile.realtimeKeys.keyId}
+                </p>
+              )}
+              <button
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-amber-700 px-5 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
+                disabled={
+                  isGeneratingRealtimeKeys ||
+                  isSaving ||
+                  isUploadingImage ||
+                  profile.realtimeKeys.generated
+                }
+                onClick={() => void generateRealtimeKeys()}
+                type="button"
+              >
+                {isGeneratingRealtimeKeys ? (
+                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                ) : (
+                  <ShieldCheck aria-hidden="true" className="size-4" />
+                )}
+                {profile.realtimeKeys.generated
+                  ? "Claves ya generadas"
+                  : "Generar claves de Realtime"}
               </button>
             </section>
             <div className="grid gap-5">

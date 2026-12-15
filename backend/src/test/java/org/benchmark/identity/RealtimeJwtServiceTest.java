@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RealtimeJwtServiceTest {
     @TempDir
@@ -41,6 +42,47 @@ class RealtimeJwtServiceTest {
         service.publicKeyPath = "__not_configured__";
 
         assertThrows(IllegalStateException.class, service::loadKeys);
+    }
+
+    @Test
+    void generatesOneKeyPairAndRequiresRestartBeforeItIsActive() {
+        RealtimeJwtService service = new RealtimeJwtService();
+        service.privateKeyPath = temporaryDirectory.resolve("private.pem").toString();
+        service.publicKeyPath = temporaryDirectory.resolve("public.pem").toString();
+        service.keyId = "test-key";
+
+        RealtimeJwtService.KeyStatus generated = service.generateKeyPair();
+
+        assertTrue(generated.generated());
+        assertFalse(generated.configured());
+        assertTrue(generated.restartRequired());
+        assertEquals("test-key", generated.keyId());
+        assertTrue(Files.isRegularFile(temporaryDirectory.resolve("private.pem")));
+        assertTrue(Files.isRegularFile(temporaryDirectory.resolve("public.pem")));
+
+        RealtimeJwtService.KeyGenerationException duplicate = assertThrows(
+                RealtimeJwtService.KeyGenerationException.class,
+                service::generateKeyPair);
+        assertEquals(409, duplicate.status());
+    }
+
+    @Test
+    void loadsGeneratedKeyPairAfterRestart() throws Exception {
+        RealtimeJwtService service = new RealtimeJwtService();
+        service.privateKeyPath = temporaryDirectory.resolve("private.pem").toString();
+        service.publicKeyPath = temporaryDirectory.resolve("public.pem").toString();
+        service.keyId = "test-key";
+        service.generateKeyPair();
+
+        RealtimeJwtService restarted = new RealtimeJwtService();
+        restarted.objectMapper = new ObjectMapper();
+        restarted.privateKeyPath = service.privateKeyPath;
+        restarted.publicKeyPath = service.publicKeyPath;
+        restarted.keyId = "test-key";
+        restarted.loadKeys();
+
+        assertTrue(restarted.isConfigured());
+        assertFalse(restarted.keyStatus().restartRequired());
     }
 
     @Test
