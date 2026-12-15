@@ -568,6 +568,7 @@ fn handle_client_event(
                                 recipient_identity_id,
                                 recipient_device_id,
                                 message_id,
+                                conversation_id.clone(),
                             );
                         }
 
@@ -736,6 +737,7 @@ fn notify_pending(
     recipient_identity_id: Uuid,
     recipient_device_id: Uuid,
     message_id: Uuid,
+    conversation_id: Option<String>,
 ) {
     let Some(token) = state.settings.admin_token.clone() else {
         return;
@@ -750,7 +752,8 @@ fn notify_pending(
             .json(&serde_json::json!({
                 "identityId": recipient_identity_id,
                 "deviceId": recipient_device_id,
-                "messageId": message_id
+                "messageId": message_id,
+                "conversationId": conversation_id
             }))
             .send()
             .await;

@@ -42,6 +42,10 @@ Si el usuario fuerza la detención de la aplicación o restringe su actividad en
 segundo plano, Android puede impedir que el servicio FCM y WorkManager ejecuten
 la recuperación. JChat no promete entrega inmediata en esos casos; al abrir la
 app, el WebSocket vuelve a sincronizar los mensajes pendientes disponibles.
+La entrega en segundo plano usa mensajes FCM exclusivos de datos para que
+Firebase invoque el servicio de recepción; la notificación se crea en Android
+antes de iniciar WorkManager y no incluye texto ni contenido E2EE. Al tocarla,
+la app puede abrir el identificador de conversación incluido por el gateway.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
 mantiene conexiones simultáneas a todas ellas**.

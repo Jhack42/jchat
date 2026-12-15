@@ -6,6 +6,8 @@ import android.os.Bundle
 import com.example.jchat.data.local.SqlCipherChatStore
 
 class JChatApplication : Application() {
+    private var startedActivities = 0
+
     lateinit var localChatStore: SqlCipherChatStore
         private set
 
@@ -18,11 +20,13 @@ class JChatApplication : Application() {
         localChatStore = SqlCipherChatStore(this).also { it.open() }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
-                isForeground = true
+                startedActivities++
+                isForeground = startedActivities > 0
             }
 
             override fun onActivityStopped(activity: Activity) {
-                isForeground = false
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+                isForeground = startedActivities > 0
             }
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

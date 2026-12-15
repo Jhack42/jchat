@@ -23,4 +23,9 @@ class MainActivity : ComponentActivity() {
             JChatTheme(darkTheme = dark ?: isSystemInDarkTheme(), dynamicColor = dynamic) { JChatApp(state) }
         }
     }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
 }

@@ -7,6 +7,7 @@ import com.google.firebase.messaging.FirebaseMessaging;
 import com.google.firebase.messaging.FirebaseMessagingException;
 import com.google.firebase.messaging.Message;
 import com.google.firebase.messaging.MessagingErrorCode;
+import com.google.firebase.messaging.AndroidConfig;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -33,13 +34,17 @@ public class FirebasePushSender {
     @ConfigProperty(name = "push.firebase.credentials-path")
     Optional<String> credentialsPath;
 
-    public void sendPending(UUID identityId, UUID deviceId, UUID messageId) {
+    public void sendPending(UUID identityId, UUID deviceId, UUID messageId, String conversationId) {
+        LOG.infof(
+                "PUSH_EVENT_RECEIVED_BY_QUARKUS identity_id=%s device_id=%s message_id=%s",
+                identityId, deviceId, messageId);
         FirebaseMessaging messaging = messaging();
         if (messaging == null) {
             LOG.warn("FCM está deshabilitado: no se enviará una notificación.");
             return;
         }
         List<PushEndpoint> activeEndpoints = endpoints.activeFor(identityId, deviceId);
+        LOG.infof("FCM_SEND_STARTED endpoint_count=%d message_id=%s", activeEndpoints.size(), messageId);
         for (PushEndpoint endpoint : activeEndpoints) {
             String token;
             try {
@@ -49,23 +54,31 @@ public class FirebasePushSender {
                 LOG.warn("Se revocó un endpoint FCM cuyo token no pudo descifrarse.");
                 continue;
             }
-            Message message = Message.builder()
+            Message.Builder builder = Message.builder()
                     .setToken(token)
+                    .setAndroidConfig(AndroidConfig.builder()
+                            .setPriority(AndroidConfig.Priority.HIGH)
+                            .setTtl(java.time.Duration.ofHours(24).toMillis())
+                            .build())
                     .putData("kind", "message_pending")
                     .putData("message_id", messageId.toString())
                     .putData("recipient_identity_id", identityId.toString())
-                    .putData("recipient_device_id", deviceId.toString())
-                    .build();
+                    .putData("recipient_device_id", deviceId.toString());
+            if (conversationId != null && !conversationId.isBlank()) {
+                builder.putData("conversation_id", conversationId);
+            }
             try {
-                messaging.send(message);
+                messaging.send(builder.build());
+                LOG.infof("FCM_SEND_ACCEPTED message_id=%s", messageId);
             } catch (FirebaseMessagingException exception) {
                 MessagingErrorCode code = exception.getMessagingErrorCode();
                 if (code == MessagingErrorCode.UNREGISTERED
                         || code == MessagingErrorCode.INVALID_ARGUMENT) {
                     endpoints.revokeInvalid(endpoint);
+                    LOG.warn("FCM_TOKEN_INVALID endpoint revoked");
                 }
                 LOG.warnf(
-                        "No se pudo enviar la notificación FCM; code=%s",
+                        "FCM_SEND_FAILED code=%s",
                         code == null ? "unknown" : code.name());
             }
         }

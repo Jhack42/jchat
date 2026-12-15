@@ -49,11 +49,16 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
-        if (message.data["kind"] != "message_pending") return
-        scheduleRecovery()
+        val kind = message.data["kind"]
+        if (kind != "message_pending") return
+        val messageId = message.data["message_id"]
+        val conversationId = message.data["conversation_id"]
+        Log.i(TAG, "ANDROID_FCM_RECEIVED message_id_present=${!messageId.isNullOrBlank()}")
         if (!(applicationContext as JChatApplication).isForeground) {
-            showNotification(message.data["message_id"])
+            showNotification(messageId, conversationId)
         }
+        Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
+        scheduleRecovery()
     }
 
     private fun scheduleRecovery() {
@@ -71,7 +76,7 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
         )
     }
 
-    private fun showNotification(messageId: String?) {
+    private fun showNotification(messageId: String?, conversationId: String?) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && ContextCompat.checkSelfPermission(
                 this,
@@ -83,6 +88,8 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
         createChannel()
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_CONVERSATION_ID, conversationId)
+            putExtra(EXTRA_MESSAGE_ID, messageId)
         }
         val pendingIntent = PendingIntent.getActivity(
             this,
@@ -102,6 +109,7 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
             messageId?.hashCode() ?: NOTIFICATION_ID,
             notification
         )
+        Log.i(TAG, "ANDROID_NOTIFICATION_SHOWN")
     }
 
     private fun createChannel() {
@@ -123,5 +131,7 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
         const val CHANNEL_ID = "jchat_messages"
         const val RECOVERY_WORK_NAME = "jchat-realtime-recovery"
         const val NOTIFICATION_ID = 7301
+        const val EXTRA_CONVERSATION_ID = "jchat.extra.conversation_id"
+        const val EXTRA_MESSAGE_ID = "jchat.extra.message_id"
     }
 }

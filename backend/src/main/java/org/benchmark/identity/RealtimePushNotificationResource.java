@@ -39,7 +39,11 @@ public class RealtimePushNotificationResource {
             return Response.status(400).entity("{\"error\":\"invalid_request\"}")
                     .type(MediaType.APPLICATION_JSON).build();
         }
-        sender.sendPending(request.identityId(), request.deviceId(), request.messageId());
+        sender.sendPending(
+                request.identityId(),
+                request.deviceId(),
+                request.messageId(),
+                request.conversationId());
         return Response.accepted().build();
     }
 
@@ -64,6 +68,10 @@ public class RealtimePushNotificationResource {
         return mismatch == 0;
     }
 
-    public record PendingRequest(UUID identityId, UUID deviceId, UUID messageId) {
+    public record PendingRequest(
+            UUID identityId,
+            UUID deviceId,
+            UUID messageId,
+            String conversationId) {
     }
 }

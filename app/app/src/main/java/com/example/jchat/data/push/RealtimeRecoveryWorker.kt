@@ -18,6 +18,7 @@ class RealtimeRecoveryWorker(
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
         val appContext = applicationContext
         val serverStore = ServerConfigStore(appContext)
         val tokenStore = SecureTokenStore(appContext)
@@ -36,7 +37,12 @@ class RealtimeRecoveryWorker(
                     receiveDelivery(store, account.id, event, client)
                 }
             }
-            if (recovered) Result.success() else Result.retry()
+            if (recovered) {
+                Log.i(TAG, "ANDROID_MESSAGE_SYNC_COMPLETED")
+                Result.success()
+            } else {
+                Result.retry()
+            }
         } catch (exception: Exception) {
             Log.w(TAG, "No se pudo recuperar mensajes pendientes.", exception)
             Result.retry()
@@ -75,11 +81,13 @@ class RealtimeRecoveryWorker(
             acceptedAt = event.acceptedAt,
             deliveredAt = now
         )
+        Log.i(TAG, "ANDROID_MESSAGE_STORED message_id_present=true")
         client.acknowledge(
             event.messageId,
             event.senderIdentityId,
             event.senderDeviceId
         )
+        Log.i(TAG, "ANDROID_MESSAGE_ACKNOWLEDGED")
     }
 
     private companion object {

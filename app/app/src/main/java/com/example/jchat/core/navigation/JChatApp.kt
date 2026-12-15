@@ -2,6 +2,7 @@ package com.example.jchat.core.navigation
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -536,6 +537,16 @@ private fun AuthenticatedJChatApp(
     onConnectServer: (String, (Boolean) -> Unit) -> Unit
 ) {
     val navController = rememberNavController()
+    val activity = LocalContext.current as? Activity
+    LaunchedEffect(navController) {
+        val conversationId = activity?.intent?.getStringExtra(
+            "jchat.extra.conversation_id"
+        )
+        if (!conversationId.isNullOrBlank()) {
+            activity.intent.removeExtra("jchat.extra.conversation_id")
+            navController.navigate("conversation/$conversationId")
+        }
+    }
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
