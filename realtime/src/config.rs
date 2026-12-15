@@ -10,6 +10,29 @@ use thiserror::Error;
 
 pub const MINIMUM_RSA_BITS: usize = 2048;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MessagePersistenceMode {
+    None,
+    Ram,
+}
+
+impl MessagePersistenceMode {
+    fn from_env() -> Result<Self, SettingsError> {
+        match env::var("REALTIME_MESSAGE_PERSISTENCE_MODE")
+            .unwrap_or_else(|_| "NONE".to_owned())
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "NONE" => Ok(Self::None),
+            "RAM" => Ok(Self::Ram),
+            "POSTGRESQL" => Err(SettingsError::Invalid(
+                "REALTIME_MESSAGE_PERSISTENCE_MODE: POSTGRESQL is not implemented",
+            )),
+            _ => Err(SettingsError::Invalid("REALTIME_MESSAGE_PERSISTENCE_MODE")),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub bind_address: String,
@@ -23,6 +46,12 @@ pub struct Settings {
     pub outbound_queue_capacity: usize,
     pub heartbeat_seconds: u64,
     pub heartbeat_timeout_seconds: u64,
+    pub message_persistence_mode: MessagePersistenceMode,
+    pub ram_message_ttl_seconds: u64,
+    pub ram_max_messages_per_recipient: usize,
+    pub ram_max_bytes_per_recipient: usize,
+    pub ram_max_bytes_global: usize,
+    pub ram_cleanup_interval_seconds: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -62,12 +91,30 @@ impl Settings {
             outbound_queue_capacity: number("REALTIME_OUTBOUND_QUEUE_CAPACITY", 128)?,
             heartbeat_seconds: number("REALTIME_HEARTBEAT_SECONDS", 20)?,
             heartbeat_timeout_seconds: number("REALTIME_HEARTBEAT_TIMEOUT_SECONDS", 60)?,
+            message_persistence_mode: MessagePersistenceMode::from_env()?,
+            ram_message_ttl_seconds: number("REALTIME_RAM_MESSAGE_TTL_SECONDS", 86_400)?,
+            ram_max_messages_per_recipient: number(
+                "REALTIME_RAM_MAX_MESSAGES_PER_RECIPIENT",
+                1_000,
+            )?,
+            ram_max_bytes_per_recipient: number(
+                "REALTIME_RAM_MAX_BYTES_PER_RECIPIENT",
+                16 * 1024 * 1024,
+            )?,
+            ram_max_bytes_global: number("REALTIME_RAM_MAX_BYTES_GLOBAL", 128 * 1024 * 1024)?,
+            ram_cleanup_interval_seconds: number("REALTIME_RAM_CLEANUP_INTERVAL_SECONDS", 60)?,
         };
         if settings.max_connections_per_device == 0
             || settings.max_message_bytes == 0
             || settings.outbound_queue_capacity == 0
             || settings.heartbeat_seconds == 0
             || settings.heartbeat_timeout_seconds <= settings.heartbeat_seconds
+            || settings.ram_message_ttl_seconds == 0
+            || settings.ram_max_messages_per_recipient == 0
+            || settings.ram_max_bytes_per_recipient == 0
+            || settings.ram_max_bytes_global == 0
+            || settings.ram_cleanup_interval_seconds == 0
+            || settings.ram_max_bytes_per_recipient > settings.ram_max_bytes_global
         {
             return Err(SettingsError::Invalid("REALTIME_* limits"));
         }

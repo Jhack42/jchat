@@ -101,6 +101,15 @@ data class RealtimeRoute(
     val deviceName: String
 )
 
+data class RealtimeMessagePolicy(
+    val mode: String,
+    val messageTtlSeconds: Long,
+    val maxMessagesPerRecipient: Int,
+    val maxBytesPerRecipient: Int,
+    val maxBytesGlobal: Int,
+    val cleanupIntervalSeconds: Long
+)
+
 data class RemoteRecoveryKeyStatus(
     val configured: Boolean,
     val status: String,
@@ -423,6 +432,30 @@ object JChatApi {
                 deviceId = response.getString("deviceId"),
                 deviceName = response.optString("deviceName")
             )
+    }
+
+    suspend fun realtimeMessagePolicy(
+        serverUrl: String,
+        token: String
+    ): RealtimeMessagePolicy {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/realtime/message-policy",
+            method = "GET",
+            token = token
+        )
+        val mode = response.getString("mode")
+        require(mode == "NONE" || mode == "RAM") {
+            "El servidor devolvió una modalidad de persistencia no compatible."
+        }
+        return RealtimeMessagePolicy(
+            mode = mode,
+            messageTtlSeconds = response.getLong("messageTtlSeconds"),
+            maxMessagesPerRecipient = response.getInt("maxMessagesPerRecipient"),
+            maxBytesPerRecipient = response.getInt("maxBytesPerRecipient"),
+            maxBytesGlobal = response.getInt("maxBytesGlobal"),
+            cleanupIntervalSeconds = response.getLong("cleanupIntervalSeconds")
+        )
     }
 
     suspend fun bootstrapIdentity(

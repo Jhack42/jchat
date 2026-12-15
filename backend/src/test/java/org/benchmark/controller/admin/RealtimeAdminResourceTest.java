@@ -25,7 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RealtimeAdminResourceTest {
     private static final String VALID_TOKEN = "a".repeat(32);
     private static final String STATUS_JSON = """
-            {"status":"ready","instanceId":"%s","activeConnections":0,"observedAt":1000}
+            {"status":"ready","instanceId":"%s","activeConnections":0,"observedAt":1000,
+             "persistenceMode":"NONE","pendingMessages":0,"pendingBytes":0,"queues":0,
+             "expiredMessages":0,"capacityRejections":0}
             """.formatted(UUID.randomUUID());
 
     @Test

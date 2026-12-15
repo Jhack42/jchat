@@ -177,6 +177,62 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun preservesOriginalTimeAndDeduplicatesByMessageId() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val conversationId = "conversation-$suffix"
+        val messageId = "message-$suffix"
+        val originalCreatedAt = 1_700_000_000_000L
+
+        store.open()
+        store.saveServer(serverOrigin, null, null)
+        store.saveConversation(conversationId, serverOrigin, "DIRECT", "Contact-$suffix")
+        assertEquals(1L, store.nextMessageSequence(conversationId, "device-$suffix"))
+        assertEquals(2L, store.nextMessageSequence(conversationId, "device-$suffix"))
+        assertTrue(
+            store.saveMessage(
+                messageId = messageId,
+                conversationId = conversationId,
+                senderIdentityRef = "identity-$suffix",
+                senderDeviceId = "device-$suffix",
+                createdAt = originalCreatedAt,
+                plaintext = "message-$suffix",
+                encryptedEnvelope = byteArrayOf(1, 2, 3),
+                deliveryState = "DELIVERED",
+                isMine = false,
+                clientCreatedAt = originalCreatedAt,
+                senderSequence = 2L,
+                acceptedAt = originalCreatedAt + 100L,
+                deliveredAt = originalCreatedAt + 1_200L
+            )
+        )
+        assertFalse(
+            store.saveMessage(
+                messageId = messageId,
+                conversationId = conversationId,
+                senderIdentityRef = "identity-$suffix",
+                senderDeviceId = "device-$suffix",
+                createdAt = originalCreatedAt + 2_000L,
+                plaintext = "duplicate-$suffix",
+                encryptedEnvelope = byteArrayOf(4, 5, 6),
+                deliveryState = "DELIVERED",
+                isMine = false,
+                clientCreatedAt = originalCreatedAt + 2_000L,
+                senderSequence = 2L
+            )
+        )
+
+        val message = store.messages(conversationId).single()
+        assertEquals(originalCreatedAt, message.clientCreatedAt)
+        assertEquals(2L, message.senderSequence)
+        assertEquals(originalCreatedAt + 1_200L, message.deliveredAt)
+        assertEquals("message-$suffix", message.plaintext)
+        store.close()
+    }
+
+    @Test
     fun persistsIdentityAndDeviceSeedsOnlyInsideSqlCipher() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val serverOrigin = "https://${UUID.randomUUID()}.invalid"

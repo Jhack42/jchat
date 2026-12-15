@@ -222,7 +222,13 @@ public class RealtimeAdminResource {
                 && "ready".equals(status.status())
                 && status.instanceId() != null
                 && status.activeConnections() >= 0
-                && status.observedAt() > 0;
+                && status.observedAt() > 0
+                && Set.of("NONE", "RAM").contains(status.persistenceMode())
+                && status.pendingMessages() >= 0
+                && status.pendingBytes() >= 0
+                && status.queues() >= 0
+                && status.expiredMessages() >= 0
+                && status.capacityRejections() >= 0;
     }
 
     static boolean isValidConnections(RustConnections response) {
@@ -332,7 +338,17 @@ public class RealtimeAdminResource {
         boolean isValid(T value);
     }
 
-    public record RustStatus(String status, UUID instanceId, int activeConnections, long observedAt) {
+    public record RustStatus(
+            String status,
+            UUID instanceId,
+            int activeConnections,
+            long observedAt,
+            String persistenceMode,
+            int pendingMessages,
+            long pendingBytes,
+            int queues,
+            long expiredMessages,
+            long capacityRejections) {
     }
 
     public record RustSummary(

@@ -64,6 +64,13 @@ unset DATABASE_PASSWORD
 
 ## Realtime administration
 
+The effective message persistence policy is exposed to authenticated clients at
+`GET /api/realtime/message-policy`. It is server-wide and reads
+`REALTIME_MESSAGE_PERSISTENCE_MODE`; supported values are `NONE` and `RAM`.
+`POSTGRESQL` is rejected explicitly because it is not implemented. The same
+environment value and RAM limits must be configured in Rust. Quarkus does not
+persist message envelopes or execute migrations for this feature.
+
 The admin endpoints under `/api/admin/realtime/*` return HTTP 503 when
 Quarkus has no `REALTIME_ADMIN_TOKEN`. Set the same random token of at least
 32 bytes in both the Quarkus and Rust process environments, then restart both

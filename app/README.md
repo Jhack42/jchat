@@ -60,21 +60,27 @@ mediante el WebSocket autenticado de Realtime. Antes de enviar, Android resuelve
 la identidad y el dispositivo activo del destinatario mediante Quarkus. La ruta
 se guarda al crear la conversación y también se sincroniza al conectar Realtime,
 para que los mensajes entrantes puedan asociarse aunque el usuario local nunca
-haya enviado primero. El
+haya enviado primero. La ruta se vuelve a consultar en cada conexión y antes
+de enviar, para reemplazar identificadores antiguos después de reinstalar o
+recrear una identidad. El
 gateway reenvía el sobre opaco y devuelve ACKs de aceptación y entrega. Android
 espera el ACK de aceptación durante 10 segundos: si el destinatario está desconectado
-conserva el mensaje en `QUEUED`; Rust avisa cuando ese destinatario vuelve y Android
+conserva el mensaje en `PENDING`; Rust avisa cuando ese destinatario vuelve y Android
 reintenta automáticamente la cola local. Si no recibe respuesta, lo reintenta después
 de reconectar. Android envía también un evento `read` cuando el mensaje se muestra
 en la conversación.
+La política efectiva se consulta a Quarkus y se muestra como configuración
+global del servidor; Android no permite cambiarla localmente por conversación.
+Los mensajes usan `client_created_at` y `sender_sequence` por dispositivo y
+conversación. Los reintentos conservan ambos valores y `message_id`; la recepción
+deduplica por identificador y ordena con el comparador compartido.
 Cada mensaje incluye un botón para copiar su diagnóstico interno: identificador,
 estado, detalle del resultado, ruta del destinatario y estado devuelto por Rust.
 La información se guarda cifrada junto al mensaje y no incluye el contenido ni
-tokens. Información del chat permite elegir por conversación entre sin
-persistencia, persistencia temporal en RAM y persistencia duradera en PostgreSQL;
-las dos últimas requieren completar el contrato de servidor antes de afectar el
-envío real.
-El estado local usa `QUEUED`, `SENT`, `DELIVERED` y `FAILED`; la fecha de lectura
+tokens. La pantalla de información muestra `NONE` o `RAM` como política efectiva
+del servidor; `POSTGRESQL` permanece reservado y deshabilitado.
+El estado local usa `PENDING`, `SENDING`, `QUEUED`, `SENT`, `DELIVERED` y
+`FAILED`; la fecha de lectura
 convierte los dos checks grises en verdes. El E2EE todavía no está integrado:
 el payload actual contiene bytes UTF-8 codificados en base64url, no cifrado E2EE.
 Mientras hay una sesión activa, Android mantiene el WebSocket para presencia,

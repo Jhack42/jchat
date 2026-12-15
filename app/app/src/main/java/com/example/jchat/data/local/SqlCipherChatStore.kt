@@ -617,8 +617,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         deliveryState: String,
         isMine: Boolean,
         encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT,
-        deliveryDiagnostic: String? = null
-    ) {
+        deliveryDiagnostic: String? = null,
+        clientCreatedAt: Long = createdAt,
+        senderSequence: Long? = null,
+        acceptedAt: Long? = null,
+        deliveredAt: Long? = null,
+        serverSequence: Long? = null
+    ): Boolean {
         require(encryptedEnvelope.isNotEmpty()) { "El mensaje debe tener un sobre E2EE." }
         require(deliveryState in DELIVERY_STATES) { "Estado de entrega no válido." }
         val database = requireDatabase()
@@ -630,6 +635,11 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 put("sender_identity_ref", senderIdentityRef)
                 senderDeviceId?.let { put("sender_device_id", it) }
                 put("created_at", createdAt)
+                put("client_created_at", clientCreatedAt)
+                senderSequence?.let { put("sender_sequence", it) }
+                acceptedAt?.let { put("accepted_at", it) }
+                deliveredAt?.let { put("delivered_at", it) }
+                serverSequence?.let { put("server_sequence", it) }
                 put("plaintext", plaintext)
                 put("encrypted_envelope", encryptedEnvelope)
                 put("delivery_state", deliveryState)
@@ -637,30 +647,38 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 put("encryption_mode", encryptionMode.databaseValue)
                 deliveryDiagnostic?.let { put("delivery_diagnostic", it) }
             }
-            database.insertOrThrow("messages", null, messageValues)
+            val inserted = database.insertWithOnConflict(
+                "messages",
+                null,
+                messageValues,
+                SQLiteDatabase.CONFLICT_IGNORE
+            ) > 0
 
-            val routeCursor = database.rawQuery(
-                "SELECT route_server_origin FROM conversations WHERE conversation_id = ?",
-                arrayOf(conversationId)
-            )
-            val routeServerOrigin = routeCursor.use { cursor ->
-                check(cursor.moveToFirst()) { "La conversación local no existe." }
-                cursor.getString(0)
-            }
-            if (deliveryState == "QUEUED") {
-                val pendingValues = ContentValues().apply {
-                    put("message_id", messageId)
-                    put("route_server_origin", routeServerOrigin)
-                    put("encrypted_envelope", encryptedEnvelope)
-                    put("created_at", createdAt)
+            if (inserted) {
+                val routeCursor = database.rawQuery(
+                    "SELECT route_server_origin FROM conversations WHERE conversation_id = ?",
+                    arrayOf(conversationId)
+                )
+                val routeServerOrigin = routeCursor.use { cursor ->
+                    check(cursor.moveToFirst()) { "La conversación local no existe." }
+                    cursor.getString(0)
                 }
-                database.insertOrThrow("pending_packets", null, pendingValues)
+                if (deliveryState == "PENDING" || deliveryState == "QUEUED") {
+                    val pendingValues = ContentValues().apply {
+                        put("message_id", messageId)
+                        put("route_server_origin", routeServerOrigin)
+                        put("encrypted_envelope", encryptedEnvelope)
+                        put("created_at", createdAt)
+                    }
+                    database.insertOrThrow("pending_packets", null, pendingValues)
+                }
+                database.execSQL(
+                    "UPDATE conversations SET last_activity_at = ? WHERE conversation_id = ?",
+                    arrayOf<Any>(createdAt, conversationId)
+                )
             }
-            database.execSQL(
-                "UPDATE conversations SET last_activity_at = ? WHERE conversation_id = ?",
-                arrayOf<Any>(createdAt, conversationId)
-            )
             database.setTransactionSuccessful()
+            return inserted
         } finally {
             database.endTransaction()
         }
@@ -722,7 +740,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun updateDeliveryState(
         messageId: String,
         deliveryState: String,
-        deliveryDiagnostic: String? = null
+        deliveryDiagnostic: String? = null,
+        acceptedAt: Long? = null,
+        deliveredAt: Long? = null
     ) {
         require(deliveryState in DELIVERY_STATES) { "Estado de entrega no válido." }
         val database = requireDatabase()
@@ -731,7 +751,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             val values = ContentValues().apply {
                 put("delivery_state", deliveryState)
                 deliveryDiagnostic?.let { put("delivery_diagnostic", it) }
+                acceptedAt?.let { put("accepted_at", it) }
+                deliveredAt?.let { put("delivered_at", it) }
             }
+
             check(database.update("messages", values, "message_id = ?", arrayOf(messageId)) == 1) {
                 "El mensaje local no existe."
             }
@@ -744,6 +767,30 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
+    fun markAccepted(
+        messageId: String,
+        acceptedAt: Long,
+        deliveryDiagnostic: String
+    ) {
+        val updated = requireDatabase().update(
+            "messages",
+            ContentValues().apply {
+                put("delivery_state", "SENT")
+                put("accepted_at", acceptedAt)
+                put("delivery_diagnostic", deliveryDiagnostic)
+            },
+            "message_id = ? AND delivery_state IN ('PENDING', 'SENDING', 'QUEUED', 'SENT')",
+            arrayOf(messageId)
+        )
+        if (updated == 0) {
+            val exists = requireDatabase().rawQuery(
+                "SELECT 1 FROM messages WHERE message_id = ? AND delivery_state = 'DELIVERED'",
+                arrayOf(messageId)
+            ).use { cursor -> cursor.moveToFirst() }
+            check(exists) { "El mensaje local no existe." }
+        }
+    }
+
     fun markMessageRead(messageId: String, readAt: Long = System.currentTimeMillis()) {
         check(
             requireDatabase().update(
@@ -753,6 +800,39 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 arrayOf(messageId)
             ) == 1
         ) { "El mensaje local no existe." }
+    }
+
+    fun nextMessageSequence(conversationId: String, senderDeviceId: String): Long {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val cursor = database.rawQuery(
+                """
+                SELECT next_sequence FROM message_sequences
+                WHERE conversation_id = ? AND sender_device_id = ?
+                """.trimIndent(),
+                arrayOf(conversationId, senderDeviceId)
+            )
+            val current = cursor.use { rows ->
+                if (rows.moveToFirst()) rows.getLong(0) else 0L
+            }
+            val next = current + 1
+            val values = ContentValues().apply {
+                put("conversation_id", conversationId)
+                put("sender_device_id", senderDeviceId)
+                put("next_sequence", next)
+            }
+            database.insertWithOnConflict(
+                "message_sequences",
+                null,
+                values,
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+            database.setTransactionSuccessful()
+            return next
+        } finally {
+            database.endTransaction()
+        }
     }
 
     fun conversationIdForMessage(messageId: String): String? = requireDatabase().rawQuery(
@@ -775,7 +855,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             SELECT c.conversation_id, c.title, c.kind, c.last_activity_at,
                    (SELECT m.plaintext FROM messages m
                     WHERE m.conversation_id = c.conversation_id
-                    ORDER BY m.created_at DESC LIMIT 1) AS last_message,
+                    ORDER BY m.client_created_at DESC LIMIT 1) AS last_message,
                    c.peer_remote_user_id, c.peer_identity_id, c.peer_device_id,
                    c.persistence_mode,
                    c.e2ee_enabled, c.notifications_enabled,
@@ -815,15 +895,19 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         val cursor = requireDatabase().rawQuery(
             """
             SELECT message_id, sender_identity_ref, sender_device_id, created_at,
+                   client_created_at, sender_sequence, accepted_at, delivered_at,
+                   server_sequence,
                    plaintext, delivery_state, read_at, sender_is_local, encryption_mode,
                    delivery_diagnostic
             FROM messages
             WHERE conversation_id = ?
-            ORDER BY created_at
+            ORDER BY client_created_at, sender_identity_ref,
+                     COALESCE(sender_device_id, ''), COALESCE(sender_sequence, 0),
+                     message_id
             """.trimIndent(),
             arrayOf(conversationId)
         )
-        return cursor.use { rows ->
+        val messages = cursor.use { rows ->
             buildList {
                 while (rows.moveToNext()) {
                     add(
@@ -832,24 +916,31 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             senderIdentityRef = rows.getString(1),
                             senderDeviceId = if (rows.isNull(2)) null else rows.getString(2),
                             createdAt = rows.getLong(3),
-                            plaintext = rows.getString(4),
-                            deliveryState = rows.getString(5),
-                            readAt = if (rows.isNull(6)) null else rows.getLong(6),
-                            isMine = rows.getInt(7) == 1,
-                            encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(8)),
-                            deliveryDiagnostic = if (rows.isNull(9)) null else rows.getString(9)
+                            clientCreatedAt = rows.getLong(4),
+                            senderSequence = if (rows.isNull(5)) null else rows.getLong(5),
+                            acceptedAt = if (rows.isNull(6)) null else rows.getLong(6),
+                            deliveredAt = if (rows.isNull(7)) null else rows.getLong(7),
+                            serverSequence = if (rows.isNull(8)) null else rows.getLong(8),
+                            plaintext = rows.getString(9),
+                            deliveryState = rows.getString(10),
+                            readAt = if (rows.isNull(11)) null else rows.getLong(11),
+                            isMine = rows.getInt(12) == 1,
+                            encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(13)),
+                            deliveryDiagnostic = if (rows.isNull(14)) null else rows.getString(14)
                         )
                     )
                 }
             }
         }
+        return messages.sortedByMessageOrder()
     }
 
     fun pendingPackets(): List<PendingPacket> {
         val cursor = requireDatabase().rawQuery(
             """
             SELECT p.message_id, m.conversation_id, p.route_server_origin,
-                   p.encrypted_envelope, p.created_at, c.peer_identity_id,
+                   p.encrypted_envelope, p.created_at, m.sender_sequence,
+                   c.peer_identity_id,
                    c.peer_device_id, c.peer_remote_user_id
             FROM pending_packets p
             JOIN messages m ON m.message_id = p.message_id
@@ -868,9 +959,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             routeServerOrigin = rows.getString(2),
                             encryptedEnvelope = rows.getBlob(3),
                             createdAt = rows.getLong(4),
-                            recipientIdentityId = if (rows.isNull(5)) null else rows.getString(5),
-                            recipientDeviceId = if (rows.isNull(6)) null else rows.getString(6),
-                            remoteUserId = if (rows.isNull(7)) null else rows.getString(7)
+                            senderSequence = if (rows.isNull(5)) null else rows.getLong(5),
+                            recipientIdentityId = if (rows.isNull(6)) null else rows.getString(6),
+                            recipientDeviceId = if (rows.isNull(7)) null else rows.getString(7),
+                            remoteUserId = if (rows.isNull(8)) null else rows.getString(8)
                         )
                     )
                 }
@@ -906,6 +998,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     createIdentityKeyTables(database)
                     createRecoveryStateTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -921,6 +1014,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     createIdentityKeyTables(database)
                     createRecoveryStateTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -934,6 +1028,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     createIdentityKeyTables(database)
                     createRecoveryStateTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -946,6 +1041,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     createIdentityKeyTables(database)
                     createRecoveryStateTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -957,6 +1053,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 try {
                     createRecoveryStateTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -971,6 +1068,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.execSQL("ALTER TABLE messages ADD COLUMN read_at INTEGER")
                     database.execSQL("ALTER TABLE messages ADD COLUMN sender_device_id TEXT")
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -982,6 +1080,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 try {
                     createStandaloneDeviceKeyTable(database)
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -992,6 +1091,17 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 database.beginTransaction()
                 try {
                     addMessagePersistenceColumns(database)
+                    addMessageOrderingColumns(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            9 -> {
+                database.beginTransaction()
+                try {
+                    addMessageOrderingColumns(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -1082,6 +1192,34 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 "CHECK(persistence_mode IN ('NONE', 'RUST_RAM', 'POSTGRESQL'))"
         )
         database.execSQL("ALTER TABLE messages ADD COLUMN delivery_diagnostic TEXT")
+    }
+
+    private fun addMessageOrderingColumns(database: SQLiteDatabase) {
+        database.execSQL(
+            "ALTER TABLE messages ADD COLUMN client_created_at INTEGER NOT NULL DEFAULT 0"
+        )
+        database.execSQL(
+            "UPDATE messages SET client_created_at = created_at WHERE client_created_at = 0"
+        )
+        database.execSQL("ALTER TABLE messages ADD COLUMN sender_sequence INTEGER")
+        database.execSQL("ALTER TABLE messages ADD COLUMN accepted_at INTEGER")
+        database.execSQL("ALTER TABLE messages ADD COLUMN delivered_at INTEGER")
+        database.execSQL("ALTER TABLE messages ADD COLUMN server_sequence INTEGER")
+        database.execSQL(
+            """
+            CREATE TABLE message_sequences (
+                conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                sender_device_id TEXT NOT NULL,
+                next_sequence INTEGER NOT NULL,
+                PRIMARY KEY(conversation_id, sender_device_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            "CREATE INDEX messages_conversation_order ON messages(" +
+                "conversation_id, client_created_at, sender_identity_ref, sender_device_id, " +
+                "sender_sequence, message_id)"
+        )
     }
 
     private fun addConversationSettings(database: SQLiteDatabase) {
@@ -1193,7 +1331,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 9
+        const val DATABASE_VERSION = 10
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"
@@ -1202,7 +1340,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         const val KEY_SIZE = 32
         const val IV_LENGTH = 12
         const val TAG_LENGTH_BITS = 128
-        val DELIVERY_STATES = setOf("QUEUED", "SENT", "DELIVERED", "FAILED")
+        val DELIVERY_STATES =
+            setOf("PENDING", "SENDING", "QUEUED", "SENT", "DELIVERED", "FAILED")
         val RECOVERY_STATES = setOf("UNCONFIGURED", "PENDING", "REGISTERED", "REVOKED", "ERROR")
 
         val SCHEMA = listOf(
@@ -1268,19 +1407,25 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 sender_device_id TEXT,
                 sender_is_local INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
+                client_created_at INTEGER NOT NULL,
+                sender_sequence INTEGER,
+                accepted_at INTEGER,
+                delivered_at INTEGER,
+                server_sequence INTEGER,
                 plaintext TEXT NOT NULL,
                 encrypted_envelope BLOB NOT NULL,
                 encryption_mode TEXT NOT NULL CHECK (encryption_mode IN ('PLAINTEXT', 'E2EE')),
                 read_at INTEGER,
                 delivery_diagnostic TEXT,
                 delivery_state TEXT NOT NULL CHECK (
-                    delivery_state IN ('QUEUED', 'SENT', 'DELIVERED', 'FAILED')
+                    delivery_state IN ('PENDING', 'SENDING', 'QUEUED', 'SENT', 'DELIVERED', 'FAILED')
                 )
             )
             """.trimIndent(),
             """
             CREATE INDEX messages_conversation_time
-            ON messages(conversation_id, created_at)
+            ON messages(conversation_id, client_created_at, sender_identity_ref,
+                sender_device_id, sender_sequence, message_id)
             """.trimIndent(),
             """
             CREATE TABLE pending_packets (
@@ -1289,6 +1434,14 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 encrypted_envelope BLOB NOT NULL,
                 created_at INTEGER NOT NULL,
                 retry_after INTEGER
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE message_sequences (
+                conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                sender_device_id TEXT NOT NULL,
+                next_sequence INTEGER NOT NULL,
+                PRIMARY KEY(conversation_id, sender_device_id)
             )
             """.trimIndent(),
             """

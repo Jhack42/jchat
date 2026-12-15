@@ -11,6 +11,7 @@ import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.auth.RemoteIdentityStatus
+import com.example.jchat.data.auth.RealtimeMessagePolicy
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
@@ -48,6 +49,9 @@ class AppViewModel : ViewModel() {
     private var localIdentityId: String? = null
     private var localDeviceId: String? = null
     private var activeConversationId: String? = null
+    private val _realtimeMessagePolicy = MutableStateFlow<RealtimeMessagePolicy?>(null)
+    val realtimeMessagePolicy: StateFlow<RealtimeMessagePolicy?> =
+        _realtimeMessagePolicy.asStateFlow()
 
     fun attachLocalStore(store: SqlCipherChatStore, accountId: String?) {
         if (chatStore === store && activeAccountId == accountId) return
@@ -85,7 +89,7 @@ class AppViewModel : ViewModel() {
     ): String {
         require(activeAccountId == localAccountId) { "La cuenta activa cambió." }
         val store = checkNotNull(chatStore) { "El almacenamiento local no está listo." }
-        val route = ensureRealtimeRouteForUser(serverOrigin, localAccountId, remoteUserId)
+        val route = ensureRealtimeRouteForUser(serverOrigin, remoteUserId)
         val conversationId = withContext(Dispatchers.IO) {
             store.startDirectConversation(
                 serverOrigin = serverOrigin,
@@ -144,8 +148,11 @@ class AppViewModel : ViewModel() {
                 val conversation = store.conversations(accountId)
                     .firstOrNull { it.id == conversationId }
                     ?: return@launch
+                ensureLocalRealtimeIdentity()
+                val senderDeviceId = localDeviceId ?: "local"
                 val createdAt = System.currentTimeMillis()
                 val messageId = UUID.randomUUID().toString()
+                val senderSequence = store.nextMessageSequence(conversationId, senderDeviceId)
                 pendingMessageId = messageId
                 val initialDiagnostic = buildMessageDiagnostic(
                     messageId = messageId,
@@ -158,33 +165,43 @@ class AppViewModel : ViewModel() {
                     messageId = messageId,
                     conversationId = conversationId,
                     senderIdentityRef = "local",
-                    senderDeviceId = localDeviceId,
+                    senderDeviceId = senderDeviceId,
                     createdAt = createdAt,
                     plaintext = text,
                     encryptedEnvelope = text.toByteArray(Charsets.UTF_8),
-                    deliveryState = "QUEUED",
+                    deliveryState = "PENDING",
                     isMine = true,
-                    deliveryDiagnostic = initialDiagnostic
+                    deliveryDiagnostic = initialDiagnostic,
+                    clientCreatedAt = createdAt,
+                    senderSequence = senderSequence
                 )
                 Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
                 Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
-                ensureLocalRealtimeIdentity()
                 val route = ensureRealtimeRoute(store, conversation, accountId)
                 if (route != null) {
+                    store.updateDeliveryState(
+                        messageId,
+                        "SENDING",
+                        initialDiagnostic
+                    )
                     val result = realtimeClient?.sendAndAwaitAcknowledgment(
                         messageId = messageId,
+                        conversationId = conversationId,
                         recipientIdentityId = route.identityId,
                         recipientDeviceId = route.deviceId,
                         encryptedPayload = Base64.getUrlEncoder().withoutPadding()
-                            .encodeToString(text.toByteArray(Charsets.UTF_8))
+                            .encodeToString(text.toByteArray(Charsets.UTF_8)),
+                        clientCreatedAt = createdAt,
+                        senderSequence = senderSequence
                     )
                     when (result) {
                         is RealtimeSendResult.Acknowledged -> {
                             when (result.status) {
-                                "accepted" -> {
-                                    store.updateDeliveryState(
+                                "accepted_forwarded", "accepted_queued",
+                                "duplicate_accepted" -> {
+                                    store.markAccepted(
                                         messageId,
-                                        "SENT",
+                                        result.acceptedAt ?: createdAt,
                                         buildMessageDiagnostic(
                                             messageId,
                                             "SENT",
@@ -199,7 +216,7 @@ class AppViewModel : ViewModel() {
                                 "recipient_offline" -> {
                                     store.updateDeliveryState(
                                         messageId,
-                                        "QUEUED",
+                                        "PENDING",
                                         buildMessageDiagnostic(
                                             messageId,
                                             "QUEUED",
@@ -211,7 +228,8 @@ class AppViewModel : ViewModel() {
                                     )
                                     Log.i(TAG, "MESSAGE_QUEUED_RECIPIENT_OFFLINE message_id=$messageId")
                                 }
-                                "duplicate_or_invalid" -> {
+                                "rejected_invalid", "rejected_unauthorized",
+                                "rejected_expired" -> {
                                     store.updateDeliveryState(
                                         messageId,
                                         "FAILED",
@@ -231,10 +249,10 @@ class AppViewModel : ViewModel() {
                         RealtimeSendResult.NotConnected -> {
                             store.updateDeliveryState(
                                 messageId,
-                                "QUEUED",
+                                "PENDING",
                                 buildMessageDiagnostic(
                                     messageId,
-                                    "QUEUED",
+                                    "PENDING",
                                     "No hay conexión WebSocket; el mensaje espera reintento.",
                                     route.identityId,
                                     route.deviceId,
@@ -246,10 +264,10 @@ class AppViewModel : ViewModel() {
                         RealtimeSendResult.Timeout -> {
                             store.updateDeliveryState(
                                 messageId,
-                                "QUEUED",
+                                "PENDING",
                                 buildMessageDiagnostic(
                                     messageId,
-                                    "QUEUED",
+                                    "PENDING",
                                     "Rust no respondió el ACK dentro de 10 segundos.",
                                     route.identityId,
                                     route.deviceId,
@@ -316,6 +334,7 @@ class AppViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             ensureLocalRealtimeIdentity()
             synchronizeRealtimeRoutes()
+            refreshRealtimeMessagePolicy()
         }
     }
 
@@ -378,8 +397,20 @@ class AppViewModel : ViewModel() {
                 val accountId = activeAccountId ?: return@launch
                 when (event) {
                     is RealtimeInboundEvent.Delivery -> {
-                    val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
-                        ?: return@launch
+                    var conversation =
+                        store.conversationForPeerIdentity(accountId, event.senderIdentityId)
+                    if (conversation == null) {
+                        synchronizeRealtimeRoutes()
+                        conversation =
+                            store.conversationForPeerIdentity(accountId, event.senderIdentityId)
+                    }
+                    if (conversation == null) {
+                        Log.w(
+                            TAG,
+                            "MESSAGE_DROPPED_UNKNOWN_SENDER identity_id=${event.senderIdentityId}"
+                        )
+                        return@launch
+                    }
                     val plaintext = try {
                         String(
                             Base64.getUrlDecoder().decode(event.encryptedPayload),
@@ -393,11 +424,15 @@ class AppViewModel : ViewModel() {
                         conversationId = conversation.id,
                         senderIdentityRef = event.senderIdentityId,
                         senderDeviceId = event.senderDeviceId,
-                        createdAt = System.currentTimeMillis(),
+                        createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                         plaintext = plaintext,
                         encryptedEnvelope = Base64.getUrlDecoder().decode(event.encryptedPayload),
                         deliveryState = "DELIVERED",
-                        isMine = false
+                        isMine = false,
+                        clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                        senderSequence = event.senderSequence,
+                        acceptedAt = event.acceptedAt,
+                        deliveredAt = System.currentTimeMillis()
                     )
                     realtimeClient?.acknowledge(
                         event.messageId,
@@ -409,12 +444,18 @@ class AppViewModel : ViewModel() {
                     }
                     is RealtimeInboundEvent.Acknowledgment -> {
                     val deliveryState = when (event.status) {
-                        "accepted" -> "SENT"
+                        "accepted_forwarded", "accepted_queued", "duplicate_accepted" -> "SENT"
                         "delivered" -> "DELIVERED"
-                        "duplicate_or_invalid", "recipient_offline" -> "QUEUED"
-                        else -> "FAILED"
+                        "recipient_offline" -> "PENDING"
+                        "rejected_invalid", "rejected_unauthorized",
+                        "rejected_expired", "rejected_capacity" -> "FAILED"
+                        else -> "PENDING"
                     }
-                    store.updateDeliveryState(event.messageId, deliveryState)
+                    store.updateDeliveryState(
+                        event.messageId,
+                        deliveryState,
+                        acceptedAt = event.acceptedAt
+                    )
                     Log.i(TAG, "MESSAGE_ACKNOWLEDGED message_id=${event.messageId} status=${event.status}")
                     refreshActiveConversation(store, accountId)
                     }
@@ -462,25 +503,40 @@ class AppViewModel : ViewModel() {
                     val conversation = store.conversations(accountId)
                         .firstOrNull { it.id == packet.conversationId }
                         ?: return@forEach
-                    val route = if (
-                        !packet.recipientIdentityId.isNullOrBlank() &&
-                        !packet.recipientDeviceId.isNullOrBlank()
-                    ) {
-                        com.example.jchat.data.auth.RealtimeRoute(
-                            packet.recipientIdentityId,
-                            "",
-                            packet.recipientDeviceId,
-                            ""
-                        )
-                    } else {
-                        ensureRealtimeRoute(store, conversation, accountId) ?: return@forEach
-                    }
-                    client.send(
+                    val route = ensureRealtimeRoute(store, conversation, accountId)
+                        ?: return@forEach
+                    val result = client.sendAndAwaitAcknowledgment(
                         packet.messageId,
+                        conversation.id,
                         route.identityId,
                         route.deviceId,
-                        Base64.getUrlEncoder().withoutPadding().encodeToString(packet.encryptedEnvelope)
+                        Base64.getUrlEncoder().withoutPadding()
+                            .encodeToString(packet.encryptedEnvelope),
+                        packet.createdAt,
+                        packet.senderSequence ?: 0L
                     )
+                    when (result) {
+                        is RealtimeSendResult.Acknowledged -> {
+                            if (
+                                result.status == "accepted_forwarded" ||
+                                result.status == "accepted_queued" ||
+                                result.status == "duplicate_accepted"
+                            ) {
+                                store.markAccepted(
+                                    packet.messageId,
+                                    result.acceptedAt ?: packet.createdAt,
+                                    "gateway_status=${result.status}"
+                                )
+                            } else if (result.status == "recipient_offline") {
+                                store.updateDeliveryState(
+                                    packet.messageId,
+                                    "PENDING",
+                                    "gateway_status=${result.status}"
+                                )
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudieron reenviar los mensajes pendientes.", exception)
@@ -495,11 +551,6 @@ class AppViewModel : ViewModel() {
     ): com.example.jchat.data.auth.RealtimeRoute? {
         val serverUrl = realtimeServerUrl ?: return null
         val token = realtimeSessionToken ?: return null
-        val identityId = conversation.peerIdentityId
-        val deviceId = conversation.peerDeviceId
-        if (!identityId.isNullOrBlank() && !deviceId.isNullOrBlank()) {
-            return com.example.jchat.data.auth.RealtimeRoute(identityId, "", deviceId, "")
-        }
         val remoteUserId = conversation.remoteUserId ?: return null
         val route = JChatApi.realtimeRoute(serverUrl, token, remoteUserId)
         store.saveConversation(
@@ -518,25 +569,9 @@ class AppViewModel : ViewModel() {
 
     private suspend fun ensureRealtimeRouteForUser(
         serverUrl: String,
-        accountId: String,
         remoteUserId: String
     ): com.example.jchat.data.auth.RealtimeRoute? {
         val token = realtimeSessionToken ?: return null
-        val store = requireNotNull(chatStore)
-        val existing = store.conversations(accountId)
-            .firstOrNull { it.remoteUserId == remoteUserId }
-        if (
-            existing != null &&
-            !existing.peerIdentityId.isNullOrBlank() &&
-            !existing.peerDeviceId.isNullOrBlank()
-        ) {
-            return com.example.jchat.data.auth.RealtimeRoute(
-                existing.peerIdentityId,
-                "",
-                existing.peerDeviceId,
-                ""
-            )
-        }
         return JChatApi.realtimeRoute(serverUrl, token, remoteUserId)
     }
 
@@ -555,7 +590,20 @@ class AppViewModel : ViewModel() {
                         exception
                     )
                 }
+
             }
+    }
+
+    private suspend fun refreshRealtimeMessagePolicy() {
+        val serverUrl = realtimeServerUrl ?: return
+        val token = realtimeSessionToken ?: return
+        try {
+            _realtimeMessagePolicy.value =
+                JChatApi.realtimeMessagePolicy(serverUrl, token)
+        } catch (exception: Exception) {
+            _realtimeMessagePolicy.value = null
+            Log.w(TAG, "No se pudo consultar la política de persistencia.", exception)
+        }
     }
 
     private suspend fun ensureLocalRealtimeIdentity() {

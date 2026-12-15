@@ -1,10 +1,11 @@
 use crate::{
     auth::{Principal, TokenValidator},
-    config::Settings,
+    config::{MessagePersistenceMode, Settings},
     connection::{
         ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, PresenceNotifier,
         now_millis,
     },
+    delivery_store::{MessageDeliveryStore, NoPersistenceStore, PendingMessage, RamMessageStore},
     protocol::{ClientEvent, ServerEvent},
 };
 use axum::{
@@ -33,6 +34,7 @@ struct AppState {
     deduplicator: Arc<Deduplicator>,
     deliveries: Arc<DeliveryTracker>,
     presence: Arc<PresenceNotifier>,
+    delivery_store: Arc<dyn MessageDeliveryStore>,
     instance_id: Uuid,
 }
 
@@ -44,6 +46,10 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         settings.jwt_key_id.clone(),
     )
     .map_err(|_| std::io::Error::other("invalid RS256 public key configuration"))?;
+    let delivery_store: Arc<dyn MessageDeliveryStore> = match settings.message_persistence_mode {
+        MessagePersistenceMode::None => Arc::new(NoPersistenceStore),
+        MessagePersistenceMode::Ram => Arc::new(RamMessageStore::from_settings(&settings)),
+    };
     let state = AppState {
         settings: Arc::new(settings),
         validator,
@@ -51,8 +57,24 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         deduplicator: Arc::new(Deduplicator::default()),
         deliveries: Arc::new(DeliveryTracker::default()),
         presence: Arc::new(PresenceNotifier::default()),
+        delivery_store,
         instance_id: Uuid::new_v4(),
     };
+    let cleanup_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            cleanup_state.settings.ram_cleanup_interval_seconds,
+        ));
+        loop {
+            interval.tick().await;
+            let expired = cleanup_state
+                .delivery_store
+                .expire(tokio::time::Instant::now().into_std());
+            if expired > 0 {
+                tracing::info!(event = "MESSAGE_EXPIRED", expired_messages = expired);
+            }
+        }
+    });
     let app = Router::new()
         .route("/health/live", get(|| async { "ok" }))
         .route("/health/ready", get(|| async { "ready" }))
@@ -161,6 +183,21 @@ async fn handle_socket(
         }
         .json(),
     );
+    for pending in state
+        .delivery_store
+        .pending_for(principal.identity_id, principal.device_id)
+    {
+        let delivery = pending_delivery_event(&pending);
+        if state.deliveries.record(
+            pending.sender_identity_id,
+            pending.sender_device_id,
+            pending.recipient_identity_id,
+            pending.recipient_device_id,
+            pending.message_id,
+        ) {
+            let _ = outbound.try_send(delivery);
+        }
+    }
     let connected = ServerEvent::Connected {
         connection_id,
         identity_id: principal.identity_id,
@@ -228,6 +265,12 @@ struct AdminStatus {
     instance_id: Uuid,
     active_connections: usize,
     observed_at: u64,
+    persistence_mode: &'static str,
+    pending_messages: usize,
+    pending_bytes: usize,
+    queues: usize,
+    expired_messages: usize,
+    capacity_rejections: usize,
 }
 
 #[derive(Serialize)]
@@ -265,11 +308,18 @@ async fn admin_status(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return response;
     }
     let connections = state.connections.snapshot();
+    let metrics = state.delivery_store.metrics();
     Json(AdminStatus {
         status: "ready",
         instance_id: state.instance_id,
         active_connections: connections.len(),
         observed_at: now_millis(),
+        persistence_mode: persistence_mode_name(state.settings.message_persistence_mode),
+        pending_messages: metrics.pending_messages,
+        pending_bytes: metrics.pending_bytes,
+        queues: metrics.queues,
+        expired_messages: metrics.expired_messages,
+        capacity_rejections: metrics.capacity_rejections,
     })
     .into_response()
 }
@@ -365,9 +415,12 @@ fn handle_client_event(
     match event {
         ClientEvent::Send {
             message_id,
+            conversation_id,
             recipient_identity_id,
             recipient_device_id,
             encrypted_payload,
+            client_created_at,
+            sender_sequence,
         } => {
             if !principal.can_send {
                 send_error(outbound, "forbidden", "El token no permite enviar paquetes");
@@ -375,9 +428,35 @@ fn handle_client_event(
             }
             if encrypted_payload.is_empty()
                 || encrypted_payload.len() > state.settings.max_message_bytes
-                || !state.deduplicator.claim(principal.identity_id, message_id)
             {
-                send_ack(outbound, message_id, principal, "duplicate_or_invalid");
+                send_ack(outbound, message_id, principal, "rejected_invalid", None);
+                return Ok(());
+            }
+            let accepted_at = now_millis();
+            let pending = PendingMessage {
+                message_id,
+                conversation_id: conversation_id.clone(),
+                sender_identity_id: principal.identity_id,
+                sender_device_id: principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
+                client_created_at,
+                sender_sequence,
+                encrypted_payload: encrypted_payload.clone(),
+                accepted_at,
+            };
+            if !state.deduplicator.claim(principal.identity_id, message_id) {
+                tracing::info!(
+                    event = "MESSAGE_DUPLICATE_ACCEPTED",
+                    message_id = %message_id
+                );
+                send_ack(
+                    outbound,
+                    message_id,
+                    principal,
+                    "duplicate_accepted",
+                    Some(accepted_at),
+                );
                 return Ok(());
             }
             tracing::info!(
@@ -388,9 +467,13 @@ fn handle_client_event(
             );
             let delivery = ServerEvent::Delivery {
                 message_id,
+                conversation_id: conversation_id.clone(),
                 sender_identity_id: principal.identity_id,
                 sender_device_id: principal.device_id,
                 encrypted_payload,
+                client_created_at,
+                sender_sequence,
+                accepted_at,
             }
             .json();
             let waiting = state.presence.wait(
@@ -418,7 +501,13 @@ fn handle_client_event(
                 state
                     .deduplicator
                     .release(principal.identity_id, message_id);
-                send_ack(outbound, message_id, principal, "duplicate_or_invalid");
+                send_ack(
+                    outbound,
+                    message_id,
+                    principal,
+                    "rejected_invalid",
+                    Some(accepted_at),
+                );
                 return Ok(());
             }
             tracing::info!(
@@ -448,7 +537,59 @@ fn handle_client_event(
                 state
                     .deduplicator
                     .release(principal.identity_id, message_id);
-                send_ack(outbound, message_id, principal, "recipient_offline");
+                if state.settings.message_persistence_mode == MessagePersistenceMode::None {
+                    send_ack(
+                        outbound,
+                        message_id,
+                        principal,
+                        "recipient_offline",
+                        Some(accepted_at),
+                    );
+                } else {
+                    match state.delivery_store.accept(pending) {
+                        crate::delivery_store::AcceptOutcome::Accepted => {
+                            tracing::info!(
+                                event = "MESSAGE_QUEUED_RAM",
+                                message_id = %message_id,
+                                recipient_identity_id = %recipient_identity_id
+                            );
+                            send_ack(
+                                outbound,
+                                message_id,
+                                principal,
+                                "accepted_queued",
+                                Some(accepted_at),
+                            );
+                        }
+                        crate::delivery_store::AcceptOutcome::Duplicate => {
+                            tracing::info!(
+                                event = "MESSAGE_DUPLICATE_ACCEPTED",
+                                message_id = %message_id
+                            );
+                            send_ack(
+                                outbound,
+                                message_id,
+                                principal,
+                                "duplicate_accepted",
+                                Some(accepted_at),
+                            );
+                        }
+                        crate::delivery_store::AcceptOutcome::Capacity => {
+                            tracing::warn!(
+                                event = "MESSAGE_REJECTED_CAPACITY",
+                                message_id = %message_id,
+                                recipient_identity_id = %recipient_identity_id
+                            );
+                            send_ack(
+                                outbound,
+                                message_id,
+                                principal,
+                                "rejected_capacity",
+                                Some(accepted_at),
+                            );
+                        }
+                    }
+                }
                 tracing::warn!(
                     event = "MESSAGE_DELIVERY_FAILED",
                     message_id = %message_id,
@@ -462,7 +603,18 @@ fn handle_client_event(
                     recipient_device_id,
                     message_id,
                 );
-                send_ack(outbound, message_id, principal, "accepted");
+                send_ack(
+                    outbound,
+                    message_id,
+                    principal,
+                    "accepted_forwarded",
+                    Some(accepted_at),
+                );
+                tracing::info!(
+                    event = "MESSAGE_FORWARDED",
+                    message_id = %message_id,
+                    recipient_identity_id = %recipient_identity_id
+                );
                 tracing::info!(
                     event = "MESSAGE_FORWARDED",
                     message_id = %message_id,
@@ -490,6 +642,14 @@ fn handle_client_event(
                 );
                 return Ok(());
             }
+            state
+                .delivery_store
+                .confirm(message_id, principal.identity_id, principal.device_id);
+            tracing::info!(
+                event = "MESSAGE_DELIVERED_ACK",
+                message_id = %message_id,
+                recipient_identity_id = %principal.identity_id
+            );
             tracing::info!(
                 event = "MESSAGE_ACKNOWLEDGED",
                 message_id = %message_id,
@@ -501,13 +661,14 @@ fn handle_client_event(
                 recipient_identity_id: principal.identity_id,
                 recipient_device_id: principal.device_id,
                 status: "delivered",
+                accepted_at: None,
             }
             .json();
             let delivered = state
                 .connections
                 .deliver(sender_identity_id, sender_device_id, &ack);
             if delivered == 0 {
-                send_ack(outbound, message_id, principal, "sender_offline");
+                send_ack(outbound, message_id, principal, "sender_offline", None);
             }
         }
         ClientEvent::Read {
@@ -564,6 +725,7 @@ fn send_ack(
     message_id: Uuid,
     principal: &Principal,
     status: &'static str,
+    accepted_at: Option<u64>,
 ) {
     let _ = outbound.try_send(
         ServerEvent::Acknowledgment {
@@ -571,9 +733,31 @@ fn send_ack(
             recipient_identity_id: principal.identity_id,
             recipient_device_id: principal.device_id,
             status,
+            accepted_at,
         }
         .json(),
     );
+}
+
+fn pending_delivery_event(message: &PendingMessage) -> String {
+    ServerEvent::Delivery {
+        message_id: message.message_id,
+        conversation_id: message.conversation_id.clone(),
+        sender_identity_id: message.sender_identity_id,
+        sender_device_id: message.sender_device_id,
+        encrypted_payload: message.encrypted_payload.clone(),
+        client_created_at: message.client_created_at,
+        sender_sequence: message.sender_sequence,
+        accepted_at: message.accepted_at,
+    }
+    .json()
+}
+
+fn persistence_mode_name(mode: MessagePersistenceMode) -> &'static str {
+    match mode {
+        MessagePersistenceMode::None => "NONE",
+        MessagePersistenceMode::Ram => "RAM",
+    }
 }
 
 fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'static str) {

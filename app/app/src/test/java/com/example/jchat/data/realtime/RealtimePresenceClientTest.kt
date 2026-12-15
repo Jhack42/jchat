@@ -27,27 +27,32 @@ class RealtimePresenceClientTest {
     @Test
     fun parsesDeliveryAcknowledgmentAndReadEvents() {
         val delivery = client.parseInboundEvent(
-            """{"type":"delivery","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","encrypted_payload":"aGVsbG8"}"""
+            """{"type":"delivery","message_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","encrypted_payload":"aGVsbG8","client_created_at":1700000000000,"sender_sequence":4,"accepted_at":1700000000100}"""
         )
         assertEquals(
             RealtimeInboundEvent.Delivery(
                 "00000000-0000-4000-8000-000000000001",
+                "conversation-1",
                 "00000000-0000-4000-8000-000000000002",
                 "00000000-0000-4000-8000-000000000003",
-                "aGVsbG8"
+                "aGVsbG8",
+                1700000000000,
+                4,
+                1700000000100
             ),
             delivery
         )
 
         val acknowledgment = client.parseInboundEvent(
-            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"delivered"}"""
+            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"delivered","accepted_at":1700000000100}"""
         )
         assertEquals(
             RealtimeInboundEvent.Acknowledgment(
                 "00000000-0000-4000-8000-000000000001",
                 "00000000-0000-4000-8000-000000000002",
                 "00000000-0000-4000-8000-000000000003",
-                "delivered"
+                "delivered",
+                1700000000100
             ),
             acknowledgment
         )

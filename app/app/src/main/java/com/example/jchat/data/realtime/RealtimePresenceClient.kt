@@ -30,16 +30,21 @@ import java.util.concurrent.ConcurrentHashMap
 sealed interface RealtimeInboundEvent {
     data class Delivery(
         val messageId: String,
+        val conversationId: String?,
         val senderIdentityId: String,
         val senderDeviceId: String,
-        val encryptedPayload: String
+        val encryptedPayload: String,
+        val clientCreatedAt: Long?,
+        val senderSequence: Long?,
+        val acceptedAt: Long
     ) : RealtimeInboundEvent
 
     data class Acknowledgment(
         val messageId: String,
         val recipientIdentityId: String,
         val recipientDeviceId: String,
-        val status: String
+        val status: String,
+        val acceptedAt: Long?
     ) : RealtimeInboundEvent
 
     data class Read(
@@ -62,7 +67,7 @@ enum class RealtimeConnectionState {
 }
 
 sealed interface RealtimeSendResult {
-    data class Acknowledged(val status: String) : RealtimeSendResult
+    data class Acknowledged(val status: String, val acceptedAt: Long?) : RealtimeSendResult
     data object NotConnected : RealtimeSendResult
     data object Timeout : RealtimeSendResult
 }
@@ -90,7 +95,7 @@ class RealtimePresenceClient {
     @Volatile
     private var socket: WebSocket? = null
     private val pendingAcknowledgments =
-        ConcurrentHashMap<String, CompletableDeferred<String>>()
+        ConcurrentHashMap<String, CompletableDeferred<RealtimeInboundEvent.Acknowledgment>>()
 
     suspend fun maintain(
         serverUrl: String,
@@ -214,30 +219,42 @@ class RealtimePresenceClient {
 
     fun send(
         messageId: String,
+        conversationId: String,
         recipientIdentityId: String,
         recipientDeviceId: String,
-        encryptedPayload: String
+        encryptedPayload: String,
+        clientCreatedAt: Long,
+        senderSequence: Long
     ): Boolean = sendFrame(
         messageId,
+        conversationId,
         recipientIdentityId,
         recipientDeviceId,
-        encryptedPayload
+        encryptedPayload,
+        clientCreatedAt,
+        senderSequence
     )
 
     suspend fun sendAndAwaitAcknowledgment(
         messageId: String,
+        conversationId: String,
         recipientIdentityId: String,
         recipientDeviceId: String,
-        encryptedPayload: String
+        encryptedPayload: String,
+        clientCreatedAt: Long,
+        senderSequence: Long
     ): RealtimeSendResult {
-        val acknowledgment = CompletableDeferred<String>()
+        val acknowledgment = CompletableDeferred<RealtimeInboundEvent.Acknowledgment>()
         val previous = pendingAcknowledgments.putIfAbsent(messageId, acknowledgment)
         check(previous == null) { "Ya existe una confirmación pendiente para este mensaje." }
         if (!sendFrame(
                 messageId,
+                conversationId,
                 recipientIdentityId,
                 recipientDeviceId,
-                encryptedPayload
+                encryptedPayload,
+                clientCreatedAt,
+                senderSequence
             )
         ) {
             pendingAcknowledgments.remove(messageId, acknowledgment)
@@ -246,25 +263,37 @@ class RealtimePresenceClient {
         return try {
             withTimeoutOrNull(ACKNOWLEDGMENT_TIMEOUT_MILLIS) {
                 acknowledgment.await()
-            }?.let(RealtimeSendResult::Acknowledged)
+            }?.let { event ->
+                RealtimeSendResult.Acknowledged(
+                    event.status,
+                    event.acceptedAt
+                )
+            }
                 ?: RealtimeSendResult.Timeout
         } finally {
             pendingAcknowledgments.remove(messageId, acknowledgment)
         }
+
     }
 
     private fun sendFrame(
         messageId: String,
+        conversationId: String,
         recipientIdentityId: String,
         recipientDeviceId: String,
-        encryptedPayload: String
+        encryptedPayload: String,
+        clientCreatedAt: Long,
+        senderSequence: Long
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "send")
             .put("message_id", messageId)
+            .put("conversation_id", conversationId)
             .put("recipient_identity_id", recipientIdentityId)
             .put("recipient_device_id", recipientDeviceId)
             .put("encrypted_payload", encryptedPayload)
+            .put("client_created_at", clientCreatedAt)
+            .put("sender_sequence", senderSequence)
             .toString()
     ) ?: false
 
@@ -334,7 +363,7 @@ class RealtimePresenceClient {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val event = parseInboundEvent(text)
                 if (event is RealtimeInboundEvent.Acknowledgment) {
-                    pendingAcknowledgments.remove(event.messageId)?.complete(event.status)
+                    pendingAcknowledgments.remove(event.messageId)?.complete(event)
                 }
                 event?.let(onInboundEvent)
             }
@@ -389,15 +418,20 @@ class RealtimePresenceClient {
         when (event.getString("type")) {
             "delivery" -> RealtimeInboundEvent.Delivery(
                 event.getString("message_id"),
+                event.optString("conversation_id").takeIf(String::isNotBlank),
                 event.getString("sender_identity_id"),
                 event.getString("sender_device_id"),
-                event.getString("encrypted_payload")
+                event.getString("encrypted_payload"),
+                event.optLong("client_created_at").takeIf { event.has("client_created_at") },
+                event.optLong("sender_sequence").takeIf { event.has("sender_sequence") },
+                event.optLong("accepted_at", Instant.now().toEpochMilli())
             )
             "acknowledgment" -> RealtimeInboundEvent.Acknowledgment(
                 event.getString("message_id"),
                 event.getString("recipient_identity_id"),
                 event.getString("recipient_device_id"),
-                event.getString("status")
+                event.getString("status"),
+                event.optLong("accepted_at").takeIf { event.has("accepted_at") }
             )
             "read" -> RealtimeInboundEvent.Read(
                 event.getString("message_id"),

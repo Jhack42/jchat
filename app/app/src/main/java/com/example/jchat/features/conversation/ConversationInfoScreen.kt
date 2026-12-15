@@ -39,6 +39,7 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
     val conversations by viewModel.conversations.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val settingsError by viewModel.conversationSettingsError.collectAsState()
+    val realtimeMessagePolicy by viewModel.realtimeMessagePolicy.collectAsState()
     val conversation = conversations.firstOrNull { it.id == id }
     val ringtonePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -135,41 +136,33 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
                 PersistenceOption(
                     title = "Sin persistencia",
                     description = "Los mensajes permanecen únicamente en el dispositivo emisor.",
-                    selected = conversation.persistenceMode == MessagePersistenceMode.NONE
-                ) {
-                    viewModel.updateConversationSettings(
-                        id,
-                        conversation.settings().copy(persistenceMode = MessagePersistenceMode.NONE)
-                    )
-                }
+                    selected = realtimeMessagePolicy?.mode == "NONE",
+                    enabled = false
+                ) {}
                 PersistenceOption(
                     title = "Persistencia temporal (RAM)",
                     description = "Rust conserva los mensajes mientras el proceso permanezca activo.",
-                    selected = conversation.persistenceMode == MessagePersistenceMode.RUST_RAM
-                ) {
-                    viewModel.updateConversationSettings(
-                        id,
-                        conversation.settings().copy(
-                            persistenceMode = MessagePersistenceMode.RUST_RAM
-                        )
-                    )
-                }
+                    selected = realtimeMessagePolicy?.mode == "RAM",
+                    enabled = false
+                ) {}
                 PersistenceOption(
                     title = "Persistencia duradera (PostgreSQL)",
                     description = "Recomendada para emergencias. Los mensajes sobreviven reinicios y esperan al destinatario.",
-                    selected = conversation.persistenceMode == MessagePersistenceMode.POSTGRESQL
-                ) {
-                    viewModel.updateConversationSettings(
-                        id,
-                        conversation.settings().copy(
-                            persistenceMode = MessagePersistenceMode.POSTGRESQL
-                        )
-                    )
-                }
+                    selected = false,
+                    enabled = false
+                ) {}
                 Text(
-                    "La selección se guarda por conversación en este dispositivo. La persistencia en RAM "
-                            + "y PostgreSQL todavía necesita el contrato de servidor; mientras tanto, "
-                            + "los mensajes pendientes siguen en la cola local.",
+                    realtimeMessagePolicy?.let { policy ->
+                        "Política efectiva del servidor: ${policy.mode}. " +
+                            if (policy.mode == "RAM") {
+                                "TTL ${policy.messageTtlSeconds}s; máximo " +
+                                    "${policy.maxMessagesPerRecipient} mensajes y " +
+                                    "${policy.maxBytesPerRecipient} bytes por destinatario; " +
+                                    "${policy.maxBytesGlobal} bytes globales."
+                            } else {
+                                "Rust no conserva mensajes pendientes."
+                            }
+                    } ?: "No se pudo consultar la política efectiva del servidor.",
                     Modifier.padding(top = 8.dp, bottom = 20.dp),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall
@@ -315,16 +308,17 @@ private fun PersistenceOption(
     title: String,
     description: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onSelected: () -> Unit
 ) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onSelected)
+            .clickable(enabled = enabled, onClick = onSelected)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        RadioButton(selected = selected, onClick = onSelected)
+        RadioButton(selected = selected, onClick = onSelected, enabled = enabled)
         Column(Modifier.padding(start = 8.dp)) {
             Text(title)
             Text(

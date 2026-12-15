@@ -182,7 +182,7 @@ private fun MessageRow(message: LocalMessage) {
             if (message.isMine) {
                 Text(
                     when (message.deliveryState) {
-                        "QUEUED" -> "◷"
+                        "PENDING", "SENDING", "QUEUED" -> "◷"
                         "SENT" -> "✓"
                         "DELIVERED" -> "✓✓"
                         else -> "!"

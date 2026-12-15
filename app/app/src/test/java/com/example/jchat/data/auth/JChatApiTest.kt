@@ -293,6 +293,40 @@ class JChatApiTest {
             authorization.set(it.requestHeaders.getFirst("Authorization"))
         }
 
+        @Test
+        fun realtimeMessagePolicyUsesTheAuthenticatedServerPolicyEndpoint() = runBlocking {
+            val requestPath = AtomicReference<String>()
+            val authorization = AtomicReference<String>()
+            val server = testServer(
+                "/api/realtime/message-policy",
+                200,
+                JSONObject()
+                    .put("mode", "RAM")
+                    .put("messageTtlSeconds", 3600)
+                    .put("maxMessagesPerRecipient", 100)
+                    .put("maxBytesPerRecipient", 1024)
+                    .put("maxBytesGlobal", 4096)
+                    .put("cleanupIntervalSeconds", 30)
+            ) {
+                requestPath.set(it.requestURI.path)
+                authorization.set(it.requestHeaders.getFirst("Authorization"))
+            }
+
+            try {
+                val policy = JChatApi.realtimeMessagePolicy(
+                    serverOrigin(server),
+                    "session-token"
+                )
+                assertEquals("/api/realtime/message-policy", requestPath.get())
+                assertEquals("Bearer session-token", authorization.get())
+                assertEquals("RAM", policy.mode)
+                assertEquals(3600L, policy.messageTtlSeconds)
+                assertEquals(100, policy.maxMessagesPerRecipient)
+            } finally {
+                server.stop(0)
+            }
+        }
+
         try {
             assertEquals("server-1", JChatApi.serverId(serverOrigin(server), "session-token"))
             assertEquals("/api/identities/server", requestPath.get())

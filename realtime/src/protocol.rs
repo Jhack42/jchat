@@ -6,9 +6,15 @@ use uuid::Uuid;
 pub enum ClientEvent {
     Send {
         message_id: Uuid,
+        #[serde(default)]
+        conversation_id: Option<String>,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
         encrypted_payload: String,
+        #[serde(default)]
+        client_created_at: Option<u64>,
+        #[serde(default)]
+        sender_sequence: Option<u64>,
     },
     Acknowledgment {
         message_id: Uuid,
@@ -32,15 +38,23 @@ pub enum ServerEvent {
     },
     Delivery {
         message_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
         encrypted_payload: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_created_at: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_sequence: Option<u64>,
+        accepted_at: u64,
     },
     Acknowledgment {
         message_id: Uuid,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
         status: &'static str,
+        accepted_at: Option<u64>,
     },
     Read {
         message_id: Uuid,
@@ -74,14 +88,20 @@ mod tests {
         let ciphertext = "mls-envelope-base64url-example";
         let payload = ServerEvent::Delivery {
             message_id: Uuid::from_u128(1),
+            conversation_id: Some("conversation-1".to_owned()),
             sender_identity_id: Uuid::from_u128(2),
             sender_device_id: Uuid::from_u128(3),
             encrypted_payload: ciphertext.to_owned(),
+            client_created_at: Some(1_700_000_000_000),
+            sender_sequence: Some(7),
+            accepted_at: 1_700_000_000_100,
         }
         .json();
         let decoded: Value = serde_json::from_str(&payload).unwrap();
 
         assert_eq!(decoded["encrypted_payload"], ciphertext);
+        assert_eq!(decoded["client_created_at"], 1_700_000_000_000_u64);
+        assert_eq!(decoded["sender_sequence"], 7_u64);
         assert!(!payload.contains("plaintext"));
     }
 

@@ -1,8 +1,8 @@
 # JChat Realtime
 
-Gateway WebSocket en Rust, Axum y Tokio. Este primer corte valida tokens de
-Realtime RS256 de Quarkus y reenvía paquetes cifrados solo a conexiones activas.
-No descifra ni persiste mensajes.
+Gateway WebSocket en Rust, Axum y Tokio. Valida tokens Realtime RS256 de
+Quarkus, reenvía paquetes opacos y puede conservar temporalmente mensajes
+pendientes en RAM. No descifra mensajes ni usa PostgreSQL.
 
 ## Alcance actual
 
@@ -22,6 +22,8 @@ No descifra ni persiste mensajes.
   revocación distribuida inmediata. Un destinatario desconectado no recibe una
   entrega posterior automáticamente: Rust avisa al emisor conectado cuando el
   destinatario vuelve y el emisor reintenta con el mismo `message_id`.
+- `NONE` no conserva mensajes pendientes. `RAM` conserva sobres cifrados
+  temporalmente con TTL y límites por destinatario/globales.
 
 ## Ejecutar
 
@@ -45,6 +47,22 @@ Luego inicia el gateway:
 ```powershell
 cargo run --release -- run
 ```
+
+La modalidad se configura con `REALTIME_MESSAGE_PERSISTENCE_MODE`:
+
+- `NONE` (predeterminado): no conserva mensajes pendientes.
+- `RAM`: conserva mensajes hasta el TTL o la confirmación de entrega.
+- `POSTGRESQL`: se rechaza explícitamente; todavía no está implementado.
+
+En modo RAM, también puedes configurar:
+
+- `REALTIME_RAM_MESSAGE_TTL_SECONDS` (86400).
+- `REALTIME_RAM_MAX_MESSAGES_PER_RECIPIENT` (1000).
+- `REALTIME_RAM_MAX_BYTES_PER_RECIPIENT` (16777216).
+- `REALTIME_RAM_MAX_BYTES_GLOBAL` (134217728).
+- `REALTIME_RAM_CLEANUP_INTERVAL_SECONDS` (60).
+
+El valor debe coincidir con `REALTIME_MESSAGE_PERSISTENCE_MODE` en Quarkus.
 
 Si falta la clave pública o no es un PEM RSA válido, el inicio ofrece un menú
 para generarla o reintentar después de colocar el PEM. No se sobrescriben
@@ -156,7 +174,7 @@ así como el formato exacto de las firmas, están en
 El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 
 ```json
-{"type":"send","message_id":"UUID","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url"}
+{"type":"send","message_id":"UUID","conversation_id":"string opcional","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url","client_created_at":1700000000000,"sender_sequence":1}
 {"type":"acknowledgment","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 {"type":"read","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 {"type":"recipient_online","recipient_identity_id":"UUID","recipient_device_id":"UUID"}
@@ -164,6 +182,12 @@ El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el
 permiso `realtime:send`; el token también debe incluir `realtime:connect`.
+Los campos nuevos son opcionales para compatibilidad con clientes anteriores.
+`client_created_at` y `sender_sequence` se conservan durante reintentos.
+La respuesta `acknowledgment` puede indicar `accepted_forwarded`,
+`accepted_queued`, `duplicate_accepted`, `recipient_offline`,
+`rejected_invalid`, `rejected_unauthorized`, `rejected_expired` o
+`rejected_capacity`.
 Entregas y ACKs se aceptan solo mientras la ruta del mensaje exista en memoria.
 El evento `read` se acepta únicamente para una entrega pendiente y reenvía
 `ServerEvent::Read` al remitente. El gateway no descifra ni persiste el payload.
