@@ -76,6 +76,7 @@ fun IdentitySecurityScreen(
     var recoveryMaterial by remember { mutableStateOf<RecoveryPhraseMaterial?>(null) }
     var hasLocalIdentityKey by remember { mutableStateOf(false) }
     var hasActiveLocalDevice by remember { mutableStateOf(false) }
+    var deviceAuthorizationNotice by remember { mutableStateOf<String?>(null) }
     var pendingDeviceAuthorizations by remember {
         mutableStateOf<List<PendingDeviceAuthorization>>(emptyList())
     }
@@ -230,6 +231,7 @@ fun IdentitySecurityScreen(
         working = true
         error = null
         errorDiagnostic = null
+        deviceAuthorizationNotice = null
         scope.launch {
             var generated: IdentityKeyMaterial? = null
             var storedCredentials: com.example.jchat.data.local.StoredIdentityCredentials? = null
@@ -357,7 +359,9 @@ fun IdentitySecurityScreen(
                         challenge.requestId,
                         proof
                     )
-                    error = "Solicitud creada. Aprueba este dispositivo desde otro dispositivo autorizado."
+                    deviceAuthorizationNotice =
+                        "Solicitud creada. Aprueba este dispositivo desde otro dispositivo autorizado " +
+                            "y después presiona «Comprobar aprobación»."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -375,6 +379,8 @@ fun IdentitySecurityScreen(
             if (working) return
             working = true
             error = null
+            errorDiagnostic = null
+            deviceAuthorizationNotice = null
             scope.launch {
                 var deviceKey: StoredDeviceKey? = null
                 try {
@@ -386,7 +392,13 @@ fun IdentitySecurityScreen(
                     val authorized = JChatApi.identityDevices(serverUrl, sessionToken).firstOrNull {
                         it.status == "ACTIVE" &&
                             it.signingPublicKey == IdentityProtocol.encode(deviceKey.publicKey)
-                    } ?: throw IllegalStateException("La solicitud todavía está pendiente de aprobación.")
+                    }
+                    if (authorized == null) {
+                        deviceAuthorizationNotice =
+                            "La solicitud sigue pendiente. Apruébala desde otro dispositivo autorizado " +
+                                "y vuelve a presionar «Comprobar aprobación»."
+                        return@launch
+                    }
                     store.markStandaloneDeviceAuthorized(
                         serverUrl,
                         account.userId,
@@ -413,6 +425,7 @@ fun IdentitySecurityScreen(
                     sessionToken = updatedToken
                     onSessionTokenUpdated(updatedToken)
                     hasActiveLocalDevice = true
+                    deviceAuthorizationNotice = "Dispositivo autorizado correctamente."
                     refresh(updatedToken)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -431,6 +444,8 @@ fun IdentitySecurityScreen(
             if (working) return
             working = true
             error = null
+            errorDiagnostic = null
+            deviceAuthorizationNotice = null
             scope.launch {
                 var deviceKey: StoredDeviceKey? = null
                 try {
@@ -463,6 +478,7 @@ fun IdentitySecurityScreen(
                     pendingDeviceAuthorizations = pendingDeviceAuthorizations.filterNot {
                         it.requestId == request.requestId
                     }
+                    deviceAuthorizationNotice = "Solicitud aprobada. El otro dispositivo puede comprobarla."
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -834,6 +850,20 @@ fun IdentitySecurityScreen(
                                 Text("Comprobar aprobación")
                             }
                         }
+                    }
+                }
+
+                deviceAuthorizationNotice?.let { notice ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = .45f)
+                        )
+                    ) {
+                        Text(
+                            notice,
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
                     }
                 }
 

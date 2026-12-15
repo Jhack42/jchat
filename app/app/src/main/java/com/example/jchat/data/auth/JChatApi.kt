@@ -359,7 +359,8 @@ object JChatApi {
                 path = "/api/identities/devices/requests/$requestId/proof",
                 method = "POST",
                 token = token,
-                body = JSONObject().put("requesterProof", IdentityProtocol.encode(requesterProof))
+                body = JSONObject().put("requesterProof", IdentityProtocol.encode(requesterProof)),
+                allowEmptyResponse = true
             )
     }
 
@@ -711,7 +712,8 @@ object JChatApi {
         method: String,
         token: String? = null,
         body: JSONObject? = null,
-        timeoutMillis: Int = 10_000
+        timeoutMillis: Int = 10_000,
+        allowEmptyResponse: Boolean = false
     ): JSONObject = withContext(Dispatchers.IO) {
         val connection = (URL("${serverUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -732,6 +734,9 @@ object JChatApi {
             val statusCode = connection.responseCode
             val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
             val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (allowEmptyResponse && statusCode in 200..299 && responseText.isBlank()) {
+                return@withContext JSONObject()
+            }
             val response = try {
                 JSONObject(responseText)
             } catch (_: Exception) {

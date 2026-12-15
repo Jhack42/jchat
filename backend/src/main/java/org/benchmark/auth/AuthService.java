@@ -6,6 +6,7 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import jakarta.transaction.Transactional;
 import org.mindrot.jbcrypt.BCrypt;
+import org.benchmark.identity.IdentityCrypto;
 import org.benchmark.identity.UserIdentityLink;
 import org.jboss.logging.Logger;
 
@@ -56,7 +57,13 @@ public class AuthService {
             boolean correoVerificado,
             boolean esAdministrador,
             boolean puedeBorrar,
-            boolean puedeCambiarRol) {
+            boolean puedeCambiarRol,
+            String identityId,
+            String identityRef,
+            String identityStatus,
+            long deviceCount,
+            long activeDeviceCount,
+            boolean recoveryKeyConfigured) {
     }
 
     private record AuthenticatedUser(UserAccount user, List<String> roles) {
@@ -667,6 +674,7 @@ public class AuthService {
     @Transactional
     public List<AdministratorUser> administratorUsers(long currentAdministratorId) {
         Set<Long> administratorIds = administratorIds();
+        Map<Long, IdentitySummary> identitySummaries = identitySummaries();
         return entityManager.createQuery(
                         "FROM UserAccount u ORDER BY u.createdAt DESC, u.id DESC",
                         UserAccount.class)
@@ -680,6 +688,9 @@ public class AuthService {
                     if (name.isBlank()) {
                         name = user.username;
                     }
+                    IdentitySummary summary = identitySummaries.getOrDefault(
+                            user.id,
+                            IdentitySummary.empty());
                     boolean canDelete = !user.id.equals(currentAdministratorId)
                             && (!administratorIds.contains(user.id) || administratorIds.size() > 1);
                     return new AdministratorUser(
@@ -689,9 +700,79 @@ public class AuthService {
                             user.emailVerified,
                             administratorIds.contains(user.id),
                             canDelete,
-                            !user.id.equals(currentAdministratorId));
+                            !user.id.equals(currentAdministratorId),
+                            summary.identityId(),
+                            summary.identityRef(),
+                            summary.identityStatus(),
+                            summary.deviceCount(),
+                            summary.activeDeviceCount(),
+                            summary.recoveryKeyConfigured());
                 })
                 .toList();
+    }
+
+    private Map<Long, IdentitySummary> identitySummaries() {
+        @SuppressWarnings("unchecked")
+        List<Object[]> rows = entityManager.createNativeQuery("""
+                        SELECT u.id,
+                               i.identidad_id,
+                               i.clave_publica_identidad,
+                               i.estado,
+                               COALESCE(d.device_count, 0),
+                               COALESCE(d.active_device_count, 0),
+                               COALESCE(r.recovery_key_configured, FALSE)
+                        FROM "user" u
+                        LEFT JOIN vinculos_cuenta_identidad l ON l.user_id = u.id
+                        LEFT JOIN identidades i ON i.identidad_id = l.identidad_id
+                        LEFT JOIN (
+                            SELECT identidad_id,
+                                   COUNT(*) AS device_count,
+                                   COUNT(*) FILTER (WHERE estado = 'ACTIVE') AS active_device_count
+                            FROM identidad_dispositivos
+                            GROUP BY identidad_id
+                        ) d ON d.identidad_id = i.identidad_id
+                        LEFT JOIN (
+                            SELECT identidad_id, TRUE AS recovery_key_configured
+                            FROM identidad_claves_recuperacion
+                            WHERE estado = 'ACTIVE'
+                        ) r ON r.identidad_id = i.identidad_id
+                        """)
+                .getResultList();
+
+        return rows.stream()
+                .filter(row -> row[1] != null)
+                .collect(Collectors.toMap(
+                        row -> ((Number) row[0]).longValue(),
+                        row -> {
+                            UUID identityId = (UUID) row[1];
+                            String identityRef;
+                            try {
+                                identityRef = IdentityCrypto.identityRef((byte[]) row[2]);
+                            } catch (Exception exception) {
+                                throw new IllegalStateException(
+                                        "No se pudo calcular la referencia global de la identidad.",
+                                        exception);
+                            }
+                            return new IdentitySummary(
+                                    identityId.toString(),
+                                    identityRef,
+                                    (String) row[3],
+                                    ((Number) row[4]).longValue(),
+                                    ((Number) row[5]).longValue(),
+                                    (Boolean) row[6]);
+                        }));
+    }
+
+    private record IdentitySummary(
+            String identityId,
+            String identityRef,
+            String identityStatus,
+            long deviceCount,
+            long activeDeviceCount,
+            boolean recoveryKeyConfigured) {
+        private static IdentitySummary empty() {
+            return new IdentitySummary(null, null, null, 0, 0, false);
+        }
     }
 
     @Transactional

@@ -19,6 +19,12 @@ type RegisteredUser = {
   esAdministrador: boolean;
   puedeBorrar: boolean;
   puedeCambiarRol: boolean;
+  identityId: string | null;
+  identityRef: string | null;
+  identityStatus: string | null;
+  deviceCount: number;
+  activeDeviceCount: number;
+  recoveryKeyConfigured: boolean;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -40,7 +46,17 @@ function isUsersResponse(value: unknown): value is { users: RegisteredUser[] } {
         typeof user.correoVerificado === "boolean" &&
         typeof user.esAdministrador === "boolean" &&
         typeof user.puedeBorrar === "boolean" &&
-        typeof user.puedeCambiarRol === "boolean",
+        typeof user.puedeCambiarRol === "boolean" &&
+        (user.identityId === null || typeof user.identityId === "string") &&
+        (user.identityRef === null || typeof user.identityRef === "string") &&
+        (user.identityStatus === null || typeof user.identityStatus === "string") &&
+        typeof user.deviceCount === "number" &&
+        Number.isSafeInteger(user.deviceCount) &&
+        user.deviceCount >= 0 &&
+        typeof user.activeDeviceCount === "number" &&
+        Number.isSafeInteger(user.activeDeviceCount) &&
+        user.activeDeviceCount >= 0 &&
+        typeof user.recoveryKeyConfigured === "boolean",
     )
   );
 }
@@ -218,7 +234,7 @@ export function RegisteredUsers() {
           </p>
         ) : users.length > 0 ? (
           <div className="mt-8 overflow-x-auto rounded-2xl border border-slate-200 dark:border-[#374248]">
-            <table className="w-full min-w-[50rem] divide-y divide-slate-200 text-left dark:divide-[#374248]">
+            <table className="w-full min-w-[72rem] divide-y divide-slate-200 text-left dark:divide-[#374248]">
               <thead className="bg-slate-50 dark:bg-[#202c33]">
                 <tr>
                   <th
@@ -244,6 +260,12 @@ export function RegisteredUsers() {
                     scope="col"
                   >
                     Verificación
+                  </th>
+                  <th
+                    className="px-5 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#aebac1]"
+                    scope="col"
+                  >
+                    Identidad
                   </th>
                   <th
                     className="px-5 py-3 text-right text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-[#aebac1]"
@@ -291,6 +313,43 @@ export function RegisteredUsers() {
                         )}
                         {user.correoVerificado ? "Verificado" : "Pendiente"}
                       </span>
+                    </td>
+                    <td className="max-w-96 px-5 py-4">
+                      {user.identityRef ? (
+                        <div>
+                          <p
+                            className="truncate font-mono text-xs text-slate-700 dark:text-[#d1d7db]"
+                            title={user.identityRef}
+                          >
+                            {user.identityRef}
+                          </p>
+                          {user.identityId && (
+                            <p
+                              className="mt-1 truncate font-mono text-[0.7rem] text-slate-400 dark:text-[#8696a0]"
+                              title={user.identityId}
+                            >
+                              ID local: {user.identityId}
+                            </p>
+                          )}
+                          <p className="mt-1 text-xs text-slate-500 dark:text-[#aebac1]">
+                            {user.identityStatus === "ACTIVE"
+                              ? "Vinculada"
+                              : user.identityStatus ?? "Estado desconocido"}
+                            {" · "}
+                            {user.activeDeviceCount} autorizado
+                            {user.activeDeviceCount === 1 ? "" : "s"} de {user.deviceCount}
+                          </p>
+                          {user.recoveryKeyConfigured && (
+                            <p className="mt-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                              Recuperación registrada
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:bg-[#202c33] dark:text-[#aebac1]">
+                          Sin identidad
+                        </span>
+                      )}
                     </td>
                     <td className="px-5 py-4">
                       <div className="flex justify-end gap-2">

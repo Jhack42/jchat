@@ -123,7 +123,13 @@ class AdminUsersResourceTest {
                         true,
                         false,
                         true,
-                        true));
+                        true,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0,
+                        false));
             }
         };
         resource.authSupport = new AuthControllerSupport() {
