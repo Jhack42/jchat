@@ -438,9 +438,12 @@ public class IdentityResource {
 
     @POST
     @Path("/devices/{deviceId}/realtime-token")
+    @Consumes(MediaType.APPLICATION_JSON)
     @Transactional
     public Map<String, Object> realtimeToken(@Context HttpHeaders headers,
-                                             @PathParam("deviceId") UUID deviceId) throws Exception {
+                                             @PathParam("deviceId") UUID deviceId,
+                                             RealtimeTokenRequest request) throws Exception {
+        require(request != null, 400, "Solicitud JSON requerida");
         UserAccount user = authenticatedVerifiedUser(headers);
         Identity identity = identityFor(user);
         IdentityDevice device = entityManager.find(IdentityDevice.class, deviceId);
@@ -663,6 +666,9 @@ public class IdentityResource {
     }
 
     public record DeviceChallenge(UUID requestId, String nonce, long expiresAt) {
+    }
+
+    public record RealtimeTokenRequest() {
     }
 
     public record DeviceProofRequest(String requesterProof) {

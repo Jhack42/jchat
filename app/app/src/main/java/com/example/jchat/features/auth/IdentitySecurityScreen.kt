@@ -163,24 +163,42 @@ fun IdentitySecurityScreen(
         refresh(sessionToken)
     }
 
-    fun reportFailure(failure: Exception, operation: String = "Operación de identidad") {
+    fun reportFailure(
+        failure: Exception,
+        operation: String = "Operación de identidad",
+        lastCompletedStep: String? = null
+    ) {
         error = failure.message ?: "No se pudo completar la operación criptográfica."
-        errorDiagnostic = buildIdentityErrorDiagnostic(serverUrl, operation, failure)
+        errorDiagnostic = buildIdentityErrorDiagnostic(
+            serverUrl,
+            operation,
+            failure,
+            lastCompletedStep
+        )
         diagnosticCopied = false
         identityStatus?.identityRef?.let { identityRef ->
-            localRecoveryStatus = "ERROR"
-            val savedState = store.recoveryState(serverUrl, account.userId, identityRef)
-            store.saveRecoveryState(
-                serverUrl,
-                account.userId,
-                identityRef,
-                "ERROR",
-                recoveryStatus?.keyId ?: savedState?.keyId,
-                recoveryStatus?.protocolVersion ?: savedState?.protocolVersion,
-                recoveryStatus?.registeredAt?.let {
-                    runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
-                } ?: savedState?.configuredAt
-            )
+            try {
+                localRecoveryStatus = "ERROR"
+                val savedState = store.recoveryState(serverUrl, account.userId, identityRef)
+                store.saveRecoveryState(
+                    serverUrl,
+                    account.userId,
+                    identityRef,
+                    "ERROR",
+                    recoveryStatus?.keyId ?: savedState?.keyId,
+                    recoveryStatus?.protocolVersion ?: savedState?.protocolVersion,
+                    recoveryStatus?.registeredAt?.let {
+                        runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+                    } ?: savedState?.configuredAt
+                )
+            } catch (stateFailure: Exception) {
+                error = "$error\nNo se pudo guardar el estado local de Recovery Key."
+                errorDiagnostic = buildString {
+                    append(errorDiagnostic.orEmpty())
+                    appendLine("local_state_error_class=${stateFailure.javaClass.name}")
+                    append("local_state_error_message=${redactDiagnostic(stateFailure.message.orEmpty())}")
+                }
+            }
         }
     }
 
@@ -279,13 +297,13 @@ fun IdentitySecurityScreen(
         val material = recoveryMaterial ?: return
         val identityRef = identityStatus?.identityRef ?: return
         if (working) return
-        val phraseWords = String(material.words).split(' ')
-        val confirmed = confirmationPositions.indices.all { fieldIndex ->
-            confirmationWords[fieldIndex].trim().equals(
-                phraseWords[confirmationPositions[fieldIndex]],
-                ignoreCase = true
-            )
-        }
+        val expectedWords = confirmationPositions.map { recoveryPhraseWord(material.words, it) }
+        val confirmed = confirmationPositions.size == 3 &&
+            confirmationWords.size == confirmationPositions.size &&
+            expectedWords.all { it != null } &&
+            confirmationWords.indices.all { fieldIndex ->
+                confirmationWords[fieldIndex].trim().equals(expectedWords[fieldIndex], ignoreCase = true)
+            }
         if (!confirmed) {
             error = "Las palabras de confirmación no coinciden con la frase mostrada."
             errorDiagnostic = null
@@ -298,9 +316,11 @@ fun IdentitySecurityScreen(
         scope.launch {
             var identityKey: StoredIdentityKey? = null
             var deviceKey: StoredDeviceKey? = null
+            var lastCompletedStep = "confirmation_words_validated"
             try {
                 identityKey = store.identityKey(identityRef)
                     ?: throw IllegalStateException("No se encontró la clave privada local de identidad.")
+                lastCompletedStep = "identity_private_key_loaded"
                 var remoteDevice = store.activeDeviceKey(serverUrl, account.userId, identityRef)
                 if (remoteDevice == null) {
                     val pending = store.pendingDeviceKey(serverUrl, account.userId, identityRef)
@@ -312,6 +332,7 @@ fun IdentitySecurityScreen(
                     } ?: throw IllegalStateException(
                         "Este dispositivo todavía no está autorizado en el servidor."
                     )
+                    lastCompletedStep = "authorized_device_found"
                     store.markIdentityBootstrapped(
                         serverUrl,
                         account.userId,
@@ -321,20 +342,24 @@ fun IdentitySecurityScreen(
                     )
                     pending.close()
                     remoteDevice = store.activeDeviceKey(serverUrl, account.userId, identityRef)
+                    lastCompletedStep = "device_key_linked_locally"
                 }
                 deviceKey = remoteDevice
                     ?: throw IllegalStateException("No se encontró la clave privada local del dispositivo.")
                 val deviceId = deviceKey.deviceId
                     ?: throw IllegalStateException("El dispositivo local no está vinculado al servidor.")
+                lastCompletedStep = "device_private_key_loaded"
 
                 var currentToken = sessionToken
                 val currentIdentity = JChatApi.currentIdentity(serverUrl, currentToken)
+                lastCompletedStep = "current_identity_loaded"
                 if (currentIdentity.sessionDeviceId != deviceId) {
                     val binding = JChatApi.requestSessionDeviceBinding(
                         serverUrl,
                         currentToken,
                         deviceId
                     )
+                    lastCompletedStep = "session_binding_challenge_received"
                     check(binding.userId == account.userId &&
                         binding.identityId == currentIdentity.identityId &&
                         binding.identityRef == identityRef &&
@@ -359,6 +384,7 @@ fun IdentitySecurityScreen(
                     )
                     sessionToken = currentToken
                     onSessionTokenUpdated(currentToken)
+                    lastCompletedStep = "session_bound_to_device"
                 }
 
                 val challenge = JChatApi.requestRecoveryKeyChallenge(
@@ -366,6 +392,7 @@ fun IdentitySecurityScreen(
                     currentToken,
                     material.publicKey
                 )
+                lastCompletedStep = "recovery_registration_challenge_received"
                 check(challenge.identityRef == identityRef &&
                     challenge.identityId == identityStatus?.identityId &&
                     challenge.userId == account.userId &&
@@ -376,6 +403,7 @@ fun IdentitySecurityScreen(
                     challenge.recoveryPublicKey == IdentityProtocol.encode(material.publicKey)) {
                     "El servidor devolvió un desafío vinculado a otra clave."
                 }
+                lastCompletedStep = "recovery_registration_challenge_validated"
                 val identitySignature = IdentityKeyService.sign(
                     identityKey.privateSeed,
                     IdentityProtocol.recoveryAuthorizationMessage(challenge)
@@ -391,6 +419,7 @@ fun IdentitySecurityScreen(
                         IdentityProtocol.recoveryProofMessage(challenge)
                     )
                 }
+                lastCompletedStep = "recovery_key_proof_signed"
                 val result = JChatApi.confirmRecoveryKey(
                     serverUrl,
                     currentToken,
@@ -400,9 +429,11 @@ fun IdentitySecurityScreen(
                     deviceSignature,
                     recoverySignature
                 )
+                lastCompletedStep = "backend_confirmation_received"
                 check(result.configured && result.status == "ACTIVE") {
                     "El servidor no confirmó el registro de la Recovery Key."
                 }
+                lastCompletedStep = "backend_confirmation_validated"
                 recoveryStatus = result
                 localRecoveryStatus = "REGISTERED"
                 store.saveRecoveryState(
@@ -414,12 +445,13 @@ fun IdentitySecurityScreen(
                     result.protocolVersion,
                     result.registeredAt?.let { Instant.parse(it).toEpochMilli() }
                 )
+                lastCompletedStep = "local_recovery_state_saved"
                 recoveryMaterial = null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 refresh(sessionToken)
-                reportFailure(failure, "Registrar Recovery Key")
+                reportFailure(failure, "Registrar Recovery Key", lastCompletedStep)
             } finally {
                 identityKey?.close()
                 deviceKey?.close()
@@ -711,16 +743,38 @@ fun IdentitySecurityScreen(
     }
 }
 
+internal fun recoveryPhraseWord(words: CharArray, targetWordIndex: Int): String? {
+    if (targetWordIndex < 0) return null
+    var wordIndex = 0
+    var wordStart = 0
+    for (characterIndex in 0..words.size) {
+        if (characterIndex != words.size && words[characterIndex] != ' ') continue
+        if (wordIndex == targetWordIndex) {
+            return if (characterIndex > wordStart) {
+                String(words, wordStart, characterIndex - wordStart)
+            } else {
+                null
+            }
+        }
+        wordIndex++
+        wordStart = characterIndex + 1
+    }
+    return null
+}
+
 internal fun buildIdentityErrorDiagnostic(
     serverUrl: String,
     operation: String,
-    failure: Exception
+    failure: Exception,
+    lastCompletedStep: String? = null
 ): String {
     val apiFailure = failure as? JChatApiException
     return buildString {
         appendLine("captured_at_utc=${Instant.now()}")
         appendLine("server_origin=${redactDiagnostic(serverUrl)}")
         appendLine("operation=${apiFailure?.let { "${it.method} ${it.path}" } ?: operation}")
+        if (apiFailure != null) appendLine("operation_label=${redactDiagnostic(operation)}")
+        lastCompletedStep?.let { appendLine("last_completed_step=$it") }
         appendLine("exception_class=${failure.javaClass.name}")
         appendLine("exception_message=${redactDiagnostic(failure.message.orEmpty())}")
         if (apiFailure != null) {

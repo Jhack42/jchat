@@ -280,7 +280,8 @@ object JChatApi {
         serverUrl = serverUrl,
         path = "/api/identities/devices/${URLEncoder.encode(deviceId, "UTF-8")}/realtime-token",
         method = "POST",
-        token = token
+        token = token,
+        body = JSONObject()
     ).getString("accessToken")
 
     suspend fun identityDevices(serverUrl: String, token: String): List<RemoteIdentityDevice> {
