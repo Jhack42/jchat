@@ -74,6 +74,7 @@ fun IdentitySecurityScreen(
     var recoveryStatus by remember { mutableStateOf<RemoteRecoveryKeyStatus?>(null) }
     var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
     var recoveryMaterial by remember { mutableStateOf<RecoveryPhraseMaterial?>(null) }
+    var hasLocalIdentityKey by remember { mutableStateOf(false) }
     var hasActiveLocalDevice by remember { mutableStateOf(false) }
     var pendingDeviceAuthorizations by remember {
         mutableStateOf<List<PendingDeviceAuthorization>>(emptyList())
@@ -86,6 +87,7 @@ fun IdentitySecurityScreen(
     var diagnosticCopied by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
     var confirmationWords by remember(recoveryMaterial) { mutableStateOf(List(3) { "" }) }
+    val confirmationError = "Las palabras de confirmación no coinciden con la frase mostrada."
 
     val confirmationPositions = remember(recoveryMaterial) {
         if (recoveryMaterial == null) emptyList()
@@ -96,7 +98,8 @@ fun IdentitySecurityScreen(
     }
 
     DisposableEffect(recoveryMaterial) {
-        onDispose { recoveryMaterial?.close() }
+        val materialToClose = recoveryMaterial
+        onDispose { materialToClose?.close() }
     }
 
     LaunchedEffect(diagnosticCopied) {
@@ -113,12 +116,14 @@ fun IdentitySecurityScreen(
         statusUnavailable = false
         identityStatus = null
         recoveryStatus = null
+        hasLocalIdentityKey = false
         pendingDeviceAuthorizations = emptyList()
         localRecoveryStatus = null
         try {
             val identity = JChatApi.currentIdentity(serverUrl, currentToken)
             identityStatus = identity
             if (identity.configured && identity.identityRef != null) {
+                hasLocalIdentityKey = store.identityKeyId(identity.identityRef) != null
                 recoveryStatus = JChatApi.recoveryKeyStatus(serverUrl, currentToken)
                 val remote = recoveryStatus!!
                 val activeDevice = store.activeDeviceKey(
@@ -160,6 +165,7 @@ fun IdentitySecurityScreen(
             } else {
                 recoveryStatus = null
                 localRecoveryStatus = null
+                hasLocalIdentityKey = false
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -471,17 +477,19 @@ fun IdentitySecurityScreen(
         val material = recoveryMaterial ?: return
         val identityRef = identityStatus?.identityRef ?: return
         if (working) return
-        val expectedWords = confirmationPositions.map { recoveryPhraseWord(material.words, it) }
-        val confirmed = confirmationPositions.size == 3 &&
-            confirmationWords.size == confirmationPositions.size &&
-            expectedWords.all { it != null } &&
-            confirmationWords.indices.all { fieldIndex ->
-                normalizeRecoveryConfirmation(confirmationWords[fieldIndex])
-                    .equals(expectedWords[fieldIndex], ignoreCase = true)
-            }
-        if (!confirmed) {
-            error = "Las palabras de confirmación no coinciden con la frase mostrada."
-            errorDiagnostic = null
+        val mismatchedPositions = recoveryConfirmationMismatchPositions(
+            material.words,
+            confirmationPositions,
+            confirmationWords
+        )
+        if (mismatchedPositions.isNotEmpty()) {
+            error = confirmationError
+            errorDiagnostic = buildRecoveryConfirmationDiagnostic(
+                confirmationPositions,
+                confirmationWords,
+                mismatchedPositions
+            )
+            diagnosticCopied = false
             return
         }
 
@@ -494,7 +502,12 @@ fun IdentitySecurityScreen(
             var lastCompletedStep = "confirmation_words_validated"
             try {
                 identityKey = store.identityKey(identityRef)
-                    ?: throw IllegalStateException("No se encontró la clave privada local de identidad.")
+                    ?: throw IllegalStateException(
+                        "No se encontró la clave privada local de identidad. " +
+                            "La frase de recuperación no puede reconstruirla; restaura los datos " +
+                            "de esta aplicación desde el dispositivo que creó la identidad o usa " +
+                            "otro dispositivo autorizado."
+                    )
                 lastCompletedStep = "identity_private_key_loaded"
                 var remoteDevice = store.activeDeviceKey(serverUrl, account.userId, identityRef)
                 if (remoteDevice == null) {
@@ -860,6 +873,28 @@ fun IdentitySecurityScreen(
                     TextButton(onClick = ::revokeRecoveryKey, enabled = !working) {
                         Text("Revocar Recovery Key")
                     }
+                } else if (!hasLocalIdentityKey) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = .35f)
+                        )
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "La clave privada local de identidad no está disponible.",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "La frase de recuperación no puede reconstruir esta clave. Restaura los " +
+                                    "datos de la aplicación desde el dispositivo que creó la identidad " +
+                                    "o autoriza este dispositivo desde otro dispositivo autorizado.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 } else if (recoveryMaterial == null) {
                     if (localStatus == "PENDING") {
                         Text(
@@ -901,6 +936,11 @@ fun IdentitySecurityScreen(
                             onValueChange = { value ->
                                 confirmationWords = confirmationWords.toMutableList().also {
                                     it[fieldIndex] = value.take(24)
+                                }
+                                if (error == confirmationError) {
+                                    error = null
+                                    errorDiagnostic = null
+                                    diagnosticCopied = false
                                 }
                             },
                             label = { Text("Palabra ${wordIndex + 1}") },
@@ -1005,6 +1045,40 @@ internal fun normalizeRecoveryConfirmation(value: String): String =
     value.trim()
         .replace(Regex("^\\s*[0-9]+\\s*[.:)]\\s*"), "")
         .trim()
+
+internal fun recoveryConfirmationMismatchPositions(
+    words: CharArray,
+    positions: List<Int>,
+    confirmations: List<String>
+): List<Int> {
+    if (positions.size != 3 || confirmations.size != positions.size) {
+        return listOf(0)
+    }
+
+    return positions.mapIndexedNotNull { fieldIndex, wordIndex ->
+        val expectedWord = recoveryPhraseWord(words, wordIndex)
+        val enteredWord = normalizeRecoveryConfirmation(confirmations[fieldIndex])
+        if (expectedWord == null ||
+            enteredWord.isEmpty() ||
+            !enteredWord.equals(expectedWord, ignoreCase = true)
+        ) {
+            wordIndex + 1
+        } else {
+            null
+        }
+    }
+}
+
+internal fun buildRecoveryConfirmationDiagnostic(
+    positions: List<Int>,
+    confirmations: List<String>,
+    mismatchedPositions: List<Int>
+): String = buildString {
+    appendLine("reason=confirmation_words_mismatch")
+    appendLine("requested_positions=${positions.joinToString(",") { (it + 1).toString() }}")
+    appendLine("mismatched_positions=${mismatchedPositions.joinToString(",")}")
+    append("empty_fields=${confirmations.count(String::isBlank)}")
+}
 
 internal fun buildIdentityErrorDiagnostic(
     serverUrl: String,
