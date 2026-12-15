@@ -38,6 +38,8 @@ class AppViewModel : ViewModel() {
     val conversations: StateFlow<List<LocalConversation>> = _conversations.asStateFlow()
     private val _messages = MutableStateFlow<List<LocalMessage>>(emptyList())
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
+    private val _messageSendError = MutableStateFlow<String?>(null)
+    val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _conversationSettingsError = MutableStateFlow<String?>(null)
     val conversationSettingsError: StateFlow<String?> = _conversationSettingsError.asStateFlow()
     private var messagesJob: Job? = null
@@ -49,6 +51,7 @@ class AppViewModel : ViewModel() {
     private var localIdentityId: String? = null
     private var localDeviceId: String? = null
     private var activeConversationId: String? = null
+    private var messagesRevision = 0L
     private val _realtimeMessagePolicy = MutableStateFlow<RealtimeMessagePolicy?>(null)
     val realtimeMessagePolicy: StateFlow<RealtimeMessagePolicy?> =
         _realtimeMessagePolicy.asStateFlow()
@@ -111,8 +114,12 @@ class AppViewModel : ViewModel() {
         activeConversationId = conversationId
         _messages.value = emptyList()
         messagesJob?.cancel()
+        val revision = messagesRevision
         messagesJob = viewModelScope.launch(Dispatchers.IO) {
-            _messages.value = requireNotNull(chatStore).messages(conversationId)
+            val loaded = requireNotNull(chatStore).messages(conversationId)
+            if (activeConversationId == conversationId && messagesRevision == revision) {
+                _messages.value = loaded
+            }
         }
     }
 
@@ -142,6 +149,7 @@ class AppViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             var pendingMessageId: String? = null
             var pendingStore: SqlCipherChatStore? = null
+            _messageSendError.value = null
             try {
                 val store = requireNotNull(chatStore)
                 pendingStore = store
@@ -161,7 +169,7 @@ class AppViewModel : ViewModel() {
                     recipientIdentityId = conversation.peerIdentityId,
                     recipientDeviceId = conversation.peerDeviceId
                 )
-                store.saveMessage(
+                val inserted = store.saveMessage(
                     messageId = messageId,
                     conversationId = conversationId,
                     senderIdentityRef = "local",
@@ -175,6 +183,20 @@ class AppViewModel : ViewModel() {
                     clientCreatedAt = createdAt,
                     senderSequence = senderSequence
                 )
+                if (!inserted) {
+                    Log.w(TAG, "MESSAGE_DUPLICATE_LOCAL message_id=$messageId")
+                    if (activeAccountId == accountId) {
+                        messagesRevision += 1
+                        _messages.value = store.messages(conversationId)
+                        _conversations.value = store.conversations(accountId)
+                    }
+                    return@launch
+                }
+                messagesRevision += 1
+                if (activeAccountId == accountId) {
+                    _messages.value = store.messages(conversationId)
+                    _conversations.value = store.conversations(accountId)
+                }
                 Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
                 Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
                 val route = ensureRealtimeRoute(store, conversation, accountId)
@@ -184,7 +206,24 @@ class AppViewModel : ViewModel() {
                         "SENDING",
                         initialDiagnostic
                     )
-                    val result = realtimeClient?.sendAndAwaitAcknowledgment(
+                    val client = realtimeClient
+                    if (client == null) {
+                        store.updateDeliveryState(
+                            messageId,
+                            "PENDING",
+                            buildMessageDiagnostic(
+                                messageId,
+                                "PENDING",
+                                "El cliente Realtime no está disponible.",
+                                route.identityId,
+                                route.deviceId,
+                                "client_unavailable"
+                            )
+                        )
+                        _messageSendError.value =
+                            "El cliente Realtime no está disponible."
+                    }
+                    val result = client?.sendAndAwaitAcknowledgment(
                         messageId = messageId,
                         conversationId = conversationId,
                         recipientIdentityId = route.identityId,
@@ -277,22 +316,42 @@ class AppViewModel : ViewModel() {
                             Log.w(TAG, "MESSAGE_RETRY_QUEUED_ACK_TIMEOUT message_id=$messageId")
                         }
                         null -> {
-                            store.updateDeliveryState(
-                                messageId,
-                                "QUEUED",
-                                buildMessageDiagnostic(
+                            if (client != null) {
+                                store.updateDeliveryState(
                                     messageId,
                                     "QUEUED",
-                                    "Realtime no está disponible.",
-                                    route.identityId,
-                                    route.deviceId,
-                                    "realtime_unavailable"
+                                    buildMessageDiagnostic(
+                                        messageId,
+                                        "QUEUED",
+                                        "Realtime no está disponible.",
+                                        route.identityId,
+                                        route.deviceId,
+                                        "realtime_unavailable"
+                                    )
                                 )
-                            )
-                            Log.w(TAG, "MESSAGE_RETRY_QUEUED_REALTIME_UNAVAILABLE message_id=$messageId")
+                                Log.w(
+                                    TAG,
+                                    "MESSAGE_RETRY_QUEUED_REALTIME_UNAVAILABLE message_id=$messageId"
+                                )
+                            }
                         }
                     }
-                }
+                } else {
+                        store.updateDeliveryState(
+                            messageId,
+                            "PENDING",
+                            buildMessageDiagnostic(
+                                messageId,
+                                "PENDING",
+                                "No se pudo resolver la ruta del destinatario.",
+                                conversation.peerIdentityId,
+                                conversation.peerDeviceId,
+                                "route_unavailable"
+                            )
+                        )
+                        _messageSendError.value =
+                            "No se pudo resolver la ruta del destinatario."
+                    }
                 if (activeAccountId == accountId) {
                     _messages.value = store.messages(conversationId)
                     _conversations.value = store.conversations(accountId)
@@ -301,20 +360,39 @@ class AppViewModel : ViewModel() {
                 val messageId = pendingMessageId
                 val store = pendingStore
                 if (messageId != null && store != null) {
-                    store.updateDeliveryState(
-                        messageId,
-                        "FAILED",
-                        buildMessageDiagnostic(
+                    runCatching {
+                        store.updateDeliveryState(
                             messageId,
-                            "FAILED",
-                            "El envío no pudo completarse.",
-                            null,
-                            null,
-                            "local_error"
+                            "PENDING",
+                            buildMessageDiagnostic(
+                                messageId,
+                                "PENDING",
+                                "El envío no pudo completarse; se conserva para reintento.",
+                                null,
+                                null,
+                                "local_error"
+                            )
                         )
-                    )
+                    }.onFailure { updateError ->
+                        Log.w(
+                            TAG,
+                            "No se pudo actualizar el estado del mensaje fallido.",
+                            updateError
+                        )
+                    }
                 }
                 Log.w(TAG, "No se pudo enviar el mensaje.", exception)
+                _messageSendError.value =
+                    exception.message ?: "No se pudo enviar el mensaje."
+                if (activeAccountId == accountId) {
+                    runCatching {
+                        val currentStore = requireNotNull(chatStore)
+                        _messages.value = currentStore.messages(conversationId)
+                        _conversations.value = currentStore.conversations(accountId)
+                    }.onFailure { refreshError ->
+                        Log.w(TAG, "No se pudo refrescar la conversación tras el error.", refreshError)
+                    }
+                }
             }
         }
     }
@@ -618,6 +696,7 @@ class AppViewModel : ViewModel() {
     private fun refreshActiveConversation(store: SqlCipherChatStore, accountId: String) {
         val conversationId = activeConversationId ?: return
         if (activeAccountId == accountId) {
+            messagesRevision += 1
             _messages.value = store.messages(conversationId)
             _conversations.value = store.conversations(accountId)
         }

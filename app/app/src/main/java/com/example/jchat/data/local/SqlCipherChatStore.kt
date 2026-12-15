@@ -130,8 +130,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         verifiedEmail: String,
         identityRef: String?
     ) {
+        ensureServer(serverOrigin.trimEnd('/'))
         val values = ContentValues().apply {
-            put("server_origin", serverOrigin)
+            put("server_origin", serverOrigin.trimEnd('/'))
             put("remote_user_id", remoteUserId)
             put("verified_email", verifiedEmail)
             put("identity_ref", identityRef)
@@ -647,38 +648,39 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 put("encryption_mode", encryptionMode.databaseValue)
                 deliveryDiagnostic?.let { put("delivery_diagnostic", it) }
             }
-            val inserted = database.insertWithOnConflict(
-                "messages",
-                null,
-                messageValues,
-                SQLiteDatabase.CONFLICT_IGNORE
-            ) > 0
-
-            if (inserted) {
-                val routeCursor = database.rawQuery(
-                    "SELECT route_server_origin FROM conversations WHERE conversation_id = ?",
-                    arrayOf(conversationId)
-                )
-                val routeServerOrigin = routeCursor.use { cursor ->
-                    check(cursor.moveToFirst()) { "La conversación local no existe." }
-                    cursor.getString(0)
-                }
-                if (deliveryState == "PENDING" || deliveryState == "QUEUED") {
-                    val pendingValues = ContentValues().apply {
-                        put("message_id", messageId)
-                        put("route_server_origin", routeServerOrigin)
-                        put("encrypted_envelope", encryptedEnvelope)
-                        put("created_at", createdAt)
-                    }
-                    database.insertOrThrow("pending_packets", null, pendingValues)
-                }
-                database.execSQL(
-                    "UPDATE conversations SET last_activity_at = ? WHERE conversation_id = ?",
-                    arrayOf<Any>(createdAt, conversationId)
-                )
+            val existing = database.rawQuery(
+                "SELECT 1 FROM messages WHERE message_id = ?",
+                arrayOf(messageId)
+            ).use { cursor -> cursor.moveToFirst() }
+            if (existing) {
+                database.setTransactionSuccessful()
+                return false
             }
+            database.insertOrThrow("messages", null, messageValues)
+
+            val routeCursor = database.rawQuery(
+                "SELECT route_server_origin FROM conversations WHERE conversation_id = ?",
+                arrayOf(conversationId)
+            )
+            val routeServerOrigin = routeCursor.use { cursor ->
+                check(cursor.moveToFirst()) { "La conversación local no existe." }
+                cursor.getString(0)
+            }
+            if (deliveryState == "PENDING" || deliveryState == "QUEUED") {
+                val pendingValues = ContentValues().apply {
+                    put("message_id", messageId)
+                    put("route_server_origin", routeServerOrigin)
+                    put("encrypted_envelope", encryptedEnvelope)
+                    put("created_at", createdAt)
+                }
+                database.insertOrThrow("pending_packets", null, pendingValues)
+            }
+            database.execSQL(
+                "UPDATE conversations SET last_activity_at = ? WHERE conversation_id = ?",
+                arrayOf<Any>(createdAt, conversationId)
+            )
             database.setTransactionSuccessful()
-            return inserted
+            return true
         } finally {
             database.endTransaction()
         }
@@ -816,18 +818,21 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             val current = cursor.use { rows ->
                 if (rows.moveToFirst()) rows.getLong(0) else 0L
             }
-            val next = current + 1
+            val next = current + 1L
             val values = ContentValues().apply {
                 put("conversation_id", conversationId)
                 put("sender_device_id", senderDeviceId)
                 put("next_sequence", next)
             }
-            database.insertWithOnConflict(
+            val updated = database.update(
                 "message_sequences",
-                null,
                 values,
-                SQLiteDatabase.CONFLICT_REPLACE
+                "conversation_id = ? AND sender_device_id = ?",
+                arrayOf(conversationId, senderDeviceId)
             )
+            if (updated == 0) {
+                database.insertOrThrow("message_sequences", null, values)
+            }
             database.setTransactionSuccessful()
             return next
         } finally {
@@ -850,8 +855,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     }
 
     fun conversations(localAccountId: String? = null): List<LocalConversation> {
-        val cursor = requireDatabase().rawQuery(
-            """
+        val query = """
             SELECT c.conversation_id, c.title, c.kind, c.last_activity_at,
                    (SELECT m.plaintext FROM messages m
                     WHERE m.conversation_id = c.conversation_id
@@ -861,10 +865,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    c.e2ee_enabled, c.notifications_enabled,
                    c.notification_sound_uri, c.vibration_enabled
             FROM conversations c
-            WHERE ? IS NULL OR c.local_account_id = ?
+            ${if (localAccountId == null) "" else "WHERE c.local_account_id = ?"}
             ORDER BY c.last_activity_at DESC
-            """.trimIndent(),
-            localAccountId?.let { arrayOf(it, it) } ?: arrayOf(null, null)
+            """.trimIndent()
+        val cursor = requireDatabase().rawQuery(
+            query,
+            localAccountId?.let { arrayOf(it) } ?: emptyArray()
         )
         return cursor.use { rows ->
             buildList {

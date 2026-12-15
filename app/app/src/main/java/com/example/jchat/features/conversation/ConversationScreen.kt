@@ -52,6 +52,7 @@ fun ConversationScreen(
 ) {
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
+    val messageSendError by viewModel.messageSendError.collectAsState()
     val title = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
     var draft by remember(id) { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -88,6 +89,14 @@ fun ConversationScreen(
             )
         ) {
             items(messages, key = { it.id }) { message -> MessageRow(message) }
+        }
+        messageSendError?.let { error ->
+            Text(
+                error,
+                Modifier.padding(horizontal = 16.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
