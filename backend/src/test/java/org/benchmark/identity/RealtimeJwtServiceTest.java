@@ -36,6 +36,16 @@ class RealtimeJwtServiceTest {
     }
 
     @Test
+    void ignoresAnIncompleteDefaultPairUntilBothFilesExist() {
+        RealtimeJwtService service = new RealtimeJwtService();
+        service.privateKeyPath = "__not_configured__";
+        service.publicKeyPath = "__not_configured__";
+
+        assertDoesNotThrow(service::loadKeys);
+        assertFalse(service.isConfigured());
+    }
+
+    @Test
     void rejectsConfigurationWithOnlyOneKeyPath() {
         RealtimeJwtService service = new RealtimeJwtService();
         service.privateKeyPath = "private.pem";

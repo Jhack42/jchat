@@ -81,6 +81,12 @@ public class RealtimeJwtService {
         boolean hasPrivateKeyPath = isConfiguredKeyPath(privateKeyPath);
         boolean hasPublicKeyPath = isConfiguredKeyPath(publicKeyPath);
         if (!hasPrivateKeyPath && !hasPublicKeyPath) {
+            KeyPaths paths = defaultKeyPaths();
+            boolean hasPrivateKey = Files.isRegularFile(paths.privateKey(), LinkOption.NOFOLLOW_LINKS);
+            boolean hasPublicKey = Files.isRegularFile(paths.publicKey(), LinkOption.NOFOLLOW_LINKS);
+            if (hasPrivateKey && hasPublicKey) {
+                loadKeyPair(paths);
+            }
             return;
         }
         if (hasPrivateKeyPath != hasPublicKeyPath) {
