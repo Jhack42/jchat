@@ -353,7 +353,7 @@ public class IdentityResource {
     @GET
     @Path("/devices/requests")
     @Transactional
-    public List<Map<String, Object>> pendingDeviceRequests(@Context HttpHeaders headers) {
+    public Map<String, Object> pendingDeviceRequests(@Context HttpHeaders headers) {
         Identity identity = identityFor(authenticatedVerifiedUser(headers));
         List<DeviceAuthorizationRequest> expired = entityManager.createQuery(
                         "FROM DeviceAuthorizationRequest r WHERE r.identityId = :identityId "
@@ -370,7 +370,7 @@ public class IdentityResource {
                 entityManager.merge(device);
             }
         }
-        return entityManager.createQuery(
+        List<Map<String, Object>> requests = entityManager.createQuery(
                         "FROM DeviceAuthorizationRequest r WHERE r.identityId = :identityId "
                                 + "AND r.consumedAt IS NULL AND r.expiresAt > :now ORDER BY r.createdAt",
                         DeviceAuthorizationRequest.class)
@@ -389,6 +389,7 @@ public class IdentityResource {
                         "requesterProof", IdentityCrypto.encode(pending.requesterProof),
                         "expiresAt", pending.expiresAt.getEpochSecond()))
                 .toList();
+        return Map.of("requests", requests);
     }
 
     @POST

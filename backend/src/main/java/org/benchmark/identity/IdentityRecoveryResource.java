@@ -338,13 +338,23 @@ public class IdentityRecoveryResource {
                 challenge.serverId.toString(),
                 challenge.expiresAt.getEpochSecond(),
                 IdentityCrypto.encode(nonce));
-        byte[] identitySignature = decodeSignature(request.identitySignature());
         byte[] deviceSignature = decodeSignature(request.deviceSignature());
-        require(IdentityCrypto.verify(
-                        identity.publicKey,
-                        IdentityCrypto.identitySessionBindingMessage(context),
-                        identitySignature),
-                401, "La autorización de la Active Identity Key no es válida");
+        if (request.identitySignature() == null || request.identitySignature().isBlank()) {
+            require(device.authorizedByDeviceId != null,
+                    403, "El dispositivo no fue autorizado por otro dispositivo");
+            IdentityDevice approver = entityManager.find(
+                    IdentityDevice.class, device.authorizedByDeviceId);
+            require(approver != null && approver.identityId.equals(identity.id)
+                            && "ACTIVE".equals(approver.status),
+                    403, "El dispositivo aprobador ya no está activo");
+        } else {
+            byte[] identitySignature = decodeSignature(request.identitySignature());
+            require(IdentityCrypto.verify(
+                            identity.publicKey,
+                            IdentityCrypto.identitySessionBindingMessage(context),
+                            identitySignature),
+                    401, "La autorización de la Active Identity Key no es válida");
+        }
         require(IdentityCrypto.verify(
                         device.signingPublicKey,
                         IdentityCrypto.deviceSessionBindingMessage(context),

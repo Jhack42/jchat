@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import net.zetetic.database.sqlcipher.SQLiteDatabase
+import com.example.jchat.data.auth.DeviceKeyMaterial
 import com.example.jchat.data.auth.IdentityKeyMaterial
 import com.example.jchat.data.auth.IdentityRef
 import java.security.KeyStore
@@ -38,6 +39,7 @@ class StoredDeviceKey internal constructor(
     override fun close() {
         privateSeed.fill(0)
     }
+
 }
 
 class StoredIdentityCredentials internal constructor(
@@ -277,6 +279,58 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     fun activeDeviceKey(serverOrigin: String, remoteUserId: String, identityRef: String): StoredDeviceKey? {
         return deviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "ACTIVE")
+            ?: standaloneDeviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "ACTIVE")
+    }
+
+    fun pendingStandaloneDeviceKey(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String
+    ): StoredDeviceKey? =
+        standaloneDeviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "PENDING")
+
+    fun savePendingStandaloneDeviceKey(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        material: DeviceKeyMaterial
+    ) {
+        val values = ContentValues().apply {
+            put("device_key_id", material.keyId)
+            put("identity_ref", identityRef)
+            put("server_origin", serverOrigin.trimEnd('/'))
+            put("remote_user_id", remoteUserId)
+            put("public_key", material.publicKey)
+            put("private_seed", material.privateSeed)
+            put("status", "PENDING")
+            put("created_at", System.currentTimeMillis())
+        }
+        requireDatabase().insertWithOnConflict(
+            "standalone_device_keys",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_ABORT
+        )
+    }
+
+    fun markStandaloneDeviceAuthorized(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        deviceKeyId: String,
+        deviceId: String
+    ) {
+        val updated = requireDatabase().update(
+            "standalone_device_keys",
+            ContentValues().apply {
+                put("device_id", deviceId)
+                put("status", "ACTIVE")
+            },
+            "device_key_id = ? AND identity_ref = ? AND server_origin = ? " +
+                "AND remote_user_id = ? AND status = 'PENDING'",
+            arrayOf(deviceKeyId, identityRef, serverOrigin.trimEnd('/'), remoteUserId)
+        )
+        require(updated == 1) { "No existe la clave de dispositivo pendiente." }
     }
 
     private fun deviceKeyWithStatus(
@@ -306,6 +360,32 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 privateSeed = cursor.getBlob(4)
             )
         }
+    }
+
+    private fun standaloneDeviceKeyWithStatus(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String,
+        status: String
+    ): StoredDeviceKey? = requireDatabase().rawQuery(
+        """
+        SELECT device_key_id, public_key, device_id, status, private_seed
+        FROM standalone_device_keys
+        WHERE identity_ref = ? AND server_origin = ? AND remote_user_id = ? AND status = ?
+        ORDER BY created_at DESC
+        LIMIT 1
+        """.trimIndent(),
+        arrayOf(identityRef, serverOrigin.trimEnd('/'), remoteUserId, status)
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) null
+        else StoredDeviceKey(
+            identityRef = identityRef,
+            keyId = cursor.getString(0),
+            publicKey = cursor.getBlob(1),
+            deviceId = cursor.getString(2),
+            status = cursor.getString(3),
+            privateSeed = cursor.getBlob(4)
+        )
     }
 
     fun markIdentityBootstrapped(
@@ -752,13 +832,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun pendingPackets(): List<PendingPacket> {
         val cursor = requireDatabase().rawQuery(
             """
-            SELECT p.message_id, p.route_server_origin, p.encrypted_envelope, p.created_at,
-                   c.peer_identity_id, c.peer_device_id
+            SELECT p.message_id, m.conversation_id, p.route_server_origin,
+                   p.encrypted_envelope, p.created_at, c.peer_identity_id,
+                   c.peer_device_id, c.peer_remote_user_id
             FROM pending_packets p
-            JOIN conversations c ON c.conversation_id = (
-                SELECT conversation_id FROM messages WHERE message_id = p.message_id
-            )
-            ORDER BY created_at
+            JOIN messages m ON m.message_id = p.message_id
+            JOIN conversations c ON c.conversation_id = m.conversation_id
+            ORDER BY p.created_at
             """.trimIndent(),
             null
         )
@@ -768,11 +848,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     add(
                         PendingPacket(
                             messageId = rows.getString(0),
-                            routeServerOrigin = rows.getString(1),
-                            encryptedEnvelope = rows.getBlob(2),
-                            createdAt = rows.getLong(3),
-                            recipientIdentityId = rows.getString(4),
-                            recipientDeviceId = rows.getString(5)
+                            conversationId = rows.getString(1),
+                            routeServerOrigin = rows.getString(2),
+                            encryptedEnvelope = rows.getBlob(3),
+                            createdAt = rows.getLong(4),
+                            recipientIdentityId = if (rows.isNull(5)) null else rows.getString(5),
+                            recipientDeviceId = if (rows.isNull(6)) null else rows.getString(6),
+                            remoteUserId = if (rows.isNull(7)) null else rows.getString(7)
                         )
                     )
                 }
@@ -873,6 +955,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            7 -> {
+                database.beginTransaction()
+                try {
+                    createStandaloneDeviceKeyTable(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -927,6 +1019,25 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 configured_at INTEGER,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(server_origin, remote_user_id, identity_ref)
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createStandaloneDeviceKeyTable(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE standalone_device_keys (
+                device_key_id TEXT PRIMARY KEY NOT NULL,
+                identity_ref TEXT NOT NULL,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                device_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACTIVE', 'REVOKED')),
+                created_at INTEGER NOT NULL,
+                UNIQUE(identity_ref, server_origin, remote_user_id, device_key_id)
             )
             """.trimIndent()
         )
@@ -1041,7 +1152,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 7
+        const val DATABASE_VERSION = 8
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"
@@ -1171,6 +1282,20 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             """
             CREATE INDEX local_device_keys_account_status
             ON local_device_keys(server_origin, remote_user_id, identity_ref, status)
+            """.trimIndent(),
+            """
+            CREATE TABLE standalone_device_keys (
+                device_key_id TEXT PRIMARY KEY NOT NULL,
+                identity_ref TEXT NOT NULL,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK(length(public_key) = 32),
+                private_seed BLOB NOT NULL CHECK(length(private_seed) = 32),
+                device_id TEXT,
+                status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACTIVE', 'REVOKED')),
+                created_at INTEGER NOT NULL,
+                UNIQUE(identity_ref, server_origin, remote_user_id, device_key_id)
+            )
             """.trimIndent(),
             """
             CREATE TABLE identity_recovery_state (

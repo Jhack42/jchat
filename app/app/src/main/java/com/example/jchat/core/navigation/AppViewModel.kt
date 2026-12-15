@@ -8,6 +8,9 @@ import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.IdentityProtocol
+import com.example.jchat.data.auth.IdentityKeyService
+import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.Base64
+import java.time.Instant
 
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
@@ -38,6 +42,8 @@ class AppViewModel : ViewModel() {
     private var realtimeClient: RealtimePresenceClient? = null
     private var realtimeServerUrl: String? = null
     private var realtimeSessionToken: String? = null
+    private var onRealtimeSessionTokenUpdated: ((String) -> Unit)? = null
+    private var realtimeRemoteUserId: String? = null
     private var localIdentityId: String? = null
     private var localDeviceId: String? = null
     private var activeConversationId: String? = null
@@ -121,40 +127,45 @@ class AppViewModel : ViewModel() {
         val accountId = activeAccountId ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
-            val store = requireNotNull(chatStore)
-            val conversation = store.conversations(accountId)
-                .firstOrNull { it.id == conversationId }
-                ?: return@launch
-            val route = ensureRealtimeRoute(store, conversation, accountId)
-                ?: return@launch
-            val createdAt = System.currentTimeMillis()
-            val messageId = UUID.randomUUID().toString()
-            ensureLocalRealtimeIdentity()
-            store.saveMessage(
-                messageId = messageId,
-                conversationId = conversationId,
-                senderIdentityRef = "local",
-                senderDeviceId = localDeviceId,
-                createdAt = createdAt,
-                plaintext = text,
-                encryptedEnvelope = text.toByteArray(Charsets.UTF_8),
-                deliveryState = "QUEUED",
-                isMine = true
-            )
-            Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
-            Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
-            realtimeClient?.send(
-                messageId = messageId,
-                recipientIdentityId = route.identityId,
-                recipientDeviceId = route.deviceId,
-                encryptedPayload = Base64.getUrlEncoder().withoutPadding()
-                    .encodeToString(text.toByteArray(Charsets.UTF_8))
-            )?.also { sent ->
-                if (sent) Log.i(TAG, "MESSAGE_SENT_TO_GATEWAY message_id=$messageId")
-            }
-            if (activeAccountId == accountId) {
-                _messages.value = store.messages(conversationId)
-                _conversations.value = store.conversations(accountId)
+            try {
+                val store = requireNotNull(chatStore)
+                val conversation = store.conversations(accountId)
+                    .firstOrNull { it.id == conversationId }
+                    ?: return@launch
+                val createdAt = System.currentTimeMillis()
+                val messageId = UUID.randomUUID().toString()
+                store.saveMessage(
+                    messageId = messageId,
+                    conversationId = conversationId,
+                    senderIdentityRef = "local",
+                    senderDeviceId = localDeviceId,
+                    createdAt = createdAt,
+                    plaintext = text,
+                    encryptedEnvelope = text.toByteArray(Charsets.UTF_8),
+                    deliveryState = "QUEUED",
+                    isMine = true
+                )
+                Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
+                Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
+                ensureLocalRealtimeIdentity()
+                val route = ensureRealtimeRoute(store, conversation, accountId)
+                if (route != null) {
+                    realtimeClient?.send(
+                        messageId = messageId,
+                        recipientIdentityId = route.identityId,
+                        recipientDeviceId = route.deviceId,
+                        encryptedPayload = Base64.getUrlEncoder().withoutPadding()
+                            .encodeToString(text.toByteArray(Charsets.UTF_8))
+                    )?.also { sent ->
+                        if (sent) Log.i(TAG, "MESSAGE_SENT_TO_GATEWAY message_id=$messageId")
+                    }
+                }
+                if (activeAccountId == accountId) {
+                    _messages.value = store.messages(conversationId)
+                    _conversations.value = store.conversations(accountId)
+                }
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo enviar el mensaje; se conserva en cola.", exception)
             }
         }
     }
@@ -162,22 +173,79 @@ class AppViewModel : ViewModel() {
     fun configureRealtime(
         serverUrl: String,
         sessionToken: String,
-        client: RealtimePresenceClient
+        client: RealtimePresenceClient,
+        remoteUserId: String,
+        onSessionTokenUpdated: (String) -> Unit = {}
     ) {
         realtimeServerUrl = serverUrl
         realtimeSessionToken = sessionToken
         realtimeClient = client
+        realtimeRemoteUserId = remoteUserId
+        onRealtimeSessionTokenUpdated = onSessionTokenUpdated
         viewModelScope.launch(Dispatchers.IO) {
             ensureLocalRealtimeIdentity()
         }
     }
 
+    suspend fun bindRealtimeSession(identity: RemoteIdentityStatus): String {
+        val serverUrl = realtimeServerUrl ?: return ""
+        var token = realtimeSessionToken ?: return ""
+        val remoteUserId = realtimeRemoteUserId ?: return ""
+        val identityRef = identity.identityRef ?: return ""
+        val store = requireNotNull(chatStore)
+        val identityKey = store.identityKey(identityRef) ?: return ""
+        val deviceKey = store.activeDeviceKey(serverUrl, remoteUserId, identityRef) ?: run {
+            identityKey.close()
+            return ""
+        }
+        val deviceId = deviceKey.deviceId
+        if (deviceId.isNullOrBlank()) {
+            identityKey.close()
+            deviceKey.close()
+            return ""
+        }
+        try {
+            val binding = JChatApi.requestSessionDeviceBinding(serverUrl, token, deviceId)
+            check(
+                binding.userId == remoteUserId &&
+                    binding.identityId == identity.identityId &&
+                    binding.identityRef == identityRef &&
+                    binding.deviceId == deviceId &&
+                    binding.expiresAt > Instant.now().epochSecond
+            ) {
+                "El servidor devolvió un desafío de sesión inválido."
+            }
+            val identitySignature = IdentityKeyService.sign(
+                identityKey.privateSeed,
+                IdentityProtocol.identitySessionBindingMessage(binding)
+            )
+            val deviceSignature = IdentityKeyService.sign(
+                deviceKey.privateSeed,
+                IdentityProtocol.deviceSessionBindingMessage(binding)
+            )
+            token = JChatApi.confirmSessionDeviceBinding(
+                serverUrl,
+                token,
+                binding,
+                identitySignature,
+                deviceSignature
+            )
+            realtimeSessionToken = token
+            onRealtimeSessionTokenUpdated?.invoke(token)
+            return token
+        } finally {
+            identityKey.close()
+            deviceKey.close()
+        }
+    }
+
     fun onRealtimeEvent(event: RealtimeInboundEvent) {
         viewModelScope.launch(Dispatchers.IO) {
-            val store = requireNotNull(chatStore)
-            val accountId = activeAccountId ?: return@launch
-            when (event) {
-                is RealtimeInboundEvent.Delivery -> {
+            try {
+                val store = requireNotNull(chatStore)
+                val accountId = activeAccountId ?: return@launch
+                when (event) {
+                    is RealtimeInboundEvent.Delivery -> {
                     val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
                         ?: return@launch
                     val plaintext = try {
@@ -206,8 +274,8 @@ class AppViewModel : ViewModel() {
                     )
                     Log.i(TAG, "MESSAGE_RECEIVED_BY_RECIPIENT message_id=${event.messageId}")
                     refreshActiveConversation(store, accountId)
-                }
-                is RealtimeInboundEvent.Acknowledgment -> {
+                    }
+                    is RealtimeInboundEvent.Acknowledgment -> {
                     val deliveryState = when (event.status) {
                         "accepted" -> "SENT"
                         "delivered" -> "DELIVERED"
@@ -217,12 +285,15 @@ class AppViewModel : ViewModel() {
                     store.updateDeliveryState(event.messageId, deliveryState)
                     Log.i(TAG, "MESSAGE_ACKNOWLEDGED message_id=${event.messageId} status=${event.status}")
                     refreshActiveConversation(store, accountId)
-                }
-                is RealtimeInboundEvent.Read -> {
+                    }
+                    is RealtimeInboundEvent.Read -> {
                     store.markMessageRead(event.messageId)
                     Log.i(TAG, "MESSAGE_READ message_id=${event.messageId}")
                     refreshActiveConversation(store, accountId)
+                    }
                 }
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
             }
         }
     }
@@ -243,14 +314,36 @@ class AppViewModel : ViewModel() {
 
     fun flushPendingMessages() {
         viewModelScope.launch(Dispatchers.IO) {
-            val client = realtimeClient ?: return@launch
-            requireNotNull(chatStore).pendingPackets().forEach { packet ->
-                client.send(
-                    packet.messageId,
-                    packet.recipientIdentityId,
-                    packet.recipientDeviceId,
-                    Base64.getUrlEncoder().withoutPadding().encodeToString(packet.encryptedEnvelope)
-                )
+            try {
+                val client = realtimeClient ?: return@launch
+                val store = requireNotNull(chatStore)
+                val accountId = activeAccountId ?: return@launch
+                store.pendingPackets().forEach { packet ->
+                    val conversation = store.conversations(accountId)
+                        .firstOrNull { it.id == packet.conversationId }
+                        ?: return@forEach
+                    val route = if (
+                        !packet.recipientIdentityId.isNullOrBlank() &&
+                        !packet.recipientDeviceId.isNullOrBlank()
+                    ) {
+                        com.example.jchat.data.auth.RealtimeRoute(
+                            packet.recipientIdentityId,
+                            "",
+                            packet.recipientDeviceId,
+                            ""
+                        )
+                    } else {
+                        ensureRealtimeRoute(store, conversation, accountId) ?: return@forEach
+                    }
+                    client.send(
+                        packet.messageId,
+                        route.identityId,
+                        route.deviceId,
+                        Base64.getUrlEncoder().withoutPadding().encodeToString(packet.encryptedEnvelope)
+                    )
+                }
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudieron reenviar los mensajes pendientes.", exception)
             }
         }
     }

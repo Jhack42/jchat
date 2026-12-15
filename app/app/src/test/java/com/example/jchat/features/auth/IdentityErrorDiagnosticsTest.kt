@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.example.jchat.features.auth.normalizeRecoveryConfirmation
 
 class IdentityErrorDiagnosticsTest {
     @Test
@@ -18,6 +19,13 @@ class IdentityErrorDiagnosticsTest {
 
         words.fill('\u0000')
         assertNull(recoveryPhraseWord(words, 1))
+    }
+
+    @Test
+    fun normalizesOptionalRecoveryWordNumbers() {
+        assertEquals("palabra", normalizeRecoveryConfirmation(" 5. palabra "))
+        assertEquals("palabra", normalizeRecoveryConfirmation("5: palabra"))
+        assertEquals("palabra", normalizeRecoveryConfirmation("palabra"))
     }
 
     @Test

@@ -47,9 +47,11 @@ data class ConversationSettings(
 
 data class PendingPacket(
     val messageId: String,
+    val conversationId: String,
     val routeServerOrigin: String,
     val encryptedEnvelope: ByteArray,
     val createdAt: Long,
-    val recipientIdentityId: String,
-    val recipientDeviceId: String
+    val recipientIdentityId: String?,
+    val recipientDeviceId: String?,
+    val remoteUserId: String?
 )

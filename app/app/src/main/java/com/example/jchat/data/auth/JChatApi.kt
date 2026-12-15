@@ -77,6 +77,23 @@ data class RemoteIdentityDevice(
     val name: String
 )
 
+data class PendingDeviceAuthorization(
+    val requestId: String,
+    val nonce: String,
+    val signingPublicKey: String,
+    val encryptionPublicKey: String?,
+    val deviceName: String,
+    val deviceType: String,
+    val requesterProof: String,
+    val expiresAt: Long
+)
+
+data class DeviceAuthorizationChallenge(
+    val requestId: String,
+    val nonce: String,
+    val expiresAt: Long
+)
+
 data class RealtimeRoute(
     val identityId: String,
     val identityRef: String,
@@ -271,7 +288,8 @@ object JChatApi {
             identityId = response.optString("identityId").takeIf(String::isNotBlank),
             identityRef = response.optString("identityRef").takeIf(String::isNotBlank),
             status = response.optString("status").takeIf(String::isNotBlank),
-            sessionDeviceId = response.optString("sessionDeviceId").takeIf(String::isNotBlank)
+            sessionDeviceId = response.optString("sessionDeviceId")
+                .takeIf { it.isNotBlank() && it != "null" }
         )
     }
 
@@ -303,6 +321,92 @@ object JChatApi {
                 name = device.optString("name")
             )
         }
+    }
+
+    suspend fun requestDeviceAuthorization(
+            serverUrl: String,
+            token: String,
+            signingPublicKey: ByteArray,
+            encryptionPublicKey: ByteArray?,
+            deviceName: String
+        ): DeviceAuthorizationChallenge {
+            val response = request(
+                serverUrl = serverUrl,
+                path = "/api/identities/devices/requests",
+                method = "POST",
+                token = token,
+                body = JSONObject()
+                    .put("deviceSigningPublicKey", IdentityProtocol.encode(signingPublicKey))
+                    .put("deviceEncryptionPublicKey", encryptionPublicKey?.let(IdentityProtocol::encode))
+                    .put("deviceName", deviceName)
+                    .put("deviceType", "ANDROID")
+            )
+            return DeviceAuthorizationChallenge(
+                requestId = response.getString("requestId"),
+                nonce = response.getString("nonce"),
+                expiresAt = response.getLong("expiresAt")
+            )
+    }
+
+    suspend fun proveDeviceAuthorization(
+            serverUrl: String,
+            token: String,
+            requestId: String,
+            requesterProof: ByteArray
+        ) {
+            request(
+                serverUrl = serverUrl,
+                path = "/api/identities/devices/requests/$requestId/proof",
+                method = "POST",
+                token = token,
+                body = JSONObject().put("requesterProof", IdentityProtocol.encode(requesterProof))
+            )
+    }
+
+    suspend fun pendingDeviceAuthorizations(
+            serverUrl: String,
+            token: String
+        ): List<PendingDeviceAuthorization> {
+            val response = request(
+                serverUrl = serverUrl,
+                path = "/api/identities/devices/requests",
+                method = "GET",
+                token = token
+            )
+            return response.optJSONArray("requests")?.let { requests ->
+                (0 until requests.length()).map { index ->
+                    val item = requests.getJSONObject(index)
+                    PendingDeviceAuthorization(
+                        requestId = item.getString("requestId"),
+                        nonce = item.getString("nonce"),
+                        signingPublicKey = item.getString("deviceSigningPublicKey"),
+                        encryptionPublicKey = item.optString("deviceEncryptionPublicKey")
+                            .takeIf(String::isNotBlank),
+                        deviceName = item.optString("deviceName"),
+                        deviceType = item.optString("deviceType"),
+                        requesterProof = item.getString("requesterProof"),
+                        expiresAt = item.getLong("expiresAt")
+                    )
+                }
+            }.orEmpty()
+    }
+
+    suspend fun approveDeviceAuthorization(
+            serverUrl: String,
+            token: String,
+            requestId: String,
+            approvingDeviceId: String,
+            approvalSignature: ByteArray
+        ) {
+            request(
+                serverUrl = serverUrl,
+                path = "/api/identities/devices/requests/$requestId/approve",
+                method = "POST",
+                token = token,
+                body = JSONObject()
+                    .put("approvingDeviceId", approvingDeviceId)
+                    .put("approvalSignature", IdentityProtocol.encode(approvalSignature))
+            )
     }
 
     suspend fun realtimeRoute(serverUrl: String, token: String, userId: String): RealtimeRoute {

@@ -10,6 +10,7 @@ import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,10 +92,10 @@ class SqlCipherChatStoreTest {
         val reopenedStore = SqlCipherChatStore(context)
         reopenedStore.open()
         assertEquals(secretText, reopenedStore.messages(conversationId).single().plaintext)
-        assertEquals(
-            messageId,
-            reopenedStore.pendingPackets().single { it.messageId == messageId }.messageId
-        )
+        val pendingPacket = reopenedStore.pendingPackets().single { it.messageId == messageId }
+        assertEquals(messageId, pendingPacket.messageId)
+        assertNull(pendingPacket.recipientIdentityId)
+        assertNull(pendingPacket.recipientDeviceId)
         reopenedStore.updateDeliveryState(messageId, "DELIVERED")
         assertTrue(reopenedStore.pendingPackets().none { it.messageId == messageId })
         val databaseFile = context.getDatabasePath("jchat-local.db")

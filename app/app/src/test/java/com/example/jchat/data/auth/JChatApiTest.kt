@@ -230,6 +230,24 @@ class JChatApiTest {
             authorization.set(it.requestHeaders.getFirst("Authorization"))
         }
 
+        @Test
+        fun currentIdentityMapsJsonNullDeviceAsMissing() = runBlocking {
+            val server = testServer(
+                "/api/identities/current",
+                200,
+                JSONObject()
+                    .put("configured", true)
+                    .put("sessionDeviceId", JSONObject.NULL)
+            )
+
+            try {
+                val identity = JChatApi.currentIdentity(serverOrigin(server), "session-token")
+                assertNull(identity.sessionDeviceId)
+            } finally {
+                server.stop(0)
+            }
+        }
+
         try {
             val identity = JChatApi.currentIdentity(serverOrigin(server), "session-token")
 

@@ -133,6 +133,32 @@ object IdentityProtocol {
     fun deviceSessionBindingMessage(challenge: SessionBindingChallenge): ByteArray =
         domainMessage(SESSION_DEVICE_DOMAIN, sessionBindingContext(challenge))
 
+    fun deviceAuthorizationRequestMessage(
+        identityId: String,
+        requestId: String,
+        nonce: String,
+        devicePublicKey: ByteArray,
+        deviceName: String,
+        deviceType: String
+    ): ByteArray = (
+        "JCHAT_DEVICE_REQUEST_V1\n" +
+            "$identityId\n$requestId\n$nonce\n${encode(devicePublicKey)}\n\n" +
+            "$deviceName\n$deviceType"
+        ).toByteArray(StandardCharsets.UTF_8)
+
+    fun deviceAuthorizationApprovalMessage(
+        identityId: String,
+        requestId: String,
+        nonce: String,
+        devicePublicKey: ByteArray,
+        deviceName: String,
+        deviceType: String
+    ): ByteArray = (
+        "JCHAT_DEVICE_APPROVAL_V1\n" +
+            "$identityId\n$requestId\n$nonce\n${encode(devicePublicKey)}\n\n" +
+            "$deviceName\n$deviceType"
+        ).toByteArray(StandardCharsets.UTF_8)
+
     fun encode(bytes: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 

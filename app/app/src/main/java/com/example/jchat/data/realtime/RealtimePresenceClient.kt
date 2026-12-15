@@ -3,6 +3,7 @@ package com.example.jchat.data.realtime
 import android.util.Log
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.JChatApiException
+import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.auth.ServerConfigStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -80,9 +81,11 @@ class RealtimePresenceClient {
         serverUrl: String,
         sessionToken: String,
         onInboundEvent: (RealtimeInboundEvent) -> Unit,
-        onConnected: () -> Unit = {}
+        onConnected: () -> Unit = {},
+        bindSessionDevice: suspend (RemoteIdentityStatus) -> String = { sessionToken }
     ) {
         var retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
+        var activeSessionToken = sessionToken
         try {
             while (currentCoroutineContext().isActive) {
                 var step = "GET /api/identities/current"
@@ -91,7 +94,7 @@ class RealtimePresenceClient {
                     "Verificando identidad y dispositivo autorizado."
                 )
                 try {
-                    val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
+                    val identity = JChatApi.currentIdentity(serverUrl, activeSessionToken)
                     if (!identity.configured) {
                         val diagnostic = diagnosticHeader(serverUrl, step) +
                             "\nidentity_configured=false"
@@ -104,19 +107,52 @@ class RealtimePresenceClient {
                         continue
                     }
                     val deviceId = identity.sessionDeviceId
-                    if (deviceId == null) {
-                        val diagnostic = diagnosticHeader(serverUrl, step) +
-                            "\nidentity_configured=true\nsession_device_id=null"
-                        mutableStatus.value = RealtimePresenceStatus(
-                            RealtimeConnectionState.UNAVAILABLE,
-                            "Quarkus respondió sessionDeviceId=null.",
-                            diagnostic
+                    if (deviceId.isNullOrBlank() || deviceId == "null") {
+                        val boundToken = bindSessionDevice(identity)
+                        if (boundToken.isBlank()) {
+                            val diagnostic = diagnosticHeader(serverUrl, step) +
+                                "\nidentity_configured=true\nsession_device_id=null"
+                            mutableStatus.value = RealtimePresenceStatus(
+                                RealtimeConnectionState.UNAVAILABLE,
+                                "Esta sesión todavía no está vinculada a un dispositivo.",
+                                diagnostic
+                            )
+                            delay(MAX_RETRY_DELAY_MILLIS)
+                            continue
+                        }
+                        val boundIdentity = JChatApi.currentIdentity(serverUrl, boundToken)
+                        val boundDeviceId = boundIdentity.sessionDeviceId
+                            ?: throw IllegalStateException(
+                                "El servidor no confirmó el dispositivo de la sesión."
+                            )
+                        activeSessionToken = boundToken
+                        val accessToken = JChatApi.realtimeAccessToken(
+                            serverUrl,
+                            activeSessionToken,
+                            boundDeviceId
                         )
-                        delay(MAX_RETRY_DELAY_MILLIS)
+                        val url = webSocketUrl(serverUrl)
+                        step = "WebSocket $url"
+                        mutableStatus.value = RealtimePresenceStatus(
+                            RealtimeConnectionState.CONNECTING,
+                            "Intentando el handshake WebSocket con Rust."
+                        )
+                        val connected = awaitSocket(
+                            serverUrl,
+                            accessToken,
+                            onInboundEvent,
+                            onConnected
+                        )
+                        if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
+                        delay(INITIAL_RETRY_DELAY_MILLIS)
                         continue
                     }
                     step = "POST /api/identities/devices/$deviceId/realtime-token"
-                    val accessToken = JChatApi.realtimeAccessToken(serverUrl, sessionToken, deviceId)
+                    val accessToken = JChatApi.realtimeAccessToken(
+                        serverUrl,
+                        activeSessionToken,
+                        deviceId
+                    )
                     val url = webSocketUrl(serverUrl)
                     step = "WebSocket $url"
                     mutableStatus.value = RealtimePresenceStatus(
@@ -141,7 +177,11 @@ class RealtimePresenceClient {
                         message,
                         diagnostic
                     )
-                    Log.w(TAG, "Realtime no está conectado; se volverá a intentar.", exception)
+                    Log.w(
+                        TAG,
+                        "Realtime no está conectado; se volverá a intentar.\n$diagnostic",
+                        exception
+                    )
                     delay(retryDelayMillis)
                     retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(MAX_RETRY_DELAY_MILLIS)
                 }
@@ -324,6 +364,8 @@ class RealtimePresenceClient {
             appendLine("exception_message=${sanitize(exception.message.orEmpty())}")
             if (exception is JChatApiException) {
                 appendLine("http_status=${exception.statusCode}")
+                appendLine("http_method=${exception.method}")
+                appendLine("http_path=${exception.path}")
                 appendLine("response_body=${sanitize(exception.responseBody.take(MAX_DIAGNOSTIC_BODY_CHARS))}")
             }
             append("stack_trace=${sanitize(Log.getStackTraceString(exception).take(MAX_STACK_TRACE_CHARS))}")

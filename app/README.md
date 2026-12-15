@@ -84,6 +84,14 @@ solo existe en `poc/mls-android` y no se integra aquí; el E2EE está desactivad
 y no puede habilitarse como función. La pantalla de información lo señala y
 explica que TLS y SQLCipher no sustituyen E2EE.
 
+Si se desinstala la app, las claves privadas locales se eliminan junto con la
+base cifrada. La identidad sigue existiendo en el servidor, pero la sesión nueva
+no puede vincularse automáticamente a un dispositivo. En Identidad y
+recuperación, el usuario puede generar una nueva clave de dispositivo, solicitar
+su autorización y aprobarla desde otro dispositivo que conserve sus claves.
+La aprobación crea una ruta segura para vincular la nueva sesión sin crear una
+segunda identidad ni recuperar la clave privada perdida.
+
 En Ajustes → Identidad y recuperación se puede crear y vincular una identidad
 Ed25519, registrar una Recovery Key y revocarla. La frase de 24 palabras se
 muestra solo durante el registro y no se persiste; Quarkus conserva únicamente

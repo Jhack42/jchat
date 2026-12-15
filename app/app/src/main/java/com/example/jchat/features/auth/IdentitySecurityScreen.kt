@@ -40,6 +40,7 @@ import com.example.jchat.core.ui.ScreenTitle
 import com.example.jchat.data.auth.IdentityKeyMaterial
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.auth.IdentityProtocol
+import com.example.jchat.data.auth.PendingDeviceAuthorization
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.RecoveryPhraseMaterial
@@ -73,6 +74,10 @@ fun IdentitySecurityScreen(
     var recoveryStatus by remember { mutableStateOf<RemoteRecoveryKeyStatus?>(null) }
     var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
     var recoveryMaterial by remember { mutableStateOf<RecoveryPhraseMaterial?>(null) }
+    var hasActiveLocalDevice by remember { mutableStateOf(false) }
+    var pendingDeviceAuthorizations by remember {
+        mutableStateOf<List<PendingDeviceAuthorization>>(emptyList())
+    }
     var loading by remember { mutableStateOf(true) }
     var statusUnavailable by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
@@ -108,6 +113,7 @@ fun IdentitySecurityScreen(
         statusUnavailable = false
         identityStatus = null
         recoveryStatus = null
+        pendingDeviceAuthorizations = emptyList()
         localRecoveryStatus = null
         try {
             val identity = JChatApi.currentIdentity(serverUrl, currentToken)
@@ -115,6 +121,17 @@ fun IdentitySecurityScreen(
             if (identity.configured && identity.identityRef != null) {
                 recoveryStatus = JChatApi.recoveryKeyStatus(serverUrl, currentToken)
                 val remote = recoveryStatus!!
+                val activeDevice = store.activeDeviceKey(
+                    serverUrl,
+                    account.userId,
+                    identity.identityRef
+                )
+                hasActiveLocalDevice = activeDevice != null
+                activeDevice?.close()
+                if (activeDevice != null) {
+                    pendingDeviceAuthorizations =
+                        JChatApi.pendingDeviceAuthorizations(serverUrl, currentToken)
+                }
                 val savedState = store.recoveryState(
                     serverUrl,
                     account.userId,
@@ -293,6 +310,163 @@ fun IdentitySecurityScreen(
         }
     }
 
+    fun requestNewDeviceAuthorization() {
+            val identity = identityStatus ?: return
+            val identityRef = identity.identityRef ?: return
+            val identityId = identity.identityId ?: return
+            if (working) return
+            working = true
+            error = null
+            scope.launch {
+                var material: com.example.jchat.data.auth.DeviceKeyMaterial? = null
+                try {
+                    material = IdentityKeyService.generateDevice()
+                    store.savePendingStandaloneDeviceKey(
+                        serverUrl,
+                        account.userId,
+                        identityRef,
+                        material
+                    )
+                    val challenge = JChatApi.requestDeviceAuthorization(
+                        serverUrl,
+                        sessionToken,
+                        material.publicKey,
+                        null,
+                        "Android"
+                    )
+                    val proof = IdentityKeyService.sign(
+                        material.privateSeed,
+                        IdentityProtocol.deviceAuthorizationRequestMessage(
+                            identityId,
+                            challenge.requestId,
+                            challenge.nonce,
+                            material.publicKey,
+                            "Android",
+                            "ANDROID"
+                        )
+                    )
+                    JChatApi.proveDeviceAuthorization(
+                        serverUrl,
+                        sessionToken,
+                        challenge.requestId,
+                        proof
+                    )
+                    error = "Solicitud creada. Aprueba este dispositivo desde otro dispositivo autorizado."
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    reportFailure(failure, "Autorizar dispositivo")
+                } finally {
+                    material?.close()
+                    working = false
+                }
+            }
+        }
+
+    fun checkNewDeviceAuthorization() {
+            val identity = identityStatus ?: return
+            val identityRef = identity.identityRef ?: return
+            if (working) return
+            working = true
+            error = null
+            scope.launch {
+                var deviceKey: StoredDeviceKey? = null
+                try {
+                    deviceKey = store.pendingStandaloneDeviceKey(
+                        serverUrl,
+                        account.userId,
+                        identityRef
+                    ) ?: throw IllegalStateException("No hay una solicitud de dispositivo pendiente.")
+                    val authorized = JChatApi.identityDevices(serverUrl, sessionToken).firstOrNull {
+                        it.status == "ACTIVE" &&
+                            it.signingPublicKey == IdentityProtocol.encode(deviceKey.publicKey)
+                    } ?: throw IllegalStateException("La solicitud todavía está pendiente de aprobación.")
+                    store.markStandaloneDeviceAuthorized(
+                        serverUrl,
+                        account.userId,
+                        identityRef,
+                        deviceKey.keyId,
+                        authorized.deviceId
+                    )
+                    val boundToken = JChatApi.requestSessionDeviceBinding(
+                        serverUrl,
+                        sessionToken,
+                        authorized.deviceId
+                    )
+                    val signature = IdentityKeyService.sign(
+                        deviceKey.privateSeed,
+                        IdentityProtocol.deviceSessionBindingMessage(boundToken)
+                    )
+                    val updatedToken = JChatApi.confirmSessionDeviceBinding(
+                        serverUrl,
+                        sessionToken,
+                        boundToken,
+                        byteArrayOf(),
+                        signature
+                    )
+                    sessionToken = updatedToken
+                    onSessionTokenUpdated(updatedToken)
+                    hasActiveLocalDevice = true
+                    refresh(updatedToken)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    reportFailure(failure, "Confirmar dispositivo")
+                } finally {
+                    deviceKey?.close()
+                    working = false
+                }
+            }
+        }
+
+    fun approveDeviceAuthorization(request: PendingDeviceAuthorization) {
+            val identity = identityStatus ?: return
+            val identityRef = identity.identityRef ?: return
+            if (working) return
+            working = true
+            error = null
+            scope.launch {
+                var deviceKey: StoredDeviceKey? = null
+                try {
+                    deviceKey = store.activeDeviceKey(serverUrl, account.userId, identityRef)
+                        ?: throw IllegalStateException("Este dispositivo no está autorizado.")
+                    val deviceId = deviceKey.deviceId
+                        ?: throw IllegalStateException("El dispositivo local no está vinculado.")
+                    val publicKey = IdentityProtocol.decodeCanonicalBase64Url(
+                        request.signingPublicKey,
+                        32
+                    )
+                    val signature = IdentityKeyService.sign(
+                        deviceKey.privateSeed,
+                        IdentityProtocol.deviceAuthorizationApprovalMessage(
+                            requireNotNull(identity.identityId),
+                            request.requestId,
+                            request.nonce,
+                            publicKey,
+                            request.deviceName,
+                            request.deviceType
+                        )
+                    )
+                    JChatApi.approveDeviceAuthorization(
+                        serverUrl,
+                        sessionToken,
+                        request.requestId,
+                        deviceId,
+                        signature
+                    )
+                    pendingDeviceAuthorizations = pendingDeviceAuthorizations.filterNot {
+                        it.requestId == request.requestId
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    reportFailure(failure, "Aprobar dispositivo")
+                } finally {
+                    deviceKey?.close()
+                    working = false
+                }
+            }
+        }
     fun registerRecoveryKey() {
         val material = recoveryMaterial ?: return
         val identityRef = identityStatus?.identityRef ?: return
@@ -302,7 +476,8 @@ fun IdentitySecurityScreen(
             confirmationWords.size == confirmationPositions.size &&
             expectedWords.all { it != null } &&
             confirmationWords.indices.all { fieldIndex ->
-                confirmationWords[fieldIndex].trim().equals(expectedWords[fieldIndex], ignoreCase = true)
+                normalizeRecoveryConfirmation(confirmationWords[fieldIndex])
+                    .equals(expectedWords[fieldIndex], ignoreCase = true)
             }
         if (!confirmed) {
             error = "Las palabras de confirmación no coinciden con la frase mostrada."
@@ -614,6 +789,69 @@ fun IdentitySecurityScreen(
                     recoveryStatus?.keyId ?: "Recovery Key Ed25519 · protocolo 1"
                 )
 
+                if (!hasActiveLocalDevice) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = .35f)
+                        )
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "Este dispositivo no tiene claves locales para esta identidad.",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Genera una clave nueva de dispositivo y apruébala desde otro dispositivo autorizado.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = ::requestNewDeviceAuthorization,
+                                enabled = !working,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Autorizar este dispositivo")
+                            }
+                            TextButton(
+                                onClick = ::checkNewDeviceAuthorization,
+                                enabled = !working
+                            ) {
+                                Text("Comprobar aprobación")
+                            }
+                        }
+                    }
+                }
+
+                if (pendingDeviceAuthorizations.isNotEmpty()) {
+                    Text(
+                        "Solicitudes pendientes de autorización",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    pendingDeviceAuthorizations.forEach { request ->
+                        Card {
+                            Column(
+                                Modifier.fillMaxWidth().padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(request.deviceName.ifBlank { "Dispositivo Android" })
+                                Text(
+                                    request.deviceType,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = { approveDeviceAuthorization(request) },
+                                    enabled = !working
+                                ) {
+                                    Text("Aprobar dispositivo")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (recoveryStatus?.status == "ACTIVE") {
                     Text(
                         "La Recovery Key está registrada y su posesión fue confirmada por el servidor.",
@@ -755,12 +993,18 @@ internal fun recoveryPhraseWord(words: CharArray, targetWordIndex: Int): String?
             } else {
                 null
             }
+
         }
         wordIndex++
         wordStart = characterIndex + 1
     }
     return null
 }
+
+internal fun normalizeRecoveryConfirmation(value: String): String =
+    value.trim()
+        .replace(Regex("^\\s*[0-9]+\\s*[.:)]\\s*"), "")
+        .trim()
 
 internal fun buildIdentityErrorDiagnostic(
     serverUrl: String,

@@ -27,6 +27,17 @@ class IdentityKeyMaterial internal constructor(
         identityPrivateSeed.fill(0)
         devicePrivateSeed.fill(0)
     }
+
+}
+
+class DeviceKeyMaterial internal constructor(
+    val publicKey: ByteArray,
+    internal val privateSeed: ByteArray,
+    val keyId: String
+) : AutoCloseable {
+    override fun close() {
+        privateSeed.fill(0)
+    }
 }
 
 object IdentityKeyService {
@@ -52,6 +63,22 @@ object IdentityKeyService {
         } catch (exception: Exception) {
             identitySeed.fill(0)
             deviceSeed.fill(0)
+            throw exception
+        }
+
+    }
+
+    fun generateDevice(): DeviceKeyMaterial {
+        val seed = ByteArray(SEED_BYTES).also(SecureRandom()::nextBytes)
+        return try {
+            val devicePublicKey = publicKey(seed)
+            DeviceKeyMaterial(
+                publicKey = devicePublicKey,
+                privateSeed = seed,
+                keyId = keyId(DEVICE_KEY_ID_DOMAIN, devicePublicKey, "dk1:")
+            )
+        } catch (exception: Exception) {
+            seed.fill(0)
             throw exception
         }
     }
