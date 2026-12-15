@@ -48,6 +48,10 @@ Next.js escucha en `http://localhost:3000` y se ejecuta por separado de NGINX.
 Abre la aplicación desde el origen donde Next.js esté publicado. NGINX escucha
 en `http://localhost:8080` para servir el panel de diagnóstico y recibir las
 llamadas backend del servidor Next.js; no actúa como proxy del frontend.
+En desarrollo, las IP `192.168.1.43` y `192.168.1.51` están permitidas en
+`next.config.ts` para que Next.js acepte los recursos y el WebSocket HMR desde
+la LAN. Si cambia la IP usada para abrir el servidor de desarrollo, agrégala a
+`allowedDevOrigins` y reinicia `pnpm dev`.
 
 ## Rutas
 
