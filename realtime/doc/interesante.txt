@@ -10,3 +10,33 @@ jhack@jhack-NUC11TNKi5:~/Documentos/Proyecto/anidesk/jremote/agent$ cargo run --
      Running `target/debug/jremote-agent run`
 2026-12-05T01:44:11.352225Z  INFO Agente iniciado. heartbeat_interval_seconds=20 request_timeout_seconds=10
 2026-12-05T01:44:11.362936Z  INFO Heartbeat aceptado por el backend.
+
+## Error 503 en conexiones Realtime (Ubuntu)
+
+No ejecutes el `.ps1`: es solo para Windows. Genera un secreto una vez:
+
+```bash
+openssl rand -hex 32
+```
+
+Copia el resultado y úsalo igual en dos terminales.
+
+Terminal 1 (Rust):
+
+```bash
+cd ~/Documentos/Proyecto/jchat/realtime
+export REALTIME_ADMIN_TOKEN='PEGA_AQUI_EL_SECRETO'
+cargo run --release -- run
+```
+
+Terminal 2 (Quarkus):
+
+```bash
+cd ~/Documentos/Proyecto/jchat/backend
+export REALTIME_ADMIN_TOKEN='PEGA_AQUI_EL_MISMO_SECRETO'
+export REALTIME_ADMIN_BASE_URL=http://127.0.0.1:9020
+./gradlew quarkusDev
+```
+
+Deja ambos procesos ejecutándose. Reinicia Quarkus después de configurar el
+secreto. No pongas este valor en la web ni en NGINX.
