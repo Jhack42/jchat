@@ -75,6 +75,20 @@ impl ConnectionManager {
             .unwrap_or(0)
     }
 
+    pub fn deliver_identity(&self, identity_id: Uuid, message: &str) -> usize {
+        self.devices
+            .iter()
+            .filter(|entry| entry.key().0 == identity_id)
+            .map(|entry| {
+                entry
+                    .value()
+                    .values()
+                    .filter(|connection| connection.sender.try_send(message.to_owned()).is_ok())
+                    .count()
+            })
+            .sum()
+    }
+
     pub fn connections_for_device(&self, identity_id: Uuid, device_id: Uuid) -> usize {
         self.devices
             .get(&(identity_id, device_id))
@@ -170,7 +184,7 @@ impl Deduplicator {
 }
 
 pub struct DeliveryTracker {
-    entries: DashMap<(Uuid, Uuid, Uuid, Uuid, Uuid), Instant>,
+    entries: DashMap<(Uuid, Uuid, Uuid, Uuid), Instant>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -247,13 +261,13 @@ impl PresenceNotifier {
         ));
     }
 
-    pub fn notify_online(&self, recipient_id: Uuid, recipient_device_id: Uuid, event: &str) {
+    pub fn notify_online(&self, recipient_id: Uuid, _recipient_device_id: Uuid, event: &str) {
         let waiting = self
             .entries
             .iter()
             .filter(|entry| {
                 let key = entry.key();
-                key.0 == recipient_id && key.1 == recipient_device_id
+                key.0 == recipient_id
             })
             .map(|entry| (*entry.key(), entry.value().sender.clone()))
             .collect::<Vec<_>>();
@@ -283,17 +297,11 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        recipient_device_id: Uuid,
+        _recipient_device_id: Uuid,
         message_id: Uuid,
     ) -> bool {
         let now = Instant::now();
-        let key = (
-            sender_id,
-            sender_device_id,
-            recipient_id,
-            recipient_device_id,
-            message_id,
-        );
+        let key = (sender_id, sender_device_id, recipient_id, message_id);
         if self.entries.len() >= self.max_entries {
             self.entries
                 .retain(|_, stored| now.duration_since(*stored) < self.ttl);
@@ -322,17 +330,11 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        recipient_device_id: Uuid,
+        _recipient_device_id: Uuid,
         message_id: Uuid,
     ) -> bool {
         self.entries
-            .get(&(
-                sender_id,
-                sender_device_id,
-                recipient_id,
-                recipient_device_id,
-                message_id,
-            ))
+            .get(&(sender_id, sender_device_id, recipient_id, message_id))
             .map(|created_at| created_at.elapsed() < self.ttl)
             .unwrap_or(false)
     }
@@ -342,16 +344,11 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        recipient_device_id: Uuid,
+        _recipient_device_id: Uuid,
         message_id: Uuid,
     ) {
-        self.entries.remove(&(
-            sender_id,
-            sender_device_id,
-            recipient_id,
-            recipient_device_id,
-            message_id,
-        ));
+        self.entries
+            .remove(&(sender_id, sender_device_id, recipient_id, message_id));
     }
 
     pub fn contains(
@@ -359,16 +356,11 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        recipient_device_id: Uuid,
+        _recipient_device_id: Uuid,
         message_id: Uuid,
     ) -> bool {
-        self.entries.contains_key(&(
-            sender_id,
-            sender_device_id,
-            recipient_id,
-            recipient_device_id,
-            message_id,
-        ))
+        self.entries
+            .contains_key(&(sender_id, sender_device_id, recipient_id, message_id))
     }
 }
 
@@ -415,6 +407,31 @@ mod tests {
         assert_eq!(receiver.try_recv().unwrap(), "packet");
     }
 
+    #[test]
+    fn delivery_to_identity_reaches_every_active_authorized_device() {
+        let manager = ConnectionManager::default();
+        let identity = Uuid::new_v4();
+        let first_device = Uuid::new_v4();
+        let second_device = Uuid::new_v4();
+        let (first_sender, mut first_receiver) = mpsc::channel(1);
+        let (second_sender, mut second_receiver) = mpsc::channel(1);
+
+        assert!(manager.register(
+            info(identity, first_device, Uuid::new_v4()),
+            first_sender,
+            1
+        ));
+        assert!(manager.register(
+            info(identity, second_device, Uuid::new_v4()),
+            second_sender,
+            1
+        ));
+
+        assert_eq!(manager.deliver_identity(identity, "packet"), 2);
+        assert_eq!(first_receiver.try_recv().unwrap(), "packet");
+        assert_eq!(second_receiver.try_recv().unwrap(), "packet");
+    }
+
     fn info(identity_id: Uuid, device_id: Uuid, connection_id: Uuid) -> ConnectionInfo {
         ConnectionInfo {
             connection_id,
@@ -457,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn delivery_acknowledgment_must_match_the_pending_route() {
+    fn delivery_acknowledgment_must_match_identity_and_message() {
         let tracker = DeliveryTracker::default();
         let sender = Uuid::new_v4();
         let sender_device = Uuid::new_v4();
@@ -474,6 +491,7 @@ mod tests {
             message
         ));
         assert!(tracker.acknowledge(sender, sender_device, recipient, recipient_device, message));
+        assert!(tracker.acknowledge(sender, sender_device, recipient, Uuid::new_v4(), message));
         assert!(tracker.contains(sender, sender_device, recipient, recipient_device, message));
         tracker.release(sender, sender_device, recipient, recipient_device, message);
         assert!(!tracker.contains(sender, sender_device, recipient, recipient_device, message));

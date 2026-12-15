@@ -12,7 +12,9 @@ No descifra ni persiste mensajes.
 - `GET /health/live`, `GET /health/ready`, `GET /ws` y un inventario
   administrativo de conexiones protegido por bearer interno.
 - Reenvío de paquetes `send`, ACK de entrega y evento `read` entre conexiones
-  activas del mismo proceso.
+  activas del mismo proceso. La entrega se realiza a todos los dispositivos
+  activos autorizados de la identidad destinataria; el dispositivo elegido por
+  Quarkus ya no determina si el mensaje puede entregarse.
 - Aviso temporal `recipient_online` a los emisores que tenían un envío pendiente
   para esa ruta. El aviso contiene únicamente identidad/dispositivo del
   destinatario; no conserva contenido ni se mantiene después de reiniciar Rust.

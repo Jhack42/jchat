@@ -427,10 +427,9 @@ fn handle_client_event(
                 recipient_identity_id = %recipient_identity_id,
                 recipient_device_id = %recipient_device_id
             );
-            let delivered =
-                state
-                    .connections
-                    .deliver(recipient_identity_id, recipient_device_id, &delivery);
+            let delivered = state
+                .connections
+                .deliver_identity(recipient_identity_id, &delivery);
             if delivered == 0 {
                 if !waiting {
                     tracing::warn!(
