@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -128,6 +129,10 @@ class JChatApiTest {
                 }
             }
             assertEquals("Autenticación requerida", failure.message)
+            assertEquals(401, (failure as JChatApiException).statusCode)
+            assertEquals("GET", failure.method)
+            assertEquals("/api/identities/recovery-key", failure.path)
+            assertTrue(failure.responseBody.contains("Autenticación requerida"))
         } finally {
             server.stop(0)
         }
@@ -159,6 +164,55 @@ class JChatApiTest {
             )
             assertEquals("Bearer session-token", authorization.get())
             assertEquals("short-lived-realtime-token", accessToken)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun currentIdentityMapsTheServerSessionAndIdentityIdentifiers() = runBlocking {
+        val server = testServer(
+            "/api/identities/current",
+            200,
+            JSONObject()
+                .put("configured", true)
+                .put("userId", "42")
+                .put("sessionId", "session-1")
+                .put("identityId", "identity-1")
+                .put("identityRef", "jchat:identity:v1:ed25519-sha256:fingerprint")
+                .put("status", "ACTIVE")
+                .put("sessionDeviceId", "device-1")
+        )
+
+        try {
+            val identity = JChatApi.currentIdentity(serverOrigin(server), "session-token")
+
+            assertEquals("42", identity.userId)
+            assertEquals("session-1", identity.sessionId)
+            assertEquals("identity-1", identity.identityId)
+            assertEquals("device-1", identity.sessionDeviceId)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun serverIdUsesTheAuthenticatedIdentityEndpoint() = runBlocking {
+        val requestPath = AtomicReference<String>()
+        val authorization = AtomicReference<String>()
+        val server = testServer(
+            "/api/identities/server",
+            200,
+            JSONObject().put("serverId", "server-1")
+        ) {
+            requestPath.set(it.requestURI.path)
+            authorization.set(it.requestHeaders.getFirst("Authorization"))
+        }
+
+        try {
+            assertEquals("server-1", JChatApi.serverId(serverOrigin(server), "session-token"))
+            assertEquals("/api/identities/server", requestPath.get())
+            assertEquals("Bearer session-token", authorization.get())
         } finally {
             server.stop(0)
         }

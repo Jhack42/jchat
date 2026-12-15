@@ -2,45 +2,122 @@ package com.example.jchat.data.realtime
 
 import android.util.Log
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.ServerConfigStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.IOException
 import java.net.URI
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+enum class RealtimeConnectionState {
+    IDLE,
+    CONNECTING,
+    CONNECTED,
+    UNAVAILABLE
+}
+
+data class RealtimePresenceStatus(
+    val state: RealtimeConnectionState,
+    val message: String,
+    val diagnostic: String = message
+) {
+    companion object {
+        val IDLE = RealtimePresenceStatus(
+            RealtimeConnectionState.IDLE,
+            "Inicia sesión para comprobar la conexión con Rust.",
+            "state=IDLE"
+        )
+    }
+}
 
 class RealtimePresenceClient {
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+    private val mutableStatus = MutableStateFlow(RealtimePresenceStatus.IDLE)
+    val status: StateFlow<RealtimePresenceStatus> = mutableStatus.asStateFlow()
 
     suspend fun maintain(serverUrl: String, sessionToken: String) {
         var retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
-        while (currentCoroutineContext().isActive) {
-            try {
-                val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
-                check(identity.configured) { "La cuenta no tiene una identidad Realtime vinculada." }
-                val deviceId = identity.sessionDeviceId
-                    ?: throw IllegalStateException("La sesión no está vinculada a un dispositivo autorizado.")
-                val accessToken = JChatApi.realtimeAccessToken(serverUrl, sessionToken, deviceId)
-                val connected = awaitSocket(serverUrl, accessToken)
-                if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
-                delay(INITIAL_RETRY_DELAY_MILLIS)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (exception: Exception) {
-                Log.w(TAG, "Realtime no está conectado; se volverá a intentar.", exception)
-                delay(retryDelayMillis)
-                retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(MAX_RETRY_DELAY_MILLIS)
+        try {
+            while (currentCoroutineContext().isActive) {
+                var step = "GET /api/identities/current"
+                mutableStatus.value = RealtimePresenceStatus(
+                    RealtimeConnectionState.CONNECTING,
+                    "Verificando identidad y dispositivo autorizado."
+                )
+                try {
+                    val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
+                    if (!identity.configured) {
+                        val diagnostic = diagnosticHeader(serverUrl, step) +
+                            "\nidentity_configured=false"
+                        mutableStatus.value = RealtimePresenceStatus(
+                            RealtimeConnectionState.UNAVAILABLE,
+                            "Quarkus respondió identity_configured=false.",
+                            diagnostic
+                        )
+                        delay(MAX_RETRY_DELAY_MILLIS)
+                        continue
+                    }
+                    val deviceId = identity.sessionDeviceId
+                    if (deviceId == null) {
+                        val diagnostic = diagnosticHeader(serverUrl, step) +
+                            "\nidentity_configured=true\nsession_device_id=null"
+                        mutableStatus.value = RealtimePresenceStatus(
+                            RealtimeConnectionState.UNAVAILABLE,
+                            "Quarkus respondió sessionDeviceId=null.",
+                            diagnostic
+                        )
+                        delay(MAX_RETRY_DELAY_MILLIS)
+                        continue
+                    }
+                    step = "POST /api/identities/devices/$deviceId/realtime-token"
+                    val accessToken = JChatApi.realtimeAccessToken(serverUrl, sessionToken, deviceId)
+                    val url = webSocketUrl(serverUrl)
+                    step = "WebSocket $url"
+                    mutableStatus.value = RealtimePresenceStatus(
+                        RealtimeConnectionState.CONNECTING,
+                        "Intentando el handshake WebSocket con Rust."
+                    )
+                    val connected = awaitSocket(serverUrl, accessToken)
+                    if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
+                    delay(INITIAL_RETRY_DELAY_MILLIS)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    val message = exception.message
+                        ?.lineSequence()
+                        ?.firstOrNull()
+                        ?.take(180)
+                        ?: exception.javaClass.name
+                    val diagnostic = (exception as? RealtimeFailureException)?.diagnostic
+                        ?: failureDiagnostic(serverUrl, step, exception)
+                    mutableStatus.value = RealtimePresenceStatus(
+                        RealtimeConnectionState.UNAVAILABLE,
+                        message,
+                        diagnostic
+                    )
+                    Log.w(TAG, "Realtime no está conectado; se volverá a intentar.", exception)
+                    delay(retryDelayMillis)
+                    retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(MAX_RETRY_DELAY_MILLIS)
+                }
             }
+        } finally {
+            mutableStatus.value = RealtimePresenceStatus.IDLE
         }
     }
 
@@ -53,29 +130,63 @@ class RealtimePresenceClient {
     private suspend fun awaitSocket(serverUrl: String, accessToken: String): Boolean {
         val terminated = CompletableDeferred<Unit>()
         val opened = AtomicBoolean(false)
+        val url = webSocketUrl(serverUrl)
         val request = Request.Builder()
-            .url(webSocketUrl(serverUrl))
+            .url(url)
             .header("Authorization", "Bearer $accessToken")
             .header("Sec-WebSocket-Protocol", "jchat.v1")
             .build()
         val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.set(true)
+                mutableStatus.value = RealtimePresenceStatus(
+                    RealtimeConnectionState.CONNECTED,
+                    "Handshake WebSocket aceptado: HTTP ${response.code}.",
+                    buildString {
+                        appendLine(diagnosticHeader(serverUrl, "WebSocket handshake"))
+                        appendLine("websocket_url=$url")
+                        appendLine("http_status=${response.code}")
+                        appendLine("http_message=${sanitize(response.message)}")
+                        appendLine(
+                            "negotiated_protocol=${
+                                sanitize(response.header("Sec-WebSocket-Protocol").orEmpty())
+                            }"
+                        )
+                    }.trim()
+                )
                 Log.i(TAG, "Conexión Realtime establecida.")
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                val diagnostic = closeDiagnostic(serverUrl, url, code, reason)
+                mutableStatus.value = RealtimePresenceStatus(
+                    RealtimeConnectionState.UNAVAILABLE,
+                    "WebSocket cerrándose: código=$code, razón=${sanitize(reason)}",
+                    diagnostic
+                )
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                mutableStatus.value = RealtimePresenceStatus(
+                    RealtimeConnectionState.UNAVAILABLE,
+                    "WebSocket cerrado: código=$code, razón=${sanitize(reason)}",
+                    closeDiagnostic(serverUrl, url, code, reason)
+                )
                 terminated.complete(Unit)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val status = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                val diagnostic = handshakeFailureDiagnostic(serverUrl, url, t, response)
+                val message = response?.let { "Handshake HTTP ${it.code}: ${it.message}" }
+                    ?: "${t.javaClass.name}: ${t.message.orEmpty()}"
+                mutableStatus.value = RealtimePresenceStatus(
+                    RealtimeConnectionState.UNAVAILABLE,
+                    message,
+                    diagnostic
+                )
                 terminated.completeExceptionally(
-                    IllegalStateException("Falló la conexión WebSocket Realtime$status.", t)
+                    RealtimeFailureException(message, diagnostic, t)
                 )
             }
         })
@@ -88,6 +199,66 @@ class RealtimePresenceClient {
         }
     }
 
+    private fun diagnosticHeader(serverUrl: String, step: String): String = buildString {
+        appendLine("captured_at_utc=${Instant.now()}")
+        appendLine("server_origin=$serverUrl")
+        append("step=$step")
+    }
+
+    private fun failureDiagnostic(serverUrl: String, step: String, exception: Exception): String =
+        buildString {
+            appendLine(diagnosticHeader(serverUrl, step))
+            appendLine("exception_class=${exception.javaClass.name}")
+            appendLine("exception_message=${sanitize(exception.message.orEmpty())}")
+            if (exception is JChatApiException) {
+                appendLine("http_status=${exception.statusCode}")
+                appendLine("response_body=${sanitize(exception.responseBody.take(MAX_DIAGNOSTIC_BODY_CHARS))}")
+            }
+            append("stack_trace=${sanitize(Log.getStackTraceString(exception).take(MAX_STACK_TRACE_CHARS))}")
+        }
+
+    private fun handshakeFailureDiagnostic(
+        serverUrl: String,
+        url: String,
+        throwable: Throwable,
+        response: Response?
+    ): String = buildString {
+        appendLine(diagnosticHeader(serverUrl, "WebSocket handshake"))
+        appendLine("websocket_url=$url")
+        appendLine("http_status=${response?.code ?: "no_response"}")
+        appendLine("http_message=${sanitize(response?.message.orEmpty())}")
+        appendLine(
+            "response_body=${
+                sanitize(responseBody(response).take(MAX_DIAGNOSTIC_BODY_CHARS))
+            }"
+        )
+        appendLine("exception_class=${throwable.javaClass.name}")
+        appendLine("exception_message=${sanitize(throwable.message.orEmpty())}")
+        append("stack_trace=${sanitize(Log.getStackTraceString(throwable).take(MAX_STACK_TRACE_CHARS))}")
+    }
+
+    private fun closeDiagnostic(serverUrl: String, url: String, code: Int, reason: String): String =
+        buildString {
+            appendLine(diagnosticHeader(serverUrl, "WebSocket closed"))
+            appendLine("websocket_url=$url")
+            appendLine("close_code=$code")
+            append("close_reason=${sanitize(reason)}")
+        }
+
+    private fun responseBody(response: Response?): String {
+        if (response == null) return ""
+        return try {
+            response.peekBody(MAX_DIAGNOSTIC_BODY_BYTES).string()
+        } catch (exception: IOException) {
+            "response_body_read_error=${exception.javaClass.name}:${sanitize(exception.message.orEmpty())}"
+        }
+    }
+
+    private fun sanitize(value: String): String = value
+        .replace(BEARER_TOKEN_REGEX, "$1<redacted>")
+        .replace(JSON_SECRET_REGEX, "$1<redacted>$2")
+        .replace(KEY_VALUE_SECRET_REGEX, "$1$2<redacted>")
+
     internal fun webSocketUrl(serverUrl: String): String {
         val base = URI(ServerConfigStore.normalizeServerUrl(serverUrl))
         val scheme = when (base.scheme.lowercase()) {
@@ -98,9 +269,25 @@ class RealtimePresenceClient {
         return URI(scheme, base.rawAuthority, "/ws", null, null).toASCIIString()
     }
 
+    private class RealtimeFailureException(
+        message: String,
+        val diagnostic: String,
+        cause: Throwable
+    ) : IllegalStateException(message, cause)
+
     private companion object {
         const val TAG = "JChatRealtime"
         const val INITIAL_RETRY_DELAY_MILLIS = 1_000L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
+        const val MAX_DIAGNOSTIC_BODY_BYTES = 4_096L
+        const val MAX_DIAGNOSTIC_BODY_CHARS = 4_096
+        const val MAX_STACK_TRACE_CHARS = 6_000
+        val BEARER_TOKEN_REGEX = Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+")
+        val JSON_SECRET_REGEX = Regex(
+            """(?i)("(?:accessToken|access_token|refreshToken|refresh_token|id_token|token|authorization|jwt|secret|password|api_key|client_secret|private_key)"\s*:\s*")[^"]*(")"""
+        )
+        val KEY_VALUE_SECRET_REGEX = Regex(
+            """(?i)\b(access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|jwt|secret|password|api[_-]?key|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)"""
+        )
     }
 }

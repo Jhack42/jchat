@@ -138,6 +138,8 @@ ALTER TABLE public.desafios_alta_identidad
 -- FK del dispositivo.
 -- SET NULL permite conservar el desafio como evidencia
 -- si el dispositivo asociado se elimina.
+-- bootstrap-challenges crea primero el dispositivo reservado en estado PENDING;
+-- bootstrap lo activa solo despues de validar ambas pruebas criptograficas.
 
 ALTER TABLE public.desafios_alta_identidad
     ADD CONSTRAINT desafios_alta_identidad_dispositivo_id_fkey
@@ -418,6 +420,16 @@ BEGIN
     ) THEN
         RAISE EXCEPTION
             'JChat: falta la FK del servidor en desafios de alta.';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'public.desafios_alta_identidad'::regclass
+          AND conname = 'desafios_alta_identidad_dispositivo_id_fkey'
+    ) THEN
+        RAISE EXCEPTION
+            'JChat: falta la FK del dispositivo en desafios de alta.';
     END IF;
 
     IF to_regclass('public.identidad_claves_recuperacion') IS NULL

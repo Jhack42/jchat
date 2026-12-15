@@ -1,0 +1,132 @@
+package org.benchmark.identity;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
+import jakarta.ws.rs.core.HttpHeaders;
+import org.benchmark.auth.AuthService;
+import org.benchmark.auth.UserAccount;
+import org.benchmark.controller.login.AuthControllerSupport;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class IdentityResourceTest {
+    @Test
+    void bootstrapChallengePersistsPendingDeviceBeforeChallengeForItsForeignKey() throws Exception {
+        UserAccount user = new UserAccount();
+        user.id = 1L;
+        user.email = "alice@example.com";
+        user.emailVerified = true;
+        List<Object> persisted = new ArrayList<>();
+        List<String> operations = new ArrayList<>();
+        UUID serverId = UUID.randomUUID();
+
+        IdentityResource resource = new IdentityResource() {
+            @Override
+            UUID localServerId() {
+                return serverId;
+            }
+        };
+        resource.auth = new AuthService() {
+            @Override
+            public Optional<UserAccount> currentUser(String token) {
+                return Optional.of(user);
+            }
+        };
+        resource.authControllerSupport = new AuthControllerSupport() {
+            @Override
+            public String tokenFrom(HttpHeaders headers) {
+                return "test-session";
+            }
+        };
+        resource.entityManager = entityManager(user, persisted, operations);
+
+        byte[] identityPublicKey = new byte[32];
+        identityPublicKey[0] = 1;
+        byte[] devicePublicKey = new byte[32];
+        devicePublicKey[0] = 2;
+        IdentityResource.BootstrapChallenge challenge = resource.bootstrapChallenge(
+                null,
+                new IdentityResource.BootstrapChallengeRequest(
+                        IdentityCrypto.encode(identityPublicKey),
+                        IdentityCrypto.encode(devicePublicKey)));
+
+        Identity pendingIdentity = persisted.stream()
+                .filter(Identity.class::isInstance)
+                .map(Identity.class::cast)
+                .findFirst()
+                .orElseThrow();
+        IdentityDevice pendingDevice = persisted.stream()
+                .filter(IdentityDevice.class::isInstance)
+                .map(IdentityDevice.class::cast)
+                .findFirst()
+                .orElseThrow();
+        IdentityEnrollmentChallenge savedChallenge = persisted.stream()
+                .filter(IdentityEnrollmentChallenge.class::isInstance)
+                .map(IdentityEnrollmentChallenge.class::cast)
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("PENDING", pendingIdentity.status);
+        assertEquals("PENDING", pendingDevice.status);
+        assertEquals(pendingIdentity.id, pendingDevice.identityId);
+        assertEquals(challenge.deviceId(), pendingDevice.id);
+        assertEquals(challenge.deviceId(), savedChallenge.deviceId);
+        assertEquals(pendingDevice.id, savedChallenge.deviceId);
+        assertTrue(java.security.MessageDigest.isEqual(devicePublicKey, pendingDevice.signingPublicKey));
+        int devicePersisted = operations.indexOf("persist:IdentityDevice");
+        int deviceFlushed = operations.subList(devicePersisted + 1, operations.size()).indexOf("flush")
+                + devicePersisted + 1;
+        int challengePersisted = operations.indexOf("persist:IdentityEnrollmentChallenge");
+        assertTrue(devicePersisted < deviceFlushed && deviceFlushed < challengePersisted);
+    }
+
+    private static EntityManager entityManager(
+            UserAccount user,
+            List<Object> persisted,
+            List<String> operations
+    ) {
+        return (EntityManager) Proxy.newProxyInstance(
+                EntityManager.class.getClassLoader(),
+                new Class<?>[]{EntityManager.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "find" -> args[0] == UserAccount.class ? user : null;
+                    case "createQuery" -> typedQuery();
+                    case "persist" -> {
+                        persisted.add(args[0]);
+                        operations.add("persist:" + args[0].getClass().getSimpleName());
+                        yield null;
+                    }
+                    case "flush" -> {
+                        operations.add("flush");
+                        yield null;
+                    }
+                    case "toString" -> "test-entity-manager";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TypedQuery<Object> typedQuery() {
+        Object[] self = new Object[1];
+        self[0] = Proxy.newProxyInstance(
+                TypedQuery.class.getClassLoader(),
+                new Class<?>[]{TypedQuery.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "setParameter", "setLockMode" -> self[0];
+                    case "getResultList" -> List.of();
+                    case "getSingleResult" -> 0L;
+                    case "toString" -> "test-typed-query";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        return (TypedQuery<Object>) self[0];
+    }
+
+}

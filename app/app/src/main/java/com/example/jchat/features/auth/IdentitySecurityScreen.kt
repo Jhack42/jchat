@@ -7,12 +7,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -25,7 +27,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.jchat.core.ui.MaterialSymbol
@@ -34,6 +41,7 @@ import com.example.jchat.data.auth.IdentityKeyMaterial
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.RecoveryPhraseMaterial
 import com.example.jchat.data.auth.RecoveryPhraseService
 import com.example.jchat.data.auth.RemoteIdentityStatus
@@ -44,6 +52,7 @@ import com.example.jchat.data.local.StoredDeviceKey
 import com.example.jchat.data.local.StoredIdentityKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
@@ -68,6 +77,9 @@ fun IdentitySecurityScreen(
     var statusUnavailable by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var errorDiagnostic by remember { mutableStateOf<String?>(null) }
+    var diagnosticCopied by remember { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
     var confirmationWords by remember(recoveryMaterial) { mutableStateOf(List(3) { "" }) }
 
     val confirmationPositions = remember(recoveryMaterial) {
@@ -82,9 +94,17 @@ fun IdentitySecurityScreen(
         onDispose { recoveryMaterial?.close() }
     }
 
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
+
     suspend fun refresh(currentToken: String) {
         loading = true
         error = null
+        errorDiagnostic = null
         statusUnavailable = false
         identityStatus = null
         recoveryStatus = null
@@ -129,6 +149,11 @@ fun IdentitySecurityScreen(
         } catch (loadError: Exception) {
             statusUnavailable = true
             error = loadError.message ?: "No se pudo consultar la configuración de identidad."
+            errorDiagnostic = buildIdentityErrorDiagnostic(
+                serverUrl,
+                "Consultar estado de identidad",
+                loadError
+            )
         } finally {
             loading = false
         }
@@ -138,8 +163,10 @@ fun IdentitySecurityScreen(
         refresh(sessionToken)
     }
 
-    fun reportFailure(failure: Exception) {
+    fun reportFailure(failure: Exception, operation: String = "Operación de identidad") {
         error = failure.message ?: "No se pudo completar la operación criptográfica."
+        errorDiagnostic = buildIdentityErrorDiagnostic(serverUrl, operation, failure)
+        diagnosticCopied = false
         identityStatus?.identityRef?.let { identityRef ->
             localRecoveryStatus = "ERROR"
             val savedState = store.recoveryState(serverUrl, account.userId, identityRef)
@@ -161,6 +188,7 @@ fun IdentitySecurityScreen(
         if (working) return
         working = true
         error = null
+        errorDiagnostic = null
         scope.launch {
             var generated: IdentityKeyMaterial? = null
             var storedCredentials: com.example.jchat.data.local.StoredIdentityCredentials? = null
@@ -206,7 +234,7 @@ fun IdentitySecurityScreen(
                 throw cancelled
             } catch (failure: Exception) {
                 refresh(sessionToken)
-                reportFailure(failure)
+                reportFailure(failure, "Crear identidad segura")
             } finally {
                 generated?.close()
                 storedCredentials?.close()
@@ -220,6 +248,7 @@ fun IdentitySecurityScreen(
         if (working || recoveryMaterial != null) return
         working = true
         error = null
+        errorDiagnostic = null
         scope.launch {
             try {
                 val material = withContext(Dispatchers.Default) {
@@ -239,7 +268,7 @@ fun IdentitySecurityScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                reportFailure(failure)
+                reportFailure(failure, "Generar frase de recuperación")
             } finally {
                 working = false
             }
@@ -259,11 +288,13 @@ fun IdentitySecurityScreen(
         }
         if (!confirmed) {
             error = "Las palabras de confirmación no coinciden con la frase mostrada."
+            errorDiagnostic = null
             return
         }
 
         working = true
         error = null
+        errorDiagnostic = null
         scope.launch {
             var identityKey: StoredIdentityKey? = null
             var deviceKey: StoredDeviceKey? = null
@@ -388,7 +419,7 @@ fun IdentitySecurityScreen(
                 throw cancelled
             } catch (failure: Exception) {
                 refresh(sessionToken)
-                reportFailure(failure)
+                reportFailure(failure, "Registrar Recovery Key")
             } finally {
                 identityKey?.close()
                 deviceKey?.close()
@@ -402,6 +433,7 @@ fun IdentitySecurityScreen(
         if (working) return
         working = true
         error = null
+        errorDiagnostic = null
         scope.launch {
             var identityKey: StoredIdentityKey? = null
             var deviceKey: StoredDeviceKey? = null
@@ -484,7 +516,7 @@ fun IdentitySecurityScreen(
                 throw cancelled
             } catch (failure: Exception) {
                 refresh(sessionToken)
-                reportFailure(failure)
+                reportFailure(failure, "Revocar Recovery Key")
             } finally {
                 identityKey?.close()
                 deviceKey?.close()
@@ -623,10 +655,77 @@ fun IdentitySecurityScreen(
                     }
                 }
             }
-            error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error)
+            error?.let { message ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                message,
+                                modifier = Modifier.weight(1f),
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            errorDiagnostic?.let { diagnostic ->
+                                IconButton(
+                                    onClick = {
+                                        clipboardManager.setText(AnnotatedString(diagnostic))
+                                        diagnosticCopied = true
+                                    },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = if (diagnosticCopied) {
+                                            "Diagnóstico del error copiado"
+                                        } else {
+                                            "Copiar diagnóstico del error"
+                                        }
+                                    }
+                                ) {
+                                    MaterialSymbol(
+                                        if (diagnosticCopied) "check" else "content_copy",
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                        if (diagnosticCopied) {
+                            Text(
+                                "Diagnóstico copiado",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+internal fun buildIdentityErrorDiagnostic(
+    serverUrl: String,
+    operation: String,
+    failure: Exception
+): String {
+    val apiFailure = failure as? JChatApiException
+    return buildString {
+        appendLine("captured_at_utc=${Instant.now()}")
+        appendLine("server_origin=${redactDiagnostic(serverUrl)}")
+        appendLine("operation=${apiFailure?.let { "${it.method} ${it.path}" } ?: operation}")
+        appendLine("exception_class=${failure.javaClass.name}")
+        appendLine("exception_message=${redactDiagnostic(failure.message.orEmpty())}")
+        if (apiFailure != null) {
+            appendLine("http_status=${apiFailure.statusCode}")
+            append("response_body=${redactDiagnostic(apiFailure.responseBody.take(4_096))}")
         }
     }
 }

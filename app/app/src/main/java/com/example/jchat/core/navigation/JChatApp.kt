@@ -37,10 +37,12 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.AccountProfile
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
+import com.example.jchat.data.realtime.RealtimePresenceStatus
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.settings.ThemeModeStore
 import com.example.jchat.features.CallsScreen
@@ -54,14 +56,17 @@ import com.example.jchat.features.auth.AccountsScreen
 import com.example.jchat.features.auth.IdentitySecurityScreen
 import com.example.jchat.features.auth.MobileAccountScreen
 import com.example.jchat.features.auth.ServerConnectionState
+import com.example.jchat.features.auth.ServerIdentifiers
 import com.example.jchat.features.auth.ServerSettingsScreen
 import com.example.jchat.features.conversation.ConversationScreen
 import com.example.jchat.features.conversation.ConversationInfoScreen
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class AppGate {
     SERVER,
@@ -98,6 +103,10 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     var gate by remember { mutableStateOf(AppGate.SERVER) }
     var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
     var connectionMessage by remember { mutableStateOf<String?>(null) }
+    var serverIdentifiers by remember { mutableStateOf<ServerIdentifiers?>(null) }
+    var identifiersLoading by remember { mutableStateOf(false) }
+    var identifiersError by remember { mutableStateOf<String?>(null) }
+    val realtimeStatus by realtimePresenceClient.status.collectAsState()
 
     LaunchedEffect(appViewModel, localChatStore, activeAccountId) {
         appViewModel.attachLocalStore(localChatStore, activeAccountId)
@@ -221,8 +230,75 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         }
     }
 
+    suspend fun refreshServerIdentifiers() {
+        val sessionToken = mobileToken?.takeIf(String::isNotBlank)
+        if (gate != AppGate.AUTHENTICATED || sessionToken == null) {
+            serverIdentifiers = null
+            identifiersError = null
+            identifiersLoading = false
+            return
+        }
+
+        identifiersLoading = true
+        identifiersError = null
+        try {
+            val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
+            val localIdentityKeyId = identity.identityRef?.let { identityRef ->
+                withContext(Dispatchers.IO) {
+                    localChatStore.identityKeyId(identityRef)
+                }
+            }
+            val serverId = try {
+                JChatApi.serverId(serverUrl, sessionToken)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                identifiersError = (exception as? JChatApiException)?.let {
+                    "HTTP ${it.statusCode} ${it.method} ${it.path}: ${it.message}"
+                } ?: exception.message
+                    ?.lineSequence()
+                    ?.firstOrNull()
+                    ?.take(180)
+                    ?: "No se pudo consultar server_id."
+                null
+            }
+            serverIdentifiers = ServerIdentifiers(
+                serverId = serverId,
+                userId = identity.userId,
+                sessionId = identity.sessionId,
+                identityConfigured = identity.configured,
+                identityId = identity.identityId,
+                identityRef = identity.identityRef,
+                deviceId = identity.sessionDeviceId,
+                identityKeyId = localIdentityKeyId
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            serverIdentifiers = null
+            identifiersError = (exception as? JChatApiException)?.let {
+                "HTTP ${it.statusCode} ${it.method} ${it.path}: ${it.message}"
+            } ?: exception.message
+                ?.lineSequence()
+                ?.firstOrNull()
+                ?.take(180)
+                ?: "No se pudieron consultar los identificadores."
+        } finally {
+            identifiersLoading = false
+        }
+    }
+
     LaunchedEffect(Unit) {
         verifyServer(serverUrl)
+    }
+
+    LaunchedEffect(gate, serverUrl, mobileToken, activeAccountId) {
+        if (gate == AppGate.AUTHENTICATED) {
+            refreshServerIdentifiers()
+        } else {
+            serverIdentifiers = null
+            identifiersError = null
+        }
     }
 
     DisposableEffect(realtimePresenceClient) {
@@ -257,7 +333,8 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             connectionMessage = connectionMessage,
             onConnect = { address -> scope.launch { verifyServer(address) } },
             nextThemeIcon = themeMode.nextIcon,
-            onCycleTheme = { setThemeMode(themeMode.next()) }
+            onCycleTheme = { setThemeMode(themeMode.next()) },
+            realtimeStatus = realtimeStatus
         )
 
         AppGate.LOGIN -> MobileAccountScreen(
@@ -336,6 +413,13 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 },
                 connectionState = connectionState,
                 connectionMessage = connectionMessage,
+                realtimeStatus = realtimeStatus,
+                serverIdentifiers = serverIdentifiers,
+                identifiersLoading = identifiersLoading,
+                identifiersError = identifiersError,
+                onRefreshIdentifiers = {
+                    scope.launch { refreshServerIdentifiers() }
+                },
                 nextThemeIcon = themeMode.nextIcon,
                 onThemeChange = { selectedMode ->
                     setThemeMode(ThemeMode.fromDarkSetting(selectedMode))
@@ -366,6 +450,11 @@ private fun AuthenticatedJChatApp(
     onSessionTokenUpdated: (String) -> Unit,
     connectionState: ServerConnectionState,
     connectionMessage: String?,
+    realtimeStatus: RealtimePresenceStatus,
+    serverIdentifiers: ServerIdentifiers?,
+    identifiersLoading: Boolean,
+    identifiersError: String?,
+    onRefreshIdentifiers: () -> Unit,
     nextThemeIcon: String,
     onThemeChange: (Boolean?) -> Unit,
     onConnectServer: (String, (Boolean) -> Unit) -> Unit
@@ -491,6 +580,12 @@ private fun AuthenticatedJChatApp(
                     savedServers = serverUrls,
                     connectionState = connectionState,
                     connectionMessage = connectionMessage,
+                    realtimeStatus = realtimeStatus,
+                    identifiers = serverIdentifiers,
+                    identifiersLoading = identifiersLoading,
+                    identifiersError = identifiersError,
+                    onRefreshIdentifiers = onRefreshIdentifiers,
+                    onOpenIdentity = { navController.navigate("identity-security") },
                     onBack = { navController.popBackStack() },
                     nextThemeIcon = nextThemeIcon,
                     onCycleTheme = {

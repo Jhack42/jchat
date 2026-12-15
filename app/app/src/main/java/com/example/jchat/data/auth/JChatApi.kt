@@ -62,6 +62,8 @@ data class GoogleOAuthConfig(val enabled: Boolean, val clientId: String)
 
 data class RemoteIdentityStatus(
     val configured: Boolean,
+    val userId: String?,
+    val sessionId: String?,
     val identityId: String?,
     val identityRef: String?,
     val status: String?,
@@ -91,6 +93,14 @@ data class IdentityBootstrapResult(
     val deviceId: String,
     val accessToken: String
 )
+
+class JChatApiException(
+    val statusCode: Int,
+    val responseBody: String,
+    message: String,
+    val method: String,
+    val path: String
+) : IllegalStateException(message)
 
 object JChatApi {
     suspend fun googleOAuthConfig(serverUrl: String): GoogleOAuthConfig {
@@ -249,12 +259,18 @@ object JChatApi {
         val response = request(serverUrl, "/api/identities/current", "GET", token = token)
         return RemoteIdentityStatus(
             configured = response.optBoolean("configured", false),
+            userId = response.optString("userId").takeIf(String::isNotBlank),
+            sessionId = response.optString("sessionId").takeIf(String::isNotBlank),
             identityId = response.optString("identityId").takeIf(String::isNotBlank),
             identityRef = response.optString("identityRef").takeIf(String::isNotBlank),
             status = response.optString("status").takeIf(String::isNotBlank),
             sessionDeviceId = response.optString("sessionDeviceId").takeIf(String::isNotBlank)
         )
     }
+
+    suspend fun serverId(serverUrl: String, token: String): String =
+        request(serverUrl, "/api/identities/server", "GET", token = token)
+            .getString("serverId")
 
     suspend fun realtimeAccessToken(
         serverUrl: String,
@@ -592,13 +608,30 @@ object JChatApi {
             val response = try {
                 JSONObject(responseText)
             } catch (_: Exception) {
+                if (statusCode !in 200..299) {
+                    throw JChatApiException(
+                        statusCode = statusCode,
+                        responseBody = responseText,
+                        message = responseText.ifBlank {
+                            "Respuesta inválida del servidor ($statusCode)."
+                        },
+                        method = method,
+                        path = path
+                    )
+                }
                 throw IllegalStateException(
                     responseText.ifBlank { "El servidor devolvió una respuesta inválida ($statusCode)." }
                 )
             }
             if (statusCode !in 200..299 || response.optBoolean("success", true).not()) {
-                throw IllegalStateException(
-                    response.optString("message").ifBlank { "Error del servidor ($statusCode)." }
+                throw JChatApiException(
+                    statusCode = statusCode,
+                    responseBody = responseText,
+                    message = response.optString("message").ifBlank {
+                        "Error del servidor ($statusCode)."
+                    },
+                    method = method,
+                    path = path
                 )
             }
             response

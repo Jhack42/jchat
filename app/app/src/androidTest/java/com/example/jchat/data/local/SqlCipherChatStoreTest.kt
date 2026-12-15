@@ -178,6 +178,7 @@ class SqlCipherChatStoreTest {
             reopenedStore.pendingDeviceKey(serverOrigin, remoteUserId, material.identityRef)
         )
         try {
+            assertEquals(storedIdentity.keyId, reopenedStore.identityKeyId(material.identityRef))
             assertTrue(
                 IdentityKeyService.verify(storedIdentity.publicKey, proof, identitySignature)
             )

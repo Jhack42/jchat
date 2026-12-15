@@ -53,21 +53,35 @@ public class IdentityResource {
     @Transactional
     public Map<String, Object> currentIdentity(@Context HttpHeaders headers) throws Exception {
         UserAccount user = authenticatedVerifiedUser(headers);
+        String sessionToken = authControllerSupport.tokenFrom(headers);
+        AuthSession session = auth.currentSession(sessionToken)
+                .orElseThrow(() -> error(401, "Autenticación requerida"));
         UserIdentityLink link = entityManager.find(UserIdentityLink.class, user.id);
         if (link == null) {
-            return Map.of("configured", false);
+            return Map.of(
+                    "configured", false,
+                    "userId", user.id,
+                    "sessionId", session.id);
         }
         Identity identity = entityManager.find(Identity.class, link.identityId);
         require(identity != null, 409, "La identidad vinculada no está disponible");
-        AuthSession session = auth.currentSession(authControllerSupport.tokenFrom(headers))
-                .orElseThrow(() -> error(401, "Autenticación requerida"));
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("configured", true);
+        status.put("userId", user.id);
+        status.put("sessionId", session.id);
         status.put("identityId", identity.id);
         status.put("identityRef", IdentityCrypto.identityRef(identity.publicKey));
         status.put("status", identity.status);
         status.put("sessionDeviceId", session.deviceId);
         return status;
+    }
+
+    @GET
+    @Path("/server")
+    @Transactional
+    public Map<String, Object> serverIdentity(@Context HttpHeaders headers) {
+        authenticatedVerifiedUser(headers);
+        return Map.of("serverId", localServerId());
     }
 
     @POST
@@ -84,7 +98,6 @@ public class IdentityResource {
         }
         byte[] identityPublicKey = decodeKey(request.identityPublicKey());
         byte[] devicePublicKey = decodeKey(request.deviceSigningPublicKey());
-        require(identityIdentityKeyIsUnused(identityPublicKey), 409, "La clave de identidad ya está registrada");
         List<IdentityEnrollmentChallenge> existingChallenges = entityManager.createQuery(
                         "FROM IdentityEnrollmentChallenge c WHERE c.userId = :userId",
                         IdentityEnrollmentChallenge.class)
@@ -100,6 +113,8 @@ public class IdentityResource {
                 entityManager.remove(oldIdentity);
             }
         }
+        entityManager.flush();
+        require(identityIdentityKeyIsUnused(identityPublicKey), 409, "La clave de identidad ya está registrada");
 
         UUID challengeId = UUID.randomUUID();
         UUID identityId = UUID.randomUUID();
@@ -116,6 +131,16 @@ public class IdentityResource {
         identity.createdAt = now;
         identity.updatedAt = now;
         entityManager.persist(identity);
+        entityManager.flush();
+
+        IdentityDevice device = new IdentityDevice();
+        device.id = deviceId;
+        device.identityId = identityId;
+        device.signingPublicKey = devicePublicKey;
+        device.status = "PENDING";
+        device.createdAt = now;
+        entityManager.persist(device);
+        // The challenge has a foreign key to this reserved device identifier.
         entityManager.flush();
 
         IdentityEnrollmentChallenge challenge = new IdentityEnrollmentChallenge();
@@ -162,12 +187,19 @@ public class IdentityResource {
                 "La identidad ya no está pendiente");
         require(MessageDigest.isEqual(identity.publicKey, identityPublicKey),
                 400, "La clave pública no coincide con la clave del desafío");
-        require(deviceId != null && challenge.deviceSigningPublicKey != null
-                        && MessageDigest.isEqual(challenge.deviceSigningPublicKey, devicePublicKey),
+        require(deviceId != null && challenge.deviceSigningPublicKey != null,
+                400, "El desafío no contiene una clave de dispositivo válida");
+        IdentityDevice device = entityManager.find(
+                IdentityDevice.class, deviceId, LockModeType.PESSIMISTIC_WRITE);
+        require(device != null && identityId.equals(device.identityId) && "PENDING".equals(device.status),
+                409, "El dispositivo del desafío ya no está pendiente");
+        require(MessageDigest.isEqual(challenge.deviceSigningPublicKey, devicePublicKey)
+                        && MessageDigest.isEqual(device.signingPublicKey, devicePublicKey),
                 400, "La clave pública del dispositivo no coincide con el desafío");
+        require(deviceKeyIsUnused(identityId, devicePublicKey, deviceId), 409,
+                "La clave de dispositivo ya está registrada");
         require(identityIdentityKeyIsUnused(identityPublicKey, identityId), 409,
                 "La clave de identidad ya está registrada");
-        require(deviceKeyIsUnused(identityId, devicePublicKey), 409, "La clave de dispositivo ya está registrada");
         byte[] message = IdentityCrypto.identityBootstrapMessage(
                 user.id,
                 identityId.toString(),
@@ -205,16 +237,11 @@ public class IdentityResource {
         email.verifiedAt = email.addedAt = Instant.now();
         entityManager.persist(email);
 
-        IdentityDevice device = new IdentityDevice();
-        device.id = deviceId;
-        device.identityId = identityId;
-        device.signingPublicKey = devicePublicKey;
         device.encryptionPublicKey = encryptionPublicKey;
         device.name = boundedText(request.deviceName(), 120);
         device.type = deviceType(request.deviceType());
         device.status = "ACTIVE";
-        device.authorizedAt = device.createdAt = Instant.now();
-        entityManager.persist(device);
+        device.authorizedAt = Instant.now();
 
         challenge.consumedAt = Instant.now();
         entityManager.merge(challenge);
@@ -500,6 +527,17 @@ public class IdentityResource {
                 .getSingleResult() == 0;
     }
 
+    private boolean deviceKeyIsUnused(UUID identityId, byte[] publicKey, UUID excludedDeviceId) {
+        return entityManager.createQuery(
+                        "SELECT COUNT(d) FROM IdentityDevice d WHERE d.identityId = :identityId "
+                                + "AND d.signingPublicKey = :key AND d.id <> :deviceId",
+                        Long.class)
+                .setParameter("identityId", identityId)
+                .setParameter("key", publicKey)
+                .setParameter("deviceId", excludedDeviceId)
+                .getSingleResult() == 0;
+    }
+
     private static byte[] decodeKey(String encoded) {
         try {
             return IdentityCrypto.decodeKey(encoded);
@@ -532,7 +570,7 @@ public class IdentityResource {
                 + (request.deviceName == null ? "" : request.deviceName) + "\n" + request.deviceType;
     }
 
-    private UUID localServerId() {
+    UUID localServerId() {
         List<?> ids = entityManager.createNativeQuery(
                         "SELECT servidor_id FROM public.servidor_instancia WHERE instancia_unica = TRUE")
                 .getResultList();

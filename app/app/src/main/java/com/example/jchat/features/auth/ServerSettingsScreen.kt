@@ -22,22 +22,41 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.data.realtime.RealtimeConnectionState
+import com.example.jchat.data.realtime.RealtimePresenceStatus
 
 enum class ServerConnectionState {
     CHECKING,
     CONNECTED,
     UNAVAILABLE
 }
+
+data class ServerIdentifiers(
+    val serverId: String?,
+    val userId: String?,
+    val sessionId: String?,
+    val identityConfigured: Boolean,
+    val identityId: String?,
+    val identityRef: String?,
+    val deviceId: String?,
+    val identityKeyId: String?
+)
 
 @Composable
 fun ServerSettingsScreen(
@@ -48,9 +67,23 @@ fun ServerSettingsScreen(
     onConnect: (String) -> Unit,
     onBack: (() -> Unit)? = null,
     nextThemeIcon: String = "light_mode",
-    onCycleTheme: () -> Unit = {}
+    onCycleTheme: () -> Unit = {},
+    realtimeStatus: RealtimePresenceStatus = RealtimePresenceStatus.IDLE,
+    identifiers: ServerIdentifiers? = null,
+    identifiersLoading: Boolean = false,
+    identifiersError: String? = null,
+    onRefreshIdentifiers: (() -> Unit)? = null,
+    onOpenIdentity: (() -> Unit)? = null
 ) {
     var address by remember(currentUrl) { mutableStateOf(currentUrl) }
+    var diagnosticCopied by remember(currentUrl) { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
 
     Column(
         Modifier.fillMaxSize()
@@ -84,6 +117,36 @@ fun ServerSettingsScreen(
                     )
                 }
             }
+            IconButton(
+                onClick = {
+                    clipboardManager.setText(
+                        AnnotatedString(
+                            buildConnectionDiagnosticText(
+                                currentUrl = currentUrl,
+                                connectionState = connectionState,
+                                connectionMessage = connectionMessage,
+                                realtimeStatus = realtimeStatus,
+                                identifiers = identifiers,
+                                identifiersLoading = identifiersLoading,
+                                identifiersError = identifiersError
+                            )
+                        )
+                    )
+                    diagnosticCopied = true
+                },
+                modifier = Modifier.semantics {
+                    contentDescription = if (diagnosticCopied) {
+                        "Diagnóstico copiado"
+                    } else {
+                        "Copiar diagnóstico de conexión"
+                    }
+                }
+            ) {
+                MaterialSymbol(
+                    if (diagnosticCopied) "check" else "content_copy",
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
             IconButton(onClick = onCycleTheme) {
                 MaterialSymbol(nextThemeIcon, color = MaterialTheme.colorScheme.onSurface)
             }
@@ -91,6 +154,16 @@ fun ServerSettingsScreen(
 
         Spacer(Modifier.height(24.dp))
         ConnectionStatusCard(connectionState, connectionMessage)
+        Spacer(Modifier.height(12.dp))
+        RealtimeStatusCard(realtimeStatus)
+        Spacer(Modifier.height(12.dp))
+        ServerIdentifiersCard(
+            identifiers = identifiers,
+            loading = identifiersLoading,
+            error = identifiersError,
+            onRefresh = onRefreshIdentifiers,
+            onOpenIdentity = onOpenIdentity
+        )
         Spacer(Modifier.height(20.dp))
         OutlinedTextField(
             value = address,
@@ -159,6 +232,209 @@ fun ServerSettingsScreen(
 }
 
 @Composable
+private fun RealtimeStatusCard(status: RealtimePresenceStatus) {
+    val connected = status.state == RealtimeConnectionState.CONNECTED
+    val checking = status.state == RealtimeConnectionState.CONNECTING
+    val tint = when {
+        connected -> MaterialTheme.colorScheme.tertiary
+        checking -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.error
+    }
+    val title = when (status.state) {
+        RealtimeConnectionState.IDLE -> "Rust / Realtime sin sesión"
+        RealtimeConnectionState.CONNECTING -> "Conectando con Rust / Realtime"
+        RealtimeConnectionState.CONNECTED -> "Rust / Realtime conectado"
+        RealtimeConnectionState.UNAVAILABLE -> "Rust / Realtime no conectado"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = tint.copy(alpha = 0.1f))
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (checking) {
+                CircularProgressIndicator(
+                    modifier = Modifier.height(24.dp),
+                    color = tint,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                MaterialSymbol(
+                    if (connected) "check_circle" else "error",
+                    size = 24.sp,
+                    color = tint
+                )
+            }
+            Column {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    status.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerIdentifiersCard(
+    identifiers: ServerIdentifiers?,
+    loading: Boolean,
+    error: String?,
+    onRefresh: (() -> Unit)?,
+    onOpenIdentity: (() -> Unit)?
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Identificadores",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (onRefresh != null) {
+                    TextButton(onClick = onRefresh, enabled = !loading) {
+                        Text(if (loading) "Actualizando…" else "Actualizar")
+                    }
+                }
+            }
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.height(20.dp),
+                    strokeWidth = 2.dp
+                )
+            }
+            if (error != null) {
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            if (identifiers == null) {
+                Text(
+                    "Inicia sesión para consultar los identificadores de esta cuenta.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                IdentifierRow("server_id", identifiers.serverId ?: "No disponible")
+                IdentifierRow("user_id", identifiers.userId ?: "No disponible")
+                IdentifierRow("session_id", identifiers.sessionId ?: "No disponible")
+                IdentifierRow(
+                    "identity_ref · global",
+                    identifiers.identityRef ?: if (identifiers.identityConfigured) {
+                        "No devuelto por el servidor"
+                    } else {
+                        "Identidad no vinculada"
+                    }
+                )
+                IdentifierRow(
+                    "identity_id · local",
+                    identifiers.identityId ?: if (identifiers.identityConfigured) {
+                        "No devuelto por el servidor"
+                    } else {
+                        "Identidad no vinculada"
+                    }
+                )
+                IdentifierRow(
+                    "device_id · local",
+                    identifiers.deviceId ?: "Sesión sin dispositivo vinculado"
+                )
+                IdentifierRow(
+                    "identity_key_id · local",
+                    identifiers.identityKeyId ?: if (identifiers.identityConfigured) {
+                        "Clave no encontrada en este dispositivo"
+                    } else {
+                        "Identidad no vinculada"
+                    }
+                )
+                IdentifierRow("device_ref · global", "No implementado")
+                if (!identifiers.identityConfigured && onOpenIdentity != null) {
+                    Text(
+                        "Esta cuenta no tiene identidad global vinculada en este servidor.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    TextButton(onClick = onOpenIdentity) {
+                        Text("Configurar identidad")
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun buildConnectionDiagnosticText(
+    currentUrl: String,
+    connectionState: ServerConnectionState,
+    connectionMessage: String?,
+    realtimeStatus: RealtimePresenceStatus,
+    identifiers: ServerIdentifiers?,
+    identifiersLoading: Boolean,
+    identifiersError: String?
+): String = buildString {
+    appendLine("captured_at_utc=${java.time.Instant.now()}")
+    appendLine("server_origin=${redactDiagnostic(currentUrl)}")
+    appendLine("quarkus_state=${connectionState.name}")
+    appendLine("quarkus_message=${redactDiagnostic(connectionMessage.orEmpty())}")
+    appendLine("realtime_state=${realtimeStatus.state.name}")
+    appendLine("realtime_message=${redactDiagnostic(realtimeStatus.message)}")
+    appendLine("realtime_diagnostic=${redactDiagnostic(realtimeStatus.diagnostic)}")
+    appendLine("identifiers_loading=$identifiersLoading")
+    appendLine("identifiers_error=${redactDiagnostic(identifiersError.orEmpty())}")
+    appendLine("identifiers_loaded=${identifiers != null}")
+    identifiers?.let {
+        appendLine("server_id=${it.serverId.orEmpty()}")
+        appendLine("user_id=${it.userId.orEmpty()}")
+        appendLine("session_id=${it.sessionId.orEmpty()}")
+        appendLine("identity_configured=${it.identityConfigured}")
+        appendLine("identity_id=${it.identityId.orEmpty()}")
+        appendLine("identity_id_present=${!it.identityId.isNullOrBlank()}")
+        appendLine("identity_ref=${it.identityRef.orEmpty()}")
+        appendLine("identity_ref_present=${!it.identityRef.isNullOrBlank()}")
+        appendLine("device_id=${it.deviceId.orEmpty()}")
+        appendLine("device_id_present=${!it.deviceId.isNullOrBlank()}")
+        appendLine("identity_key_id=${it.identityKeyId.orEmpty()}")
+        appendLine("device_ref=not_implemented")
+    }
+}
+
+internal fun redactDiagnostic(value: String): String = value
+    .replace(
+        Regex("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+"),
+        "$1<redacted>"
+    )
+    .replace(
+        Regex("""(?i)("(?:accessToken|access_token|refreshToken|refresh_token|id_token|token|authorization|jwt|secret|password|api_key|client_secret|private_key)"\s*:\s*")[^"]*(")"""),
+        "$1<redacted>$2"
+    )
+    .replace(
+        Regex("""(?i)\b(access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|jwt|secret|password|api[_-]?key|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)"""),
+        "$1$2<redacted>"
+    )
+
+@Composable
+private fun IdentifierRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
 private fun ConnectionStatusCard(state: ServerConnectionState, message: String?) {
     val connected = state == ServerConnectionState.CONNECTED
     val checking = state == ServerConnectionState.CHECKING
@@ -174,8 +450,8 @@ private fun ConnectionStatusCard(state: ServerConnectionState, message: String?)
     }
     val title = when {
         checking -> "Comprobando conexión"
-        connected -> "Backend conectado"
-        else -> "Sin conexión con el backend"
+        connected -> "Quarkus / API conectado"
+        else -> "Quarkus / API sin conexión"
     }
     Card(
         modifier = Modifier.fillMaxWidth(),

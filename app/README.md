@@ -58,6 +58,16 @@ Android sí abre un WebSocket autenticado para registrar presencia y aparecer en
 el panel de conexiones; requiere una identidad vinculada y una sesión asociada
 a un dispositivo autorizado. Un estado local `QUEUED` no significa que el
 gateway haya recibido el mensaje.
+En Ajustes → Servidor se muestran por separado la conexión autenticada con
+Quarkus y el estado real del WebSocket con Rust, además de `server_id`,
+`user_id`, `session_id`, `identity_ref`, `identity_id`, `device_id` e
+`identity_key_id`. `identity_key_id` se lee del almacén local cifrado;
+`device_ref` todavía no está implementado y se identifica como pendiente. El
+icono de copiar genera un diagnóstico con los errores y códigos HTTP observados
+en tiempo real, redactando tokens. Si no hay identidad vinculada, la pantalla
+lo indica y permite abrir Identidad y recuperación para configurarla; no crea
+claves permanentes silenciosamente. Los identificadores locales del servidor
+los asigna Quarkus.
 
 La app muestra el modo de cifrado guardado por mensaje para que el receptor no
 use la preferencia local del usuario como sustituto de los metadatos del
@@ -78,6 +88,8 @@ no implementa recuperación de una identidad perdida, rotación de claves ni la
 incorporación de una identidad ya existente a otro servidor. El cambio
 PostgreSQL es manual y está documentado en
 `../backend/doc/migracion_identity_recovery_key.sql`; no se aplica al arrancar.
+Si una operación falla, esa pantalla permite copiar su diagnóstico HTTP y la
+respuesta del servidor; los tokens se redactan antes de copiarlos.
 
 Los ajustes de notificación por conversación se guardan localmente, pero no
 generan notificaciones hasta que se conecte la recepción de mensajes. La

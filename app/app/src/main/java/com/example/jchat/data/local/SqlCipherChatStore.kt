@@ -213,6 +213,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
+    fun identityKeyId(identityRef: String): String? {
+        IdentityRef.validate(identityRef)
+        return requireDatabase().rawQuery(
+            "SELECT identity_key_id FROM local_identity_keys WHERE identity_ref = ?",
+            arrayOf(identityRef)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }
+
     fun pendingDeviceKey(serverOrigin: String, remoteUserId: String, identityRef: String): StoredDeviceKey? {
         return deviceKeyWithStatus(serverOrigin, remoteUserId, identityRef, "PENDING")
     }
