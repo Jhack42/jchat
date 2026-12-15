@@ -7,6 +7,11 @@ import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.auth.ServerConfigStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
@@ -217,6 +222,10 @@ class RealtimePresenceClient {
         httpClient.dispatcher.executorService.shutdown()
     }
 
+    fun closeSocket() {
+        socket?.close(1000, "Recovery complete")
+    }
+
     fun send(
         messageId: String,
         conversationId: String,
@@ -260,6 +269,7 @@ class RealtimePresenceClient {
             pendingAcknowledgments.remove(messageId, acknowledgment)
             return RealtimeSendResult.NotConnected
         }
+
         return try {
             withTimeoutOrNull(ACKNOWLEDGMENT_TIMEOUT_MILLIS) {
                 acknowledgment.await()
@@ -274,6 +284,35 @@ class RealtimePresenceClient {
             pendingAcknowledgments.remove(messageId, acknowledgment)
         }
 
+    }
+
+    suspend fun recoverOnce(
+        serverUrl: String,
+        accessToken: String,
+        onInboundEvent: (RealtimeInboundEvent) -> Unit
+    ): Boolean {
+        val opened = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val socketTask = scope.async {
+            awaitSocket(
+                serverUrl,
+                accessToken,
+                onInboundEvent,
+                onConnected = { opened.complete(Unit) }
+            )
+        }
+        return try {
+            withTimeoutOrNull(RECOVERY_CONNECTION_TIMEOUT_MILLIS) {
+                opened.await()
+            } ?: return false
+            delay(RECOVERY_DRAIN_TIMEOUT_MILLIS)
+            closeSocket()
+            socketTask.await()
+            true
+        } finally {
+            socketTask.cancel()
+            scope.cancel()
+        }
     }
 
     private fun sendFrame(
@@ -530,6 +569,8 @@ class RealtimePresenceClient {
     private companion object {
         const val TAG = "JChatRealtime"
         const val ACKNOWLEDGMENT_TIMEOUT_MILLIS = 10_000L
+        const val RECOVERY_CONNECTION_TIMEOUT_MILLIS = 10_000L
+        const val RECOVERY_DRAIN_TIMEOUT_MILLIS = 5_000L
         const val INITIAL_RETRY_DELAY_MILLIS = 1_000L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
         const val MAX_DIAGNOSTIC_BODY_BYTES = 4_096L

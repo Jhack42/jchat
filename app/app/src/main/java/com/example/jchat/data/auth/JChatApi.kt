@@ -458,6 +458,31 @@ object JChatApi {
         )
     }
 
+    suspend fun registerPushToken(
+        serverUrl: String,
+        token: String,
+        fcmToken: String
+    ) {
+        request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/push/register",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("token", fcmToken),
+            allowEmptyResponse = true
+        )
+    }
+
+    suspend fun revokePushToken(serverUrl: String, token: String) {
+        request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/push/register",
+            method = "DELETE",
+            token = token,
+            allowEmptyResponse = true
+        )
+    }
+
     suspend fun bootstrapIdentity(
         serverUrl: String,
         token: String,

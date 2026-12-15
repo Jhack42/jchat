@@ -294,6 +294,40 @@ class JChatApiTest {
         }
 
         @Test
+        fun pushRegistrationUsesTheAuthenticatedDeviceEndpoint() = runBlocking {
+            val requestPath = AtomicReference<String>()
+            val requestMethod = AtomicReference<String>()
+            val authorization = AtomicReference<String>()
+            val requestBody = AtomicReference<String>()
+            val server = testServer(
+                "/api/mobile/push/register",
+                204,
+                JSONObject()
+            ) {
+                requestPath.set(it.requestURI.path)
+                requestMethod.set(it.requestMethod)
+                authorization.set(it.requestHeaders.getFirst("Authorization"))
+                requestBody.set(it.requestBody.bufferedReader(Charsets.UTF_8).use { body ->
+                    body.readText()
+                })
+            }
+
+            try {
+                JChatApi.registerPushToken(
+                    serverOrigin(server),
+                    "session-token",
+                    "fcm-token"
+                )
+                assertEquals("/api/mobile/push/register", requestPath.get())
+                assertEquals("POST", requestMethod.get())
+                assertEquals("Bearer session-token", authorization.get())
+                assertEquals("fcm-token", JSONObject(requestBody.get()).getString("token"))
+            } finally {
+                server.stop(0)
+            }
+        }
+
+        @Test
         fun realtimeMessagePolicyUsesTheAuthenticatedServerPolicyEndpoint() = runBlocking {
             val requestPath = AtomicReference<String>()
             val authorization = AtomicReference<String>()

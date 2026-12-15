@@ -1,6 +1,11 @@
 package com.example.jchat.core.navigation
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,6 +29,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,6 +51,7 @@ import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimePresenceStatus
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.settings.ThemeModeStore
+import com.example.jchat.data.push.PushTokenRegistrar
 import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
@@ -108,6 +115,9 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     var identifiersLoading by remember { mutableStateOf(false) }
     var identifiersError by remember { mutableStateOf<String?>(null) }
     val realtimeStatus by realtimePresenceClient.status.collectAsState()
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {}
 
     LaunchedEffect(appViewModel, localChatStore, activeAccountId) {
         appViewModel.attachLocalStore(localChatStore, activeAccountId)
@@ -325,6 +335,19 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(gate, serverUrl, activeAccountId) {
+        if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
+        PushTokenRegistrar.registerCurrent(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     DisposableEffect(realtimePresenceClient) {
         onDispose { realtimePresenceClient.close() }
     }
@@ -425,6 +448,14 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                     gate = AppGate.LOGIN
                 },
                 onRemoveAccount = { account ->
+                    val accountToken = tokenStore.readToken(account)
+                    if (!accountToken.isNullOrBlank()) {
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                JChatApi.revokePushToken(serverUrl, accountToken)
+                            }
+                        }
+                    }
                     tokenStore.removeAccount(account)
                     accounts = tokenStore.accounts(serverUrl)
                     if (account.id == activeAccountId) {

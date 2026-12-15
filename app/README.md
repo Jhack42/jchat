@@ -29,6 +29,19 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
 - Pantalla local de información por conversación, preferencias guardadas de
   notificaciones/sonido/vibración y visualización del modo E2EE de cada mensaje.
 - Tema claro/oscuro y colores dinámicos.
+- Notificaciones FCM opcionales con recuperación de mensajes pendientes mediante
+  WorkManager. El token se registra en Quarkus asociado a la sesión y dispositivo
+  autorizado. La notificación contiene solo identificadores técnicos y texto
+  genérico; el mensaje se recupera después desde Rust.
+
+Para habilitar FCM, coloca `app/google-services.json` fuera del control de
+versiones y usa el proyecto Firebase correspondiente. Sin ese archivo, la app
+compila y sigue funcionando sin push. Android solicita permiso de notificaciones
+en Android 13+; denegar el permiso no afecta mensajería ni almacenamiento local.
+Si el usuario fuerza la detención de la aplicación o restringe su actividad en
+segundo plano, Android puede impedir que el servicio FCM y WorkManager ejecuten
+la recuperación. JChat no promete entrega inmediata en esos casos; al abrir la
+app, el WebSocket vuelve a sincronizar los mensajes pendientes disponibles.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
 mantiene conexiones simultáneas a todas ellas**.

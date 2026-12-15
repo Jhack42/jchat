@@ -19,6 +19,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -36,6 +37,7 @@ struct AppState {
     presence: Arc<PresenceNotifier>,
     delivery_store: Arc<dyn MessageDeliveryStore>,
     instance_id: Uuid,
+    notification_client: Client,
 }
 
 pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std::io::Error> {
@@ -59,6 +61,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         presence: Arc::new(PresenceNotifier::default()),
         delivery_store,
         instance_id: Uuid::new_v4(),
+        notification_client: Client::new(),
     };
     let cleanup_state = state.clone();
     tokio::spawn(async move {
@@ -560,7 +563,14 @@ fn handle_client_event(
                                 "accepted_queued",
                                 Some(accepted_at),
                             );
+                            notify_pending(
+                                state.clone(),
+                                recipient_identity_id,
+                                recipient_device_id,
+                                message_id,
+                            );
                         }
+
                         crate::delivery_store::AcceptOutcome::Duplicate => {
                             tracing::info!(
                                 event = "MESSAGE_DUPLICATE_ACCEPTED",
@@ -574,6 +584,7 @@ fn handle_client_event(
                                 Some(accepted_at),
                             );
                         }
+
                         crate::delivery_store::AcceptOutcome::Capacity => {
                             tracing::warn!(
                                 event = "MESSAGE_REJECTED_CAPACITY",
@@ -718,6 +729,55 @@ fn handle_client_event(
         }
     }
     Ok(())
+}
+
+fn notify_pending(
+    state: AppState,
+    recipient_identity_id: Uuid,
+    recipient_device_id: Uuid,
+    message_id: Uuid,
+) {
+    let Some(token) = state.settings.admin_token.clone() else {
+        return;
+    };
+    let base_url = state.settings.notification_base_url.trim_end_matches('/');
+    let url = format!("{base_url}/api/internal/realtime/message-pending");
+    tokio::spawn(async move {
+        let response = state
+            .notification_client
+            .post(url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "identityId": recipient_identity_id,
+                "deviceId": recipient_device_id,
+                "messageId": message_id
+            }))
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => {
+                tracing::info!(
+                    event = "PUSH_NOTIFICATION_DISPATCHED",
+                    message_id = %message_id,
+                    recipient_identity_id = %recipient_identity_id
+                );
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    event = "PUSH_NOTIFICATION_REJECTED",
+                    message_id = %message_id,
+                    status = response.status().as_u16()
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "PUSH_NOTIFICATION_UNAVAILABLE",
+                    message_id = %message_id,
+                    error = %error
+                );
+            }
+        }
+    });
 }
 
 fn send_ack(

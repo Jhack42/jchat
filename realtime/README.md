@@ -64,6 +64,11 @@ En modo RAM, también puedes configurar:
 
 El valor debe coincidir con `REALTIME_MESSAGE_PERSISTENCE_MODE` en Quarkus.
 
+Cuando RAM acepta un mensaje pendiente, Rust puede avisar a Quarkus mediante
+`REALTIME_NOTIFICATION_BASE_URL` (predeterminado `http://127.0.0.1:9016`) usando
+el mismo `REALTIME_ADMIN_TOKEN`. El evento interno contiene únicamente
+`identityId`, `deviceId` y `messageId`; no incluye payload, texto ni claves.
+
 Si falta la clave pública o no es un PEM RSA válido, el inicio ofrece un menú
 para generarla o reintentar después de colocar el PEM. No se sobrescriben
 archivos existentes. Para rotar un par existente, configura explícitamente

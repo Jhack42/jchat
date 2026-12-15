@@ -64,6 +64,23 @@ unset DATABASE_PASSWORD
 
 ## Realtime administration
 
+## Push notifications
+
+FCM is optional. Configure `FIREBASE_CREDENTIALS_PATH` with a protected
+Firebase Admin service-account JSON file outside the repository and set
+`PUSH_TOKEN_ENCRYPTION_KEY` to a Base64-encoded 32-byte key. If the push key is
+unset, development mode can reuse `SMTP_CONFIG_ENCRYPTION_KEY`; production
+should use a dedicated key. Never commit the Firebase JSON or either key.
+Quarkus stores only AES-GCM ciphertext in `dispositivo_push_endpoints`.
+
+The authenticated Android endpoints are `POST /api/mobile/push/register` and
+`DELETE /api/mobile/push/register`. Rust calls
+`POST /api/internal/realtime/message-pending` with the shared
+`REALTIME_ADMIN_TOKEN` only after queuing a message in RAM. The request contains
+identity, device and message identifiers but no payload or plaintext.
+The existing `dispositivo_push_endpoints` table is reused; this implementation
+does not create migrations or modify PostgreSQL.
+
 The effective message persistence policy is exposed to authenticated clients at
 `GET /api/realtime/message-policy`. It is server-wide and reads
 `REALTIME_MESSAGE_PERSISTENCE_MODE`; supported values are `NONE` and `RAM`.

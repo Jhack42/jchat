@@ -3,6 +3,10 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.example.jchat"
     buildFeatures {
@@ -27,6 +31,11 @@ android {
         val backendUrl = providers.gradleProperty("jchatBackendUrl")
             .getOrElse("http://10.0.2.2:8080")
         buildConfigField("String", "JCHAT_BACKEND_URL", "\"$backendUrl\"")
+        buildConfigField(
+            "boolean",
+            "FCM_ENABLED",
+            file("google-services.json").exists().toString()
+        )
     }
 
     buildTypes {
@@ -58,6 +67,9 @@ dependencies {
     implementation(libs.bouncycastle)
     implementation(libs.kotlin.bip39)
     implementation(libs.okhttp)
+    implementation(platform(libs.firebase.bom))
+    implementation(libs.firebase.messaging)
+    implementation(libs.androidx.work.runtime)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))

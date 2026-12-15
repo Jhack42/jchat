@@ -10,6 +10,9 @@ Thumbs.db
 **/.env
 **/.env.*
 !**/.env.example
+**/google-services.json
+**/firebase-admin*.json
+**/*firebase*credentials*.json
 
 # Gradle, Android, and JVM build output
 **/.gradle/
