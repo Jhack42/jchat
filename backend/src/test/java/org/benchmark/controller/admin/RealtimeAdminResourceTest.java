@@ -137,7 +137,7 @@ class RealtimeAdminResourceTest {
     }
 
     @Test
-    void wrongButWellFormedTokenIsSentAndRustRejectionIsNotSuccessful() throws IOException {
+    void wrongButWellFormedTokenIsSentAndRustRejectionIsPassedThrough() throws IOException {
         AtomicInteger requests = new AtomicInteger();
         AtomicReference<String> authorization = new AtomicReference<>();
         HttpServer rust = rustServer(401, requests, authorization);
@@ -147,9 +147,32 @@ class RealtimeAdminResourceTest {
 
             Response response = resource.status(null);
 
-            assertEquals(503, response.getStatus());
+            assertEquals(401, response.getStatus());
             assertEquals(1, requests.get());
             assertEquals("Bearer " + "b".repeat(32), authorization.get());
+            assertEquals(
+                    "{\"error\":\"invalid_admin_token\"}",
+                    new String(response.readEntity(byte[].class), StandardCharsets.UTF_8));
+        } finally {
+            rust.stop(0);
+        }
+    }
+
+    @Test
+    void rustConfigurationErrorIsPassedThroughUnmodified() throws IOException {
+        AtomicInteger requests = new AtomicInteger();
+        HttpServer rust = rustServer(503, requests, new AtomicReference<>());
+        try {
+            RealtimeAdminResource resource = resource(
+                    Optional.of(VALID_TOKEN), rust.getAddress().getPort(), true, true);
+
+            Response response = resource.status(null);
+
+            assertEquals(503, response.getStatus());
+            assertEquals(1, requests.get());
+            assertEquals(
+                    "{\"error\":\"admin_token_not_configured\"}",
+                    new String(response.readEntity(byte[].class), StandardCharsets.UTF_8));
         } finally {
             rust.stop(0);
         }
@@ -179,8 +202,13 @@ class RealtimeAdminResourceTest {
         server.createContext("/admin/v1/status", exchange -> {
             requests.incrementAndGet();
             authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
-            byte[] body = (status == 200 ? STATUS_JSON : "unauthorized")
+            byte[] body = (status == 200
+                    ? STATUS_JSON
+                    : status == 401
+                            ? "{\"error\":\"invalid_admin_token\"}"
+                            : "{\"error\":\"admin_token_not_configured\"}")
                     .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
             try (var output = exchange.getResponseBody()) {
                 output.write(body);

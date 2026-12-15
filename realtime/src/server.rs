@@ -241,6 +241,11 @@ struct AdminConnection {
     connection: ConnectionInfo,
 }
 
+#[derive(Serialize)]
+struct AdminError {
+    error: &'static str,
+}
+
 async fn admin_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_admin(&state, &headers) {
         return response;
@@ -309,12 +314,19 @@ async fn admin_connection(
 
 fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let Some(secret) = state.settings.admin_token.as_deref() else {
-        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        return Some(admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin_token_not_configured",
+        ));
     };
     if !has_valid_admin_bearer(headers, secret) {
-        return Some(StatusCode::UNAUTHORIZED.into_response());
+        return Some(admin_error(StatusCode::UNAUTHORIZED, "invalid_admin_token"));
     }
     None
+}
+
+fn admin_error(status: StatusCode, error: &'static str) -> Response {
+    (status, Json(AdminError { error })).into_response()
 }
 
 fn has_valid_admin_bearer(headers: &HeaderMap, secret: &str) -> bool {
@@ -454,8 +466,21 @@ fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'st
 
 #[cfg(test)]
 mod tests {
-    use super::{bearer_token, has_valid_admin_bearer};
-    use axum::http::{HeaderMap, HeaderValue, header};
+    use super::{admin_error, bearer_token, has_valid_admin_bearer};
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, HeaderValue, StatusCode, header},
+    };
+
+    #[tokio::test]
+    async fn admin_auth_errors_include_a_copyable_json_reason() {
+        let response = admin_error(StatusCode::UNAUTHORIZED, "invalid_admin_token");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("admin error body");
+        assert_eq!(body.as_ref(), br#"{"error":"invalid_admin_token"}"#);
+    }
 
     #[test]
     fn reads_bearer_header_and_browser_subprotocol_without_echoing_token() {

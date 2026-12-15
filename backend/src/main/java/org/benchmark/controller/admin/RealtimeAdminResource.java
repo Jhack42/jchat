@@ -153,26 +153,34 @@ public class RealtimeAdminResource {
             return error(503, "Se interrumpió la consulta al gateway Rust Realtime.");
         }
 
-        if (upstream.statusCode() == 404) {
-            return error(404, "La conexión ya no está activa.");
-        }
-        if (upstream.statusCode() != 200) {
-            return error(503, "El gateway Rust Realtime rechazó o no pudo atender la consulta.");
-        }
         if (upstream.body().length > MAX_RESPONSE_BYTES) {
             return error(502, "La respuesta del gateway Rust Realtime excede el tamaño permitido.");
+        }
+        if (upstream.statusCode() != 200) {
+            return rustResponse(upstream, upstream.statusCode());
         }
 
         T result;
         try {
             result = objectMapper.readValue(upstream.body(), responseType);
         } catch (JacksonException exception) {
-            return error(502, "El gateway Rust Realtime devolvió JSON inválido.");
+            return rustResponse(upstream, 502);
         }
         if (!validator.isValid(result)) {
-            return error(502, "El gateway Rust Realtime devolvió datos que no cumplen el contrato.");
+            return rustResponse(upstream, 502);
         }
         return Response.ok(result)
+                .header("Cache-Control", "no-store")
+                .build();
+    }
+
+    private static Response rustResponse(HttpResponse<byte[]> upstream, int status) {
+        String contentType = upstream.headers()
+                .firstValue("Content-Type")
+                .orElse(MediaType.TEXT_PLAIN);
+        return Response.status(status)
+                .entity(upstream.body())
+                .header("Content-Type", contentType)
                 .header("Cache-Control", "no-store")
                 .build();
     }

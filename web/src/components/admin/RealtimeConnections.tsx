@@ -2,8 +2,10 @@
 
 import {
   Activity,
+  Check,
   CircleAlert,
   Clock3,
+  Copy,
   LoaderCircle,
   Radio,
   RefreshCw,
@@ -54,9 +56,8 @@ type GatewayStatus = {
 
 type ConnectionState = "checking" | "connected" | "disconnected";
 
-type JsonFetchResult =
-  | { response: Response; body: unknown }
-  | { error: Error };
+type HttpResponseResult = { response: Response; body: unknown; rawBody: string };
+type JsonFetchResult = HttpResponseResult | { error: Error; rawBody: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -119,15 +120,22 @@ function isGatewayStatus(value: unknown): value is GatewayStatus {
   );
 }
 
-async function readJson(response: Response): Promise<unknown> {
+function parseResponseBody(rawBody: string): unknown {
+  if (!rawBody) return null;
   try {
-    return await response.json();
+    return JSON.parse(rawBody) as unknown;
   } catch (error) {
     if (error instanceof SyntaxError) {
-      throw new Error(`El servidor devolvió una respuesta inválida (HTTP ${response.status}).`);
+      return rawBody;
     }
     throw error;
   }
+}
+
+function responseError(result: JsonFetchResult): string {
+  if ("error" in result) return result.rawBody;
+  const status = `HTTP ${result.response.status} ${result.response.statusText}`.trim();
+  return result.rawBody ? `${status}\n${result.rawBody}` : status;
 }
 
 async function fetchJson(path: string): Promise<JsonFetchResult> {
@@ -137,19 +145,30 @@ async function fetchJson(path: string): Promise<JsonFetchResult> {
       credentials: "same-origin",
       signal: AbortSignal.timeout(8_000),
     });
-    return { response, body: await readJson(response) };
+    const rawBody = await response.text();
+    return { response, body: parseResponseBody(rawBody), rawBody };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     return {
-      error:
-        error instanceof Error
-          ? error
-          : new Error("No se pudo consultar el servidor."),
+      error: error instanceof Error ? error : new Error(message),
+      rawBody: message,
     };
   }
 }
 
-function messageFrom(value: unknown, fallback: string) {
-  return isRecord(value) && typeof value.message === "string" ? value.message : fallback;
+function copyWithSelection(text: string): boolean {
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    textarea.remove();
+  }
 }
 
 function display(value: string | null) {
@@ -270,6 +289,7 @@ export function RealtimeConnections() {
   const [gatewayConnection, setGatewayConnection] =
     useState<ConnectionState>("checking");
   const [gatewayError, setGatewayError] = useState("");
+  const [copyFeedback, setCopyFeedback] = useState<{ error: string; message: string } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -304,18 +324,20 @@ export function RealtimeConnections() {
           backendResult.response.ok &&
           isRecord(backendResult.body) &&
           backendResult.body.connected === true;
-        const gatewayConnected =
+        const gatewayStatusAvailable =
           "response" in statusResult &&
           statusResult.response.ok &&
           isGatewayStatus(statusResult.body);
+        const connectionsAvailable =
+          "response" in connectionsResult &&
+          connectionsResult.response.ok &&
+          isConnectionsResponse(connectionsResult.body);
+        const gatewayConnected = gatewayStatusAvailable && connectionsAvailable;
         const nextGatewayError = gatewayConnected
           ? ""
-          : "error" in statusResult
-            ? statusResult.error.message
-            : messageFrom(
-                statusResult.body,
-                `No se pudo consultar Rust Realtime (HTTP ${statusResult.response.status}).`,
-              );
+          : gatewayStatusAvailable
+            ? responseError(connectionsResult)
+            : responseError(statusResult);
         if (active) {
           setBackendConnection(
             backendConnected ? "connected" : "disconnected",
@@ -335,7 +357,7 @@ export function RealtimeConnections() {
         if ("error" in statusResult) {
           throw statusResult.error;
         }
-        if (!statusResult.response.ok || !gatewayConnected) {
+        if (!gatewayStatusAvailable) {
           throw new Error(nextGatewayError);
         }
         if ("error" in connectionsResult) {
@@ -345,12 +367,7 @@ export function RealtimeConnections() {
           !connectionsResult.response.ok ||
           !isConnectionsResponse(connectionsResult.body)
         ) {
-          throw new Error(
-            messageFrom(
-              connectionsResult.body,
-              `No se pudieron consultar las conexiones Realtime (HTTP ${connectionsResult.response.status}).`,
-            ),
-          );
+          throw new Error(responseError(connectionsResult));
         }
         if (active) {
           setData(connectionsResult.body);
@@ -361,7 +378,7 @@ export function RealtimeConnections() {
           setErrorMessage(
             error instanceof Error
               ? error.message
-              : "No se pudo consultar el estado del gateway Rust Realtime.",
+              : String(error),
           );
         }
       } finally {
@@ -410,6 +427,23 @@ export function RealtimeConnections() {
     [data],
   );
 
+  async function copyGatewayError() {
+    try {
+      await navigator.clipboard.writeText(gatewayError);
+    } catch (clipboardError) {
+      try {
+        if (!copyWithSelection(gatewayError)) throw clipboardError;
+      } catch (copyError) {
+        setCopyFeedback({
+          error: gatewayError,
+          message: copyError instanceof Error ? copyError.message : String(copyError),
+        });
+        return;
+      }
+    }
+    setCopyFeedback({ error: gatewayError, message: "" });
+  }
+
   async function showDetails(connectionId: string) {
     setSelectedConnection(null);
     setDetailLoading(true);
@@ -423,21 +457,27 @@ export function RealtimeConnections() {
           signal: AbortSignal.timeout(8_000),
         },
       );
-      const body: unknown = await readJson(response);
+      const rawBody = await response.text();
+      const result: HttpResponseResult = {
+        response,
+        body: parseResponseBody(rawBody),
+        rawBody,
+      };
+      const { body } = result;
       if (
         !response.ok ||
         !isRecord(body) ||
         typeof body.instanceId !== "string" ||
         !isConnection(body.connection)
       ) {
-        throw new Error(messageFrom(body, "No se pudieron cargar los detalles de la conexión."));
+        throw new Error(responseError(result));
       }
       setSelectedConnection(body.connection);
     } catch (error) {
       setDetailError(
         error instanceof Error
           ? error.message
-          : "No se pudieron cargar los detalles de la conexión.",
+          : String(error),
       );
     } finally {
       setDetailLoading(false);
@@ -477,6 +517,23 @@ export function RealtimeConnections() {
             label="Rust"
             state={gatewayConnection}
           />
+          {gatewayError && (
+            <button
+              aria-label="Copiar respuesta de Rust"
+              className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-900/70 dark:bg-rose-950/30 dark:text-rose-200 dark:hover:bg-rose-950/50"
+              onClick={() => void copyGatewayError()}
+              type="button"
+            >
+              {copyFeedback?.error === gatewayError && !copyFeedback.message ? (
+                <Check aria-hidden="true" className="size-4" />
+              ) : (
+                <Copy aria-hidden="true" className="size-4" />
+              )}
+              {copyFeedback?.error === gatewayError && !copyFeedback.message
+                ? "Copiado"
+                : "Copiar error"}
+            </button>
+          )}
           <button
             className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-60 dark:border-[#34434a] dark:bg-[#202c33] dark:text-[#e9edef] dark:hover:bg-[#26343b]"
             disabled={isRefreshing}
@@ -497,7 +554,10 @@ export function RealtimeConnections() {
           <CircleAlert aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
           <div>
             <p className="font-semibold">No se pudo actualizar la información</p>
-            <p className="mt-1">{errorMessage}</p>
+            <pre className="mt-1 whitespace-pre-wrap break-all font-sans">{errorMessage}</pre>
+            {copyFeedback?.error === gatewayError && copyFeedback.message && (
+              <p className="mt-2">{copyFeedback.message}</p>
+            )}
           </div>
         </div>
       )}
