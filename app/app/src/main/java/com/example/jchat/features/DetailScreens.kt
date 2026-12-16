@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.core.navigation.MessageDeletionDiagnostic
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.local.ProfileAvatarContact
 import com.example.jchat.data.local.SqlCipherChatStore
@@ -38,6 +39,8 @@ import com.example.jchat.core.ui.SectionLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.util.Date
 
 @Composable
 fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) -> Unit, dark: Boolean, systemTheme: Boolean = false, dynamicColors: Boolean = false, onDynamicColorsChange: (Boolean) -> Unit = {}) {
@@ -118,8 +121,11 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
 fun DevelopmentModeScreen(
     settings: DevelopmentModeSettings,
     onSettingsChange: (DevelopmentModeSettings) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    messageDeletionDiagnostics: List<MessageDeletionDiagnostic> = emptyList(),
+    onClearMessageDeletionDiagnostics: () -> Unit = {}
 ) {
+    var selectedDeletionDiagnostic by remember { mutableStateOf<MessageDeletionDiagnostic?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -177,8 +183,106 @@ fun DevelopmentModeScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall
         )
+        SectionLabel("Diagnóstico: eliminar para todos")
+        Text(
+            "La confirmación se recibe del dispositivo destinatario. El estado del gateway solo indica " +
+                "si pudo retransmitir la solicitud; no confirma que el otro dispositivo la aplicó.",
+            Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
+        )
+        val latestDiagnostic = messageDeletionDiagnostics.firstOrNull()
+        Button(
+            onClick = { selectedDeletionDiagnostic = latestDiagnostic },
+            enabled = latestDiagnostic != null,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 8.dp)
+        ) {
+            Text(
+                latestDiagnostic?.let(::messageDeletionStatusLabel)
+                    ?: "Esperando una confirmación de eliminación"
+            )
+        }
+        if (messageDeletionDiagnostics.isEmpty()) {
+            Text(
+                "Todavía no hay solicitudes de eliminación para mostrar.",
+                Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        } else {
+            messageDeletionDiagnostics.forEach { diagnostic ->
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 5.dp)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(
+                            messageDeletionStatusLabel(diagnostic),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            diagnostic.detail,
+                            Modifier.padding(top = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            "ID: ${diagnostic.messageId}",
+                            Modifier.padding(top = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Text(
+                            "Actualizado: ${
+                                DateFormat.getDateTimeInstance().format(Date(diagnostic.updatedAt))
+                            }",
+                            Modifier.padding(top = 2.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+            TextButton(
+                onClick = {
+                    onClearMessageDeletionDiagnostics()
+                    selectedDeletionDiagnostic = null
+                },
+                modifier = Modifier.align(Alignment.End).padding(horizontal = 14.dp)
+            ) {
+                Text("Limpiar diagnóstico")
+            }
+        }
+    }
+    selectedDeletionDiagnostic?.let { diagnostic ->
+        AlertDialog(
+            onDismissRequest = { selectedDeletionDiagnostic = null },
+            title = { Text(messageDeletionStatusLabel(diagnostic)) },
+            text = {
+                Text(
+                    "${diagnostic.detail}\n\n" +
+                        "ID del mensaje: ${diagnostic.messageId}\n" +
+                        "Identidad destinataria: ${diagnostic.peerIdentityId ?: "desconocida"}"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedDeletionDiagnostic = null }) {
+                    Text("Cerrar")
+                }
+            }
+        )
     }
 }
+
+private fun messageDeletionStatusLabel(diagnostic: MessageDeletionDiagnostic): String =
+    when (diagnostic.status) {
+        "WAITING" -> "Esperando confirmación del otro dispositivo"
+        "RELAYED" -> "Solicitud retransmitida; falta confirmación"
+        "CONFIRMED" -> "Confirmación recibida: eliminado en el otro dispositivo"
+        "CONFIRMATION_SENT" -> "Eliminado aquí; confirmación en curso"
+        "OFFLINE" -> "El otro dispositivo no está conectado"
+        else -> "Resultado de eliminación: ${diagnostic.status}"
+    }
 
 @Composable
 private fun DevelopmentSettingRow(

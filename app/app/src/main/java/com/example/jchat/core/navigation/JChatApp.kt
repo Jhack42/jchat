@@ -590,6 +590,7 @@ private fun AuthenticatedJChatApp(
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
     val profilePhotoRevision by appViewModel.profilePhotoRevision.collectAsState()
+    val messageDeletionDiagnostics by appViewModel.messageDeletionDiagnostics.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
@@ -741,7 +742,10 @@ private fun AuthenticatedJChatApp(
                 DevelopmentModeScreen(
                     settings = developmentSettings,
                     onSettingsChange = onDevelopmentSettingsChange,
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popBackStack() },
+                    messageDeletionDiagnostics = messageDeletionDiagnostics,
+                    onClearMessageDeletionDiagnostics =
+                        appViewModel::clearMessageDeletionDiagnostics
                 )
             }
             composable("accounts") {

@@ -46,9 +46,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
 import org.json.JSONObject
 import java.io.IOException
+
+data class MessageDeletionDiagnostic(
+    val messageId: String,
+    val peerIdentityId: String?,
+    val status: String,
+    val detail: String,
+    val updatedAt: Long
+)
+
+private data class PendingMessageDeletion(
+    val conversationId: String,
+    val peerIdentityId: String,
+    val clientCreatedAt: Long,
+    @Volatile var deletedAt: Long? = null
+)
 
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
@@ -67,6 +83,13 @@ class AppViewModel : ViewModel() {
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _messageDeletionError = MutableStateFlow<String?>(null)
     val messageDeletionError: StateFlow<String?> = _messageDeletionError.asStateFlow()
+    private val _messageDeletionDiagnostics =
+        MutableStateFlow<List<MessageDeletionDiagnostic>>(emptyList())
+    val messageDeletionDiagnostics: StateFlow<List<MessageDeletionDiagnostic>> =
+        _messageDeletionDiagnostics.asStateFlow()
+    private val pendingMessageDeletions = ConcurrentHashMap<String, PendingMessageDeletion>()
+    private val earlyMessageDeletionConfirmations =
+        ConcurrentHashMap<String, RealtimeInboundEvent.MessageDeletionConfirmation>()
     private val _localStickers = MutableStateFlow<List<LocalSticker>>(emptyList())
     val localStickers: StateFlow<List<LocalSticker>> = _localStickers.asStateFlow()
     private val _stickerLibraryError = MutableStateFlow<String?>(null)
@@ -107,6 +130,9 @@ class AppViewModel : ViewModel() {
         if (chatStore === store && activeAccountId == accountId) return
         if (activeAccountId != accountId) {
             _messages.value = emptyList()
+            _messageDeletionDiagnostics.value = emptyList()
+            pendingMessageDeletions.clear()
+            earlyMessageDeletionConfirmations.clear()
             _localStickers.value = emptyList()
             _localGifs.value = emptyList()
             activeStickerConversationId = null
@@ -721,15 +747,74 @@ class AppViewModel : ViewModel() {
         val client = requireNotNull(realtimeClient) {
             "La conexión Realtime no está disponible."
         }
-        check(
-            client.deleteMessageForEveryone(
+        _messageDeletionError.value = null
+        earlyMessageDeletionConfirmations.remove(messageId)
+        pendingMessageDeletions[messageId] = PendingMessageDeletion(
+            conversationId = conversationId,
+            peerIdentityId = peerIdentityId,
+            clientCreatedAt = message.clientCreatedAt
+        )
+        updateMessageDeletionDiagnostic(
+            messageId = messageId,
+            peerIdentityId = peerIdentityId,
+            status = "WAITING",
+            detail = "Solicitud enviada; esperando confirmación del dispositivo receptor.",
+            force = true
+        )
+        if (!client.deleteMessageForEveryone(
                 messageId = messageId,
                 conversationId = conversationId,
                 recipientIdentityId = peerIdentityId,
                 clientCreatedAt = message.clientCreatedAt
             )
-        ) { "No se pudo enviar la solicitud de eliminación por Realtime." }
-        _messageDeletionError.value = null
+        ) {
+            pendingMessageDeletions.remove(messageId)
+            updateMessageDeletionDiagnostic(
+                messageId,
+                peerIdentityId,
+                "FAILED",
+                "No se pudo poner la solicitud en la conexión Realtime."
+            )
+            error("No se pudo enviar la solicitud de eliminación por Realtime.")
+        }
+    }
+
+    private fun updateMessageDeletionDiagnostic(
+        messageId: String,
+        peerIdentityId: String?,
+        status: String,
+        detail: String,
+        force: Boolean = false
+    ) {
+        val diagnostic = MessageDeletionDiagnostic(
+            messageId = messageId,
+            peerIdentityId = peerIdentityId,
+            status = status,
+            detail = detail,
+            updatedAt = System.currentTimeMillis()
+        )
+        _messageDeletionDiagnostics.update { diagnostics ->
+            val current = diagnostics.firstOrNull { it.messageId == messageId }
+            if (!force && current != null &&
+                deletionDiagnosticStatusRank(current.status) > deletionDiagnosticStatusRank(status)
+            ) {
+                return@update diagnostics
+            }
+            (listOf(diagnostic) + diagnostics.filterNot { it.messageId == messageId })
+                .take(MAX_MESSAGE_DELETION_DIAGNOSTICS)
+        }
+    }
+
+    private fun deletionDiagnosticStatusRank(status: String): Int = when (status) {
+        "WAITING" -> 0
+        "RELAYED", "CONFIRMATION_SENT" -> 1
+        "OFFLINE", "FAILED" -> 2
+        "CONFIRMED" -> 3
+        else -> 1
+    }
+
+    fun clearMessageDeletionDiagnostics() {
+        _messageDeletionDiagnostics.value = emptyList()
     }
 
     private suspend fun applyDeletionToLocalMessage(
@@ -771,6 +856,283 @@ class AppViewModel : ViewModel() {
         }
         refreshActiveConversation(store, accountId)
     }
+
+    private suspend fun handleMessageDeletedEvent(
+        store: SqlCipherChatStore,
+        accountId: String,
+        event: RealtimeInboundEvent.MessageDeleted
+    ) {
+        val ownIdentityId = localIdentityId ?: return
+        val senderIsLocal = event.senderIdentityId == ownIdentityId
+        if (!senderIsLocal && event.recipientIdentityId != ownIdentityId) return
+        if (senderIsLocal && event.recipientIdentityId == ownIdentityId) return
+
+        val peerIdentityId = if (senderIsLocal) {
+            event.recipientIdentityId
+        } else {
+            event.senderIdentityId
+        }
+        var conversation = store.conversationForPeerIdentity(accountId, peerIdentityId)
+        if (conversation == null) {
+            synchronizeRealtimeRoutes()
+            conversation = store.conversationForPeerIdentity(accountId, peerIdentityId)
+        }
+        if (conversation == null || conversation.group) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                peerIdentityId,
+                "FAILED",
+                "No se encontró el chat directo correspondiente a la identidad del otro dispositivo."
+            )
+            if (!senderIsLocal) sendMessageDeletionConfirmation(event, "conversation_not_found")
+            return
+        }
+
+        if (event.deletedAt < event.clientCreatedAt ||
+            event.deletedAt - event.clientCreatedAt > MESSAGE_DELETE_WINDOW_MILLIS
+        ) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                peerIdentityId,
+                "FAILED",
+                "La solicitud recibida tiene una fecha inválida o supera las 60 horas."
+            )
+            if (!senderIsLocal) sendMessageDeletionConfirmation(event, "expired")
+            return
+        }
+
+        if (senderIsLocal) {
+            val localMessage = store.messages(conversation.id, accountId)
+                .firstOrNull { it.id == event.messageId }
+            if (localMessage != null &&
+                (!localMessage.isMine || localMessage.clientCreatedAt != event.clientCreatedAt)
+            ) {
+                updateMessageDeletionDiagnostic(
+                    event.messageId,
+                    peerIdentityId,
+                    "FAILED",
+                    "El mensaje local no coincide con la solicitud enviada."
+                )
+                return
+            }
+            val current = _messageDeletionDiagnostics.value
+                .firstOrNull { it.messageId == event.messageId }
+            if (current?.status !in setOf("CONFIRMED", "OFFLINE", "FAILED")) {
+                val pending = pendingMessageDeletions[event.messageId]
+                if (pending == null) {
+                    pendingMessageDeletions.putIfAbsent(
+                        event.messageId,
+                        PendingMessageDeletion(
+                            conversationId = conversation.id,
+                            peerIdentityId = peerIdentityId,
+                            clientCreatedAt = event.clientCreatedAt,
+                            deletedAt = event.deletedAt
+                        )
+                    )
+                } else if (pending.peerIdentityId != peerIdentityId ||
+                    pending.clientCreatedAt != event.clientCreatedAt
+                ) {
+                    updateMessageDeletionDiagnostic(
+                        event.messageId,
+                        peerIdentityId,
+                        "FAILED",
+                        "El eco del evento no coincide con la solicitud local pendiente."
+                    )
+                    pendingMessageDeletions.remove(event.messageId, pending)
+                    return
+                } else {
+                    pending.deletedAt = event.deletedAt
+                }
+                earlyMessageDeletionConfirmations.remove(event.messageId)?.let {
+                    handleMessageDeletionConfirmation(store, accountId, it)
+                }
+            }
+            val latest = _messageDeletionDiagnostics.value
+                .firstOrNull { it.messageId == event.messageId }
+            if (latest?.status !in setOf("CONFIRMED", "OFFLINE", "FAILED")) {
+                updateMessageDeletionDiagnostic(
+                    event.messageId,
+                    peerIdentityId,
+                    "WAITING",
+                    "La solicitud llegó a Realtime; esperando que el dispositivo receptor la aplique."
+                )
+            }
+            return
+        }
+
+        try {
+            applyDeletionToLocalMessage(
+                store = store,
+                accountId = accountId,
+                conversationId = conversation.id,
+                messageId = event.messageId,
+                senderIdentityId = event.senderIdentityId,
+                senderDeviceId = event.senderDeviceId,
+                clientCreatedAt = event.clientCreatedAt,
+                deletedAt = event.deletedAt,
+                isMine = false
+            )
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Log.e(TAG, "No se pudo aplicar la eliminación remota.", exception)
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                peerIdentityId,
+                "FAILED",
+                "El dispositivo recibió la solicitud, pero no pudo aplicar el cambio local."
+            )
+            sendMessageDeletionConfirmation(event, "apply_failed")
+            return
+        }
+
+        if (sendMessageDeletionConfirmation(event, "deleted")) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                peerIdentityId,
+                "CONFIRMATION_SENT",
+                "El mensaje fue marcado como eliminado aquí; la confirmación se puso en cola para el remitente."
+            )
+        } else {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                peerIdentityId,
+                "FAILED",
+                "El mensaje se eliminó localmente, pero no se pudo enviar la confirmación al remitente."
+            )
+        }
+    }
+
+    private suspend fun handleMessageDeletionConfirmation(
+        store: SqlCipherChatStore,
+        accountId: String,
+        event: RealtimeInboundEvent.MessageDeletionConfirmation
+    ) {
+        val ownIdentityId = localIdentityId ?: return
+        if (event.senderIdentityId != ownIdentityId) return
+        val pending = pendingMessageDeletions[event.messageId]
+        if (pending == null) {
+            if (earlyMessageDeletionConfirmations.size < MAX_MESSAGE_DELETION_DIAGNOSTICS) {
+                earlyMessageDeletionConfirmations[event.messageId] = event
+            }
+            return
+        }
+        if (pending.peerIdentityId != event.recipientIdentityId ||
+            pending.clientCreatedAt != event.clientCreatedAt
+        ) {
+            Log.w(TAG, "Se ignoró una confirmación que no coincide con la solicitud local.")
+            return
+        }
+        val expectedDeletedAt = pending.deletedAt
+        if (expectedDeletedAt != null && expectedDeletedAt != event.deletedAt) {
+            Log.w(TAG, "Se ignoró una confirmación con una fecha distinta a la solicitud.")
+            return
+        }
+        pending.deletedAt = event.deletedAt
+
+        val conversation = store.conversationForPeerIdentity(accountId, pending.peerIdentityId)
+        if (conversation == null || conversation.group) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                pending.peerIdentityId,
+                "FAILED",
+                "La confirmación llegó, pero no se encontró el chat directo local."
+            )
+            pendingMessageDeletions.remove(event.messageId, pending)
+            return
+        }
+        if (event.status != "deleted") {
+            val detail = when (event.status) {
+                "conversation_not_found" ->
+                    "El otro dispositivo no encontró este chat directo."
+                "message_mismatch" ->
+                    "El otro dispositivo encontró un mensaje con datos distintos."
+                "expired" ->
+                    "El otro dispositivo rechazó la solicitud porque venció el plazo."
+                "apply_failed" ->
+                    "El otro dispositivo recibió la solicitud, pero no pudo aplicarla."
+                else -> "El otro dispositivo rechazó la eliminación: ${event.status}."
+            }
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                pending.peerIdentityId,
+                "FAILED",
+                detail
+            )
+            pendingMessageDeletions.remove(event.messageId, pending)
+            _messageDeletionError.value = detail
+            return
+        }
+        if (event.deletedAt < event.clientCreatedAt ||
+            event.deletedAt - event.clientCreatedAt > MESSAGE_DELETE_WINDOW_MILLIS
+        ) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                pending.peerIdentityId,
+                "FAILED",
+                "La confirmación del dispositivo receptor contiene fechas inválidas."
+            )
+            pendingMessageDeletions.remove(event.messageId, pending)
+            return
+        }
+        val localMessage = store.messages(conversation.id, accountId)
+            .firstOrNull { it.id == event.messageId }
+        if (localMessage == null || !localMessage.isMine ||
+            localMessage.clientCreatedAt != event.clientCreatedAt
+        ) {
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                pending.peerIdentityId,
+                "FAILED",
+                "La confirmación no coincide con el mensaje original guardado en este dispositivo."
+            )
+            pendingMessageDeletions.remove(event.messageId, pending)
+            return
+        }
+        try {
+            applyDeletionToLocalMessage(
+                store = store,
+                accountId = accountId,
+                conversationId = conversation.id,
+                messageId = event.messageId,
+                senderIdentityId = ownIdentityId,
+                senderDeviceId = localMessage.senderDeviceId ?: localDeviceId.orEmpty(),
+                clientCreatedAt = event.clientCreatedAt,
+                deletedAt = event.deletedAt,
+                isMine = true
+            )
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Log.e(TAG, "No se pudo aplicar la confirmación de eliminación.", exception)
+            updateMessageDeletionDiagnostic(
+                event.messageId,
+                pending.peerIdentityId,
+                "FAILED",
+                "La confirmación llegó, pero no se pudo actualizar este dispositivo."
+            )
+            pendingMessageDeletions.remove(event.messageId, pending)
+            return
+        }
+        updateMessageDeletionDiagnostic(
+            event.messageId,
+            pending.peerIdentityId,
+            "CONFIRMED",
+            "El otro dispositivo confirmó que aplicó la eliminación."
+        )
+        pendingMessageDeletions.remove(event.messageId, pending)
+    }
+
+    private fun sendMessageDeletionConfirmation(
+        event: RealtimeInboundEvent.MessageDeleted,
+        status: String
+    ): Boolean = realtimeClient?.confirmMessageDeletion(
+        messageId = event.messageId,
+        senderIdentityId = event.senderIdentityId,
+        clientCreatedAt = event.clientCreatedAt,
+        deletedAt = event.deletedAt,
+        status = status
+    ) ?: false
 
     private fun sendPayload(
         conversationId: String,
@@ -1185,6 +1547,26 @@ class AppViewModel : ViewModel() {
                 val store = requireNotNull(chatStore)
                 val accountId = activeAccountId ?: return@launch
                 when (event) {
+                    is RealtimeInboundEvent.Error -> {
+                        if (event.code.contains("message_deletion")) {
+                            val latest = _messageDeletionDiagnostics.value.firstOrNull()
+                            if (latest != null && latest.status != "CONFIRMED") {
+                                pendingMessageDeletions.remove(latest.messageId)
+                                earlyMessageDeletionConfirmations.remove(latest.messageId)
+                                updateMessageDeletionDiagnostic(
+                                    latest.messageId,
+                                    latest.peerIdentityId,
+                                    "FAILED",
+                                    event.message
+                                )
+                            }
+                            if (latest?.status != "CONFIRMED") {
+                                _messageDeletionError.value = event.message
+                            }
+                        } else {
+                            Log.w(TAG, "Realtime devolvió un error: ${event.code}")
+                        }
+                    }
                     is RealtimeInboundEvent.Delivery -> {
                     var conversation =
                         store.conversationForPeerIdentity(accountId, event.senderIdentityId)
@@ -1403,49 +1785,54 @@ class AppViewModel : ViewModel() {
                     refreshActiveConversation(store, accountId)
                     }
                     is RealtimeInboundEvent.MessageDeleted -> {
-                        val conversation = store.conversations(accountId)
-                            .firstOrNull {
-                                it.id == event.conversationId && !it.group
-                            } ?: return@launch
-                        val ownIdentityId = localIdentityId ?: return@launch
-                        val peerIdentityId = conversation.peerIdentityId ?: return@launch
-                        val senderIsLocal = event.senderIdentityId == ownIdentityId
-                        val participantsMatch = if (senderIsLocal) {
-                            event.recipientIdentityId == peerIdentityId
-                        } else {
-                            event.senderIdentityId == peerIdentityId &&
-                                event.recipientIdentityId == ownIdentityId
-                        }
-                        if (!participantsMatch ||
-                            event.deletedAt < event.clientCreatedAt ||
-                            event.deletedAt - event.clientCreatedAt > MESSAGE_DELETE_WINDOW_MILLIS
-                        ) {
-                            Log.w(
-                                TAG,
-                                "Se ignoró una eliminación Realtime que no coincide " +
-                                    "con los participantes o el plazo."
-                            )
-                            return@launch
-                        }
-                        applyDeletionToLocalMessage(
-                            store = store,
-                            accountId = accountId,
-                            conversationId = conversation.id,
-                            messageId = event.messageId,
-                            senderIdentityId = event.senderIdentityId,
-                            senderDeviceId = event.senderDeviceId,
-                            clientCreatedAt = event.clientCreatedAt,
-                            deletedAt = event.deletedAt,
-                            isMine = senderIsLocal
-                        )
+                        handleMessageDeletedEvent(store, accountId, event)
                     }
                     is RealtimeInboundEvent.MessageDeletionAcknowledgment -> {
-                        if (event.status == "recipient_offline") {
-                            _messageDeletionError.value =
-                                "La otra persona no está conectada. Sin guardar eventos en el servidor, " +
-                                    "no se puede entregar este borrado más tarde."
+                        when (event.status) {
+                            "sent" -> updateMessageDeletionDiagnostic(
+                                event.messageId,
+                                _messageDeletionDiagnostics.value
+                                    .firstOrNull { it.messageId == event.messageId }
+                                    ?.peerIdentityId,
+                                "RELAYED",
+                                "Realtime entregó la solicitud; todavía falta la confirmación del otro dispositivo."
+                            )
+                            "recipient_offline" -> {
+                                val peerIdentityId = _messageDeletionDiagnostics.value
+                                    .firstOrNull { it.messageId == event.messageId }
+                                    ?.peerIdentityId
+                                val wasConfirmed = _messageDeletionDiagnostics.value
+                                    .any {
+                                        it.messageId == event.messageId &&
+                                            it.status == "CONFIRMED"
+                                    }
+                                if (!wasConfirmed) {
+                                    pendingMessageDeletions.remove(event.messageId)
+                                    earlyMessageDeletionConfirmations.remove(event.messageId)
+                                }
+                                updateMessageDeletionDiagnostic(
+                                    event.messageId,
+                                    peerIdentityId,
+                                    "OFFLINE",
+                                    "El otro dispositivo no está conectado. El servidor no guarda ni reintenta este evento."
+                                )
+                                if (!wasConfirmed) {
+                                    _messageDeletionError.value =
+                                        "La otra persona no está conectada. El borrado no se guardó ni se reintentará."
+                                }
+                            }
+                            else -> updateMessageDeletionDiagnostic(
+                                event.messageId,
+                                _messageDeletionDiagnostics.value
+                                    .firstOrNull { it.messageId == event.messageId }
+                                    ?.peerIdentityId,
+                                "FAILED",
+                                "Realtime no pudo entregar la solicitud: ${event.status}."
+                            )
                         }
                     }
+                    is RealtimeInboundEvent.MessageDeletionConfirmation ->
+                        handleMessageDeletionConfirmation(store, accountId, event)
                     is RealtimeInboundEvent.RecipientOnline -> {
                         Log.i(
                             TAG,
@@ -2412,6 +2799,7 @@ class AppViewModel : ViewModel() {
 
     private companion object {
         const val TAG = "JChatMessaging"
+        const val MAX_MESSAGE_DELETION_DIAGNOSTICS = 20
         const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"

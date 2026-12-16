@@ -33,6 +33,13 @@ pub enum ClientEvent {
         recipient_identity_id: Uuid,
         client_created_at: u64,
     },
+    ConfirmMessageDeletion {
+        message_id: Uuid,
+        sender_identity_id: Uuid,
+        client_created_at: u64,
+        deleted_at: u64,
+        status: String,
+    },
     ProfileAvatarPolicyUpdate {
         policy: ProfileAvatarPolicy,
         signature: String,
@@ -102,6 +109,14 @@ pub enum ServerEvent {
         message_id: Uuid,
         status: &'static str,
     },
+    MessageDeletionConfirmation {
+        message_id: Uuid,
+        sender_identity_id: Uuid,
+        recipient_identity_id: Uuid,
+        client_created_at: u64,
+        deleted_at: u64,
+        status: String,
+    },
     RecipientOnline {
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
@@ -164,7 +179,7 @@ impl ServerEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::ServerEvent;
+    use super::{ClientEvent, ServerEvent};
     use crate::profile::ProfileAvatarManifest;
     use serde_json::Value;
     use uuid::Uuid;
@@ -211,6 +226,51 @@ mod tests {
             sender_identity_id.to_string()
         );
         assert_eq!(decoded["sender_device_id"], sender_device_id.to_string());
+    }
+
+    #[test]
+    fn deletion_confirmation_is_relayable_without_message_content() {
+        let message_id = Uuid::from_u128(1);
+        let sender_identity_id = Uuid::from_u128(2);
+        let recipient_identity_id = Uuid::from_u128(3);
+        let deleted_at = 1_700_000_000_100;
+        let payload = ServerEvent::MessageDeletionConfirmation {
+            message_id,
+            sender_identity_id,
+            recipient_identity_id,
+            client_created_at: 1_700_000_000_000,
+            deleted_at,
+            status: "deleted".to_owned(),
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["type"], "message_deletion_confirmation");
+        assert_eq!(decoded["message_id"], message_id.to_string());
+        assert_eq!(
+            decoded["sender_identity_id"],
+            sender_identity_id.to_string()
+        );
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            recipient_identity_id.to_string()
+        );
+        assert_eq!(decoded["status"], "deleted");
+        assert!(decoded.get("encrypted_payload").is_none());
+
+        let request: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "confirm_message_deletion",
+            "message_id": message_id,
+            "sender_identity_id": sender_identity_id,
+            "client_created_at": 1_700_000_000_000_u64,
+            "deleted_at": deleted_at,
+            "status": "deleted"
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            ClientEvent::ConfirmMessageDeletion { status, .. } if status == "deleted"
+        ));
     }
 
     #[test]

@@ -88,6 +88,42 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun resolvesDeletionConversationByPeerIdentityWhenLocalConversationIdsDiffer() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val senderIdentityId = "sender-identity-$suffix"
+        val recipientIdentityId = "recipient-identity-$suffix"
+
+        store.open()
+        val senderConversationId = store.startDirectConversation(
+            serverOrigin = serverOrigin,
+            remoteUserId = "recipient-user-$suffix",
+            title = "Recipient",
+            localAccountId = "sender-account-$suffix",
+            peerIdentityId = recipientIdentityId
+        )
+        val recipientConversationId = store.startDirectConversation(
+            serverOrigin = serverOrigin,
+            remoteUserId = "sender-user-$suffix",
+            title = "Sender",
+            localAccountId = "recipient-account-$suffix",
+            peerIdentityId = senderIdentityId
+        )
+
+        assertNotEquals(senderConversationId, recipientConversationId)
+        assertEquals(
+            recipientConversationId,
+            store.conversationForPeerIdentity(
+                "recipient-account-$suffix",
+                senderIdentityId
+            )?.id
+        )
+        store.close()
+    }
+
+    @Test
     fun persistsMessagesInEncryptedDatabase() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

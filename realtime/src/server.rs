@@ -493,6 +493,45 @@ fn handle_client_event(
             .json();
             let _ = outbound.try_send(acknowledgment);
         }
+        ClientEvent::ConfirmMessageDeletion {
+            message_id,
+            sender_identity_id,
+            client_created_at,
+            deleted_at,
+            status,
+        } => {
+            if !principal.can_send
+                || sender_identity_id == principal.identity_id
+                || !is_within_message_delete_window(client_created_at, deleted_at)
+                || !matches!(
+                    status.as_str(),
+                    "deleted"
+                        | "conversation_not_found"
+                        | "message_mismatch"
+                        | "expired"
+                        | "apply_failed"
+                )
+            {
+                send_error(
+                    outbound,
+                    "invalid_message_deletion_confirmation",
+                    "La confirmación de eliminación no es válida",
+                );
+                return Ok(());
+            }
+            let confirmation = ServerEvent::MessageDeletionConfirmation {
+                message_id,
+                sender_identity_id,
+                recipient_identity_id: principal.identity_id,
+                client_created_at,
+                deleted_at,
+                status,
+            }
+            .json();
+            state
+                .connections
+                .deliver_identity(sender_identity_id, &confirmation);
+        }
         ClientEvent::ProfileAvatarPolicyUpdate { policy, signature } => {
             if !principal.can_profile {
                 send_error(

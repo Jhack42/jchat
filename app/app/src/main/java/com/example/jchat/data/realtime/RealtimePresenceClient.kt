@@ -33,6 +33,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
 
 sealed interface RealtimeInboundEvent {
+    data class Error(
+        val code: String,
+        val message: String
+    ) : RealtimeInboundEvent
+
     data class Delivery(
         val messageId: String,
         val conversationId: String?,
@@ -70,6 +75,15 @@ sealed interface RealtimeInboundEvent {
 
     data class MessageDeletionAcknowledgment(
         val messageId: String,
+        val status: String
+    ) : RealtimeInboundEvent
+
+    data class MessageDeletionConfirmation(
+        val messageId: String,
+        val senderIdentityId: String,
+        val recipientIdentityId: String,
+        val clientCreatedAt: Long,
+        val deletedAt: Long,
         val status: String
     ) : RealtimeInboundEvent
 
@@ -433,6 +447,23 @@ class RealtimePresenceClient {
             .toString()
     ) ?: false
 
+    fun confirmMessageDeletion(
+        messageId: String,
+        senderIdentityId: String,
+        clientCreatedAt: Long,
+        deletedAt: Long,
+        status: String
+    ): Boolean = socket?.send(
+        JSONObject()
+            .put("type", "confirm_message_deletion")
+            .put("message_id", messageId)
+            .put("sender_identity_id", senderIdentityId)
+            .put("client_created_at", clientCreatedAt)
+            .put("deleted_at", deletedAt)
+            .put("status", status)
+            .toString()
+    ) ?: false
+
     fun publishProfileAvatarPolicy(
         policy: ProfileAvatarPolicy,
         signature: ByteArray
@@ -580,6 +611,10 @@ class RealtimePresenceClient {
     internal fun parseInboundEvent(text: String): RealtimeInboundEvent? = try {
         val event = JSONObject(text)
         when (event.getString("type")) {
+            "error" -> RealtimeInboundEvent.Error(
+                event.getString("code"),
+                event.getString("message")
+            )
             "delivery" -> RealtimeInboundEvent.Delivery(
                 event.getString("message_id"),
                 event.optString("conversation_id").takeIf(String::isNotBlank),
@@ -613,6 +648,14 @@ class RealtimePresenceClient {
             )
             "message_deletion_ack" -> RealtimeInboundEvent.MessageDeletionAcknowledgment(
                 event.getString("message_id"),
+                event.getString("status")
+            )
+            "message_deletion_confirmation" -> RealtimeInboundEvent.MessageDeletionConfirmation(
+                event.getString("message_id"),
+                event.getString("sender_identity_id"),
+                event.getString("recipient_identity_id"),
+                event.getLong("client_created_at"),
+                event.getLong("deleted_at"),
                 event.getString("status")
             )
             "recipient_online" -> RealtimeInboundEvent.RecipientOnline(

@@ -17,7 +17,10 @@ pendientes en RAM. No descifra mensajes ni usa PostgreSQL.
   Quarkus ya no determina si el mensaje puede entregarse.
 - Los eventos `delete_message` se validan contra la identidad del WebSocket y
   un plazo de 60 horas, y se retransmiten solo a dispositivos conectados de las
-  dos identidades. No se escriben en RAM ni PostgreSQL. Un dispositivo
+  dos identidades. El dispositivo receptor devuelve `confirm_message_deletion`
+  solo después de aplicar el cambio local; Rust reenvía `message_deletion_confirmation`
+  al remitente sin guardar ninguno de esos eventos en RAM ni PostgreSQL. El ACK de
+  retransmisión no equivale a la confirmación del dispositivo. Un dispositivo
   desconectado no recibirá el borrado más tarde.
 - Aviso temporal `recipient_online` a los emisores que tenían un envío pendiente
   para esa ruta. El aviso contiene únicamente identidad/dispositivo del

@@ -123,5 +123,30 @@ class RealtimePresenceClientTest {
             ),
             acknowledgment
         )
+
+        val confirmation = client.parseInboundEvent(
+            """{"type":"message_deletion_confirmation","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100,"status":"deleted"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.MessageDeletionConfirmation(
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000004",
+                1700000000000,
+                1700000000100,
+                "deleted"
+            ),
+            confirmation
+        )
+
+        assertEquals(
+            RealtimeInboundEvent.Error(
+                "invalid_message_deletion_confirmation",
+                "La confirmación de eliminación no es válida"
+            ),
+            client.parseInboundEvent(
+                """{"type":"error","code":"invalid_message_deletion_confirmation","message":"La confirmación de eliminación no es válida"}"""
+            )
+        )
     }
 }
