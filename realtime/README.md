@@ -179,8 +179,8 @@ así como el formato exacto de las firmas, están en
 
 El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 
-Los identificadores y firmas de este ejemplo solo ilustran el formato y no
-representan una firma verificable.
+Los identificadores, firmas y bytes Base64URL de este ejemplo solo ilustran el
+formato y no representan una firma ni una imagen verificables.
 
 ```json
 {"type":"send","message_id":"UUID","conversation_id":"string opcional","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url","client_created_at":1700000000000,"sender_sequence":1}
@@ -190,7 +190,7 @@ representan una firma verificable.
 {"type":"profile_avatar_policy_update","policy":{"owner_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","policy_version":1,"previous_policy_hash":"","privacy_mode":"TLS_ONLY","recipient_identity_refs":["jchat:identity:v1:ed25519-sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"],"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 {"type":"profile_avatar_publish","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 {"type":"profile_avatar_sync_request","request_id":"33333333-3333-4333-8333-333333333333","owner_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","known_version":0,"known_manifest_hash":""}
-{"type":"profile_avatar_state","request_id":"33333333-3333-4333-8333-333333333333","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+{"type":"profile_avatar_state","request_id":"33333333-3333-4333-8333-333333333333","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","image_bytes":"<JPEG optimizado en Base64URL>"}
 ```
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el
@@ -205,8 +205,15 @@ Entregas y ACKs se aceptan solo mientras la ruta del mensaje exista en memoria.
 El evento `read` se acepta únicamente para una entrega pendiente y reenvía
 `ServerEvent::Read` al remitente. El gateway no descifra ni persiste el payload.
 Los eventos `profile_avatar_*` requieren `realtime:profile`, firmas Ed25519
-válidas y una política de acceso del propietario. Son eventos de texto con
-metadatos solamente: no aceptan ni transportan bytes de imágenes.
+válidas y una política de acceso del propietario. `profile_avatar_policy_update`,
+`profile_avatar_publish`, `profile_avatar_updated` y `profile_avatar_sync_request`
+transportan metadatos solamente. Como respuesta a una solicitud autorizada,
+`profile_avatar_state` puede incluir `image_bytes`: el JPEG optimizado
+codificado Base64URL, limitado a 512 KiB antes de codificar. Rust verifica el
+tamaño declarado, los marcadores JPEG y el SHA-256 firmado antes de retransmitir
+al dispositivo solicitante. El tamaño máximo de trama para este evento es
+768 KiB; los límites habituales de mensajes permanecen vigentes para los demás
+eventos.
 
 ## Metadatos de fotos de perfil — Fase 1
 
@@ -244,7 +251,8 @@ TLS; E2EE permanece deshabilitado y no se anuncia como disponible.
   y activa/desactiva el uso de esa lista desde la privacidad del perfil. Las
   concesiones se firman con una clave de dispositivo autorizada y se replican
   entre dispositivos del propietario. Cada concesión autoriza a la identidad
-  completa: Rust entrega el manifiesto a todos sus dispositivos activos.
+  completa: Rust entrega los metadatos a todos sus dispositivos activos. El
+  propio propietario también puede sincronizar su foto entre dispositivos.
 - Guardar un contacto, iniciar una conversación, encontrar una cuenta por
   correo o conocer su `identity_ref` no concede por sí solo permiso. La lista
   guardada solo determina a quién aplica la opción explícita de compartir.
@@ -257,12 +265,15 @@ TLS; E2EE permanece deshabilitado y no se anuncia como disponible.
   estado posterior firmado como checkpoint y no puede verificar los eslabones
   que no recibió.
 - Al reconectar, el propietario vuelve a anunciar su política y su manifiesto;
-  los dispositivos receptores comparan versión y hash y solo solicitan estado
-  cuando lo necesitan. Si el propietario no está conectado, no hay descarga ni
-  almacenamiento diferido en el servidor; se reintenta en una conexión
-  posterior.
+  los dispositivos receptores comparan versión/hash y solicitan la imagen
+  únicamente si no tienen una copia local válida. La respuesta se envía por
+  WebSocket con TLS_ONLY; Android verifica firma, tamaño, SHA-256 y decodificación
+  JPEG, y guarda la copia bajo `files/profile/`. Rust solo retransmite los bytes
+  transitoriamente en memoria: no los registra ni persiste. Si el propietario no
+  está conectado, no hay descarga ni almacenamiento diferido en el servidor; se
+  reintenta en una conexión posterior. Una revocación notifica también a las
+  identidades previamente autorizadas para que eliminen su copia.
 
-Este contrato no proporciona confidencialidad frente al gateway para los
-metadatos, distribución de imágenes, sincronización entre servidores ni
-revocación persistente mientras el propietario está desconectado. No debe
-tratarse TLS como E2EE.
+TLS protege el transporte, pero no hay confidencialidad frente al gateway ni
+cifrado E2EE para las fotos. No se almacenan imágenes en Rust o Quarkus, no se
+modifica PostgreSQL y no se sincronizan fotos entre servidores.

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import Image from "next/image";
 import {
   Archive,
   FileText,
@@ -43,10 +44,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       <aside className="hidden w-[62px] shrink-0 flex-col items-center border-r border-slate-200 bg-white py-3 dark:border-[#26343b] dark:bg-[#202c33] sm:flex">
         <Link
           aria-label="Ir a chats"
-          className="mb-5 flex size-10 items-center justify-center rounded-full bg-[#00a884] text-white shadow-lg shadow-black/20"
+          className="mb-5 flex size-10 items-center justify-center rounded-full shadow-lg shadow-black/20"
           href="/"
         >
-          <MessageCircle aria-hidden="true" className="size-5" />
+          <Image
+            alt="JChat"
+            className="size-10 rounded-full"
+            height={40}
+            src="/img/logo.png"
+            width={40}
+          />
         </Link>
 
         <nav aria-label="Navegación principal" className="flex flex-col gap-2">
@@ -107,11 +114,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           <header className="flex h-16 shrink-0 items-center justify-between px-5">
             <Link
               aria-label="JChat, chats"
-              className="text-[21px] font-semibold tracking-tight text-slate-900 dark:text-[#e9edef]"
+              className="flex items-center"
               href="/"
             >
-              JChat
-              <span className="text-[#00a884]">.</span>
+              <Image
+                alt="JChat"
+                className="size-9 rounded-lg"
+                height={36}
+                src="/img/logo.png"
+                width={36}
+              />
             </Link>
             <div className="flex items-center gap-2">
               {isAdmin && (

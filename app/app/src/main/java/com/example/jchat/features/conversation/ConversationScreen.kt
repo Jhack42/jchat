@@ -1,6 +1,8 @@
 package com.example.jchat.features.conversation
 
 import android.graphics.BitmapFactory
+import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -28,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,6 +58,7 @@ import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.media.ImageAttachmentProcessor
+import com.example.jchat.data.media.ImageAttachmentProcessingException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -77,9 +81,18 @@ fun ConversationScreen(
     val title = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
     var draft by remember(id) { mutableStateOf("") }
     var imagePreparationError by remember(id) { mutableStateOf<String?>(null) }
+    var imagePreparationDiagnostic by remember(id) { mutableStateOf<String?>(null) }
+    var diagnosticCopied by remember(id) { mutableStateOf(false) }
     var preparingImage by remember(id) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val clipboardManager = LocalClipboardManager.current
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri ->
@@ -87,14 +100,20 @@ fun ConversationScreen(
             scope.launch {
                 preparingImage = true
                 imagePreparationError = null
+                imagePreparationDiagnostic = null
+                diagnosticCopied = false
                 try {
                     val jpeg = withContext(Dispatchers.IO) {
                         ImageAttachmentProcessor.compressJpeg(context.contentResolver, uri)
                     }
                     viewModel.sendImage(id, jpeg)
                 } catch (exception: Exception) {
-                    imagePreparationError =
-                        exception.message ?: "No se pudo preparar la imagen."
+                    imagePreparationError = "No se pudo preparar la imagen."
+                    imagePreparationDiagnostic = buildImageAttachmentDiagnostic(
+                        context,
+                        uri,
+                        exception
+                    )
                 } finally {
                     preparingImage = false
                 }
@@ -135,13 +154,46 @@ fun ConversationScreen(
         ) {
             items(messages, key = { it.id }) { message -> MessageRow(message, viewModel) }
         }
-        (imagePreparationError ?: messageSendError)?.let { error ->
-            Text(
-                error,
-                Modifier.padding(horizontal = 16.dp),
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall
-            )
+        imagePreparationError?.let { error ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    error,
+                    Modifier.weight(1f),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                TextButton(
+                    onClick = {
+                        imagePreparationDiagnostic?.let {
+                            clipboardManager.setText(AnnotatedString(it))
+                            diagnosticCopied = true
+                        }
+                    },
+                    enabled = imagePreparationDiagnostic != null
+                ) {
+                    MaterialSymbol(
+                        if (diagnosticCopied) "check" else "content_copy",
+                        size = 18.sp
+                    )
+                    Text(
+                        if (diagnosticCopied) "Copiado" else "Copiar diagnóstico",
+                        Modifier.padding(start = 6.dp)
+                    )
+                }
+            }
+        }
+        if (imagePreparationError == null) {
+            messageSendError?.let { error ->
+                Text(
+                    error,
+                    Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
         }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -177,6 +229,39 @@ fun ConversationScreen(
             }
         }
     }
+}
+
+private fun buildImageAttachmentDiagnostic(
+    context: Context,
+    uri: Uri,
+    exception: Exception
+): String {
+    val processingException = exception as? ImageAttachmentProcessingException
+    var rootCause: Throwable = exception
+    while (rootCause.cause != null && rootCause.cause !== rootCause) {
+        rootCause = requireNotNull(rootCause.cause)
+    }
+    val mimeType = try {
+        context.contentResolver.getType(uri) ?: "unknown"
+    } catch (metadataException: Exception) {
+        "unavailable:${metadataException.javaClass.simpleName}"
+    }
+    val safeMessage = (rootCause.message ?: "(sin mensaje)")
+        .replace(uri.toString(), "<uri>")
+        .replace(Regex("""(?:content|file)://[^\s]+"""), "<uri>")
+        .replace(Regex("""(?i)\b[A-Z]:\\[^\s]+"""), "<path>")
+        .replace(Regex("""(?<![\w])/(?:[^\s]+)"""), "<path>")
+        .replace('\n', ' ')
+        .replace('\r', ' ')
+
+    return listOf(
+        "JChat diagnóstico de adjunto de imagen",
+        "stage=${processingException?.stage ?: "APP_FLOW"}",
+        "uri_scheme=${uri.scheme ?: "unknown"}",
+        "mime_type=$mimeType",
+        "exception_type=${rootCause.javaClass.name}",
+        "exception_message=$safeMessage"
+    ).joinToString("\n")
 }
 
 @Composable

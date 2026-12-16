@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { MailCheck, MessageCircle, ShieldCheck, X } from "lucide-react";
+import { MailCheck, ShieldCheck, X } from "lucide-react";
 import { sileo } from "sileo";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { copyTextToClipboard } from "../../lib/copyTextToClipboard";
@@ -380,9 +381,13 @@ export default function RegisterPage() {
           <div className="pointer-events-none absolute -bottom-48 -left-36 size-[32rem] rounded-full bg-indigo-500/10 blur-3xl" />
 
           <Link href="/login" className="relative z-10 inline-flex items-center gap-3">
-            <span className="flex size-11 items-center justify-center rounded-2xl bg-indigo-500 text-white shadow-lg shadow-indigo-950/25">
-              <MessageCircle aria-hidden="true" className="size-6" />
-            </span>
+            <Image
+              alt="JChat"
+              className="size-11 rounded-2xl shadow-lg shadow-indigo-950/25"
+              height={44}
+              src="/img/logo.png"
+              width={44}
+            />
             <span className="text-xl font-bold tracking-tight text-white">
               jchat<span className="text-indigo-400">.</span>
             </span>
@@ -426,9 +431,13 @@ export default function RegisterPage() {
           <div className="w-full max-w-md">
             <div className="mb-8 lg:hidden">
               <Link href="/login" className="inline-flex items-center gap-3">
-                <span className="flex size-10 items-center justify-center rounded-xl bg-indigo-500 text-white">
-                  <MessageCircle aria-hidden="true" className="size-5" />
-                </span>
+                <Image
+                  alt="JChat"
+                  className="size-10 rounded-xl"
+                  height={40}
+                  src="/img/logo.png"
+                  width={40}
+                />
                 <span className="text-xl font-bold tracking-tight text-slate-950">
                   jchat<span className="text-indigo-500">.</span>
                 </span>

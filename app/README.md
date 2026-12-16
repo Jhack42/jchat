@@ -32,15 +32,17 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
 - Pantalla local de información por conversación, preferencias guardadas de
   notificaciones/sonido/vibración y visualización del modo E2EE de cada mensaje.
 - Pantalla Mi perfil con los datos guardados localmente y una foto opcional que
-  se selecciona con Android Photo Picker y se conserva solo en el dispositivo.
-  La imagen y su miniatura se guardan comprimidas bajo `files/profile/`; SQLCipher
-  almacena únicamente su ruta local. No se solicitan permisos generales de
-  almacenamiento y los bytes de la foto no se envían a Quarkus ni a Rust.
+  se selecciona con Android Photo Picker. El JPEG optimizado y su miniatura se
+  guardan bajo `files/profile/`; SQLCipher almacena únicamente rutas locales.
+  No se solicitan permisos generales de almacenamiento. Si el usuario autoriza
+  identidades, el JPEG optimizado se transfiere bajo demanda por el WebSocket
+  Realtime con TLS_ONLY; Rust lo retransmite en memoria, sin guardarlo, y
+  Quarkus no recibe la imagen. E2EE no está habilitado.
 - Sincronización opcional de metadatos de perfil: manifiestos versionados,
   SHA-256 y firmas Ed25519; el usuario debe activar TLS_ONLY y autorizar
-  explícitamente identidades. No se transfieren fotos en esta fase y E2EE sigue
-  deshabilitado. Las políticas y manifiestos se conservan localmente en
-  SQLCipher; Rust solo los retransmite y mantiene estado temporal en memoria.
+  explícitamente identidades. Las copias recibidas se verifican y guardan
+  localmente; las políticas y manifiestos se conservan en SQLCipher. Rust
+  mantiene solo metadatos y solicitudes temporales en memoria.
 - Tema claro/oscuro y colores dinámicos.
 - Notificaciones FCM opcionales con recuperación de mensajes pendientes mediante
   WorkManager. El token se registra en Quarkus asociado a la sesión y dispositivo

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
@@ -9,7 +10,6 @@ import {
   LoaderCircle,
   LockKeyhole,
   Mail,
-  MessageCircle,
   QrCode,
 } from "lucide-react";
 import { sileo } from "sileo";
@@ -76,9 +76,13 @@ function BrandMark({
     <div
       className={`flex items-center gap-3 ${compact ? "justify-center lg:justify-start" : ""}`}
     >
-      <div className="flex size-11 items-center justify-center rounded-2xl bg-indigo-500 text-white shadow-lg shadow-indigo-950/25">
-        <MessageCircle aria-hidden="true" className="size-6" />
-      </div>
+      <Image
+        alt="JChat"
+        className="size-11 rounded-2xl shadow-lg shadow-indigo-950/25"
+        height={44}
+        src="/img/logo.png"
+        width={44}
+      />
       <span
         className={`text-xl font-bold tracking-tight ${inverted ? "text-white" : "text-slate-950"}`}
       >

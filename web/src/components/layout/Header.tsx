@@ -1,10 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import {
   LayoutDashboard,
   Menu,
-  MessageCircle,
 } from "lucide-react";
 import type { AuthenticatedUser } from "../../types/auth";
 import { LogoutButton } from "./LogoutButton";
@@ -49,12 +49,13 @@ export function Header({
           href="/"
           onClick={onNavigate}
         >
-          <span className="flex size-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
-            <MessageCircle aria-hidden="true" className="size-5" />
-          </span>
-          <span className="hidden text-lg font-bold tracking-tight text-slate-950 dark:text-[#e9edef] sm:block">
-            JChat<span className="text-indigo-600">.</span>
-          </span>
+          <Image
+            alt="JChat"
+            className="size-8 rounded-lg"
+            height={32}
+            src="/img/logo.png"
+            width={32}
+          />
         </Link>
       </div>
 

@@ -435,6 +435,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 serverUrls = serverUrls,
                 token = mobileToken.orEmpty(),
                 localChatStore = localChatStore,
+                localProfilePhotoStore = localProfilePhotoStore,
                 accounts = accounts,
                 activeAccountId = activeAccountId,
                 onSelectAccount = { account ->
@@ -524,6 +525,7 @@ private fun AuthenticatedJChatApp(
     serverUrls: List<String>,
     token: String,
     localChatStore: com.example.jchat.data.local.SqlCipherChatStore,
+    localProfilePhotoStore: LocalProfilePhotoStore,
     accounts: List<SavedAccount>,
     activeAccountId: String?,
     onSelectAccount: (SavedAccount) -> Unit,
@@ -554,6 +556,7 @@ private fun AuthenticatedJChatApp(
     }
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
+    val profilePhotoRevision by appViewModel.profilePhotoRevision.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
@@ -645,10 +648,14 @@ private fun AuthenticatedJChatApp(
             }
             composable("calls") { CallsScreen() }
             composable("settings") {
+                val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
                 SettingsScreen(
                     onOpen = { navController.navigate(it) },
                     dark = dark,
-                    onDarkChange = { onThemeChange(it) }
+                    onDarkChange = { onThemeChange(it) },
+                    account = activeAccount,
+                    profilePhotoStore = localProfilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRevision
                 )
             }
             composable("identity-security") {
@@ -770,7 +777,9 @@ private fun AuthenticatedJChatApp(
                                 account = activeAccount,
                                 chatStore = localChatStore,
                                 onBack = { navController.popBackStack() },
-                                onLocalProfilePhotoChanged = appViewModel::onLocalProfilePhotoChanged,
+                                onLocalProfilePhotoChanged = { metadata, initialLoad ->
+                                    appViewModel.onLocalProfilePhotoChanged(metadata, initialLoad)
+                                },
                                 onProfileSharingChanged = appViewModel::onProfileSharingChanged
                             )
                         } else {

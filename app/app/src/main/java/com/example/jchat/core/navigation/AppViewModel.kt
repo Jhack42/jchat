@@ -28,6 +28,7 @@ import com.example.jchat.data.push.ChatNotificationPublisher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,8 @@ class AppViewModel : ViewModel() {
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _conversationSettingsError = MutableStateFlow<String?>(null)
     val conversationSettingsError: StateFlow<String?> = _conversationSettingsError.asStateFlow()
+    private val _profilePhotoRevision = MutableStateFlow(0)
+    val profilePhotoRevision: StateFlow<Int> = _profilePhotoRevision.asStateFlow()
     private var messagesJob: Job? = null
     private var realtimeClient: RealtimePresenceClient? = null
     private var realtimeServerUrl: String? = null
@@ -503,6 +506,7 @@ class AppViewModel : ViewModel() {
         metadata: LocalProfileImageMetadata?,
         isInitialLoad: Boolean
     ) {
+        _profilePhotoRevision.update { it + 1 }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureLocalRealtimeIdentity()
@@ -670,7 +674,8 @@ class AppViewModel : ViewModel() {
                             event.manifest,
                             event.signature,
                             event.policy,
-                            event.policySignature
+                            event.policySignature,
+                            requestImageIfMissing = true
                         )
                     }
                     is RealtimeInboundEvent.ProfileAvatarSyncRequest -> {
@@ -690,7 +695,8 @@ class AppViewModel : ViewModel() {
                             event.manifest,
                             event.signature,
                             event.policy,
-                            event.policySignature
+                            event.policySignature,
+                            imageBytes = event.imageBytes
                         )
                     }
                 }
@@ -868,8 +874,7 @@ class AppViewModel : ViewModel() {
                 val localImage = localProfilePhotoStore?.metadata(serverUrl, remoteUserId)
                 updateLocalProfileManifest(
                     localImage,
-                    isInitialLoad = false,
-                    allowInitialTombstone = true
+                    isInitialLoad = false
                 )
                 storedManifest = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
             }
@@ -952,8 +957,7 @@ class AppViewModel : ViewModel() {
 
     private suspend fun updateLocalProfileManifest(
         image: LocalProfileImageMetadata?,
-        isInitialLoad: Boolean,
-        allowInitialTombstone: Boolean = false
+        isInitialLoad: Boolean
     ) {
         val signer = localProfileSigner() ?: return
         val (identityRef, deviceKey) = signer
@@ -966,8 +970,7 @@ class AppViewModel : ViewModel() {
             if (isInitialLoad && previousManifest != null) return
             if (isInitialLoad && image == null) return
             if (image == null &&
-                ((previousManifest == null && !allowInitialTombstone) ||
-                    previousManifest?.status == "REMOVED")
+                (previousManifest == null || previousManifest.status == "REMOVED")
             ) return
             if (image != null &&
                 previousManifest?.status == "AVAILABLE" &&
@@ -1051,11 +1054,28 @@ class AppViewModel : ViewModel() {
                     return@forEach
                 }
                 val known = store.profileAvatarMetadata(contact.identityRef, PROFILE_MANIFEST)
+                val knownManifest = known?.let {
+                    ProfileAvatarProtocol.parseManifest(JSONObject(it.payloadJson))
+                }
+                if (knownManifest?.status == "REMOVED") {
+                    withContext(Dispatchers.IO) {
+                        localProfilePhotoStore?.delete(serverUrl, contact.remoteUserId)
+                    }
+                }
+                val localImageMatches = when {
+                    knownManifest == null -> false
+                    knownManifest.status == "REMOVED" -> true
+                    else -> storedProfilePhotoMatches(
+                        contact.remoteUserId,
+                        knownManifest
+                    )
+                }
+                val knownVersion = if (localImageMatches) known?.version ?: 0 else 0
                 if (!client.requestProfileAvatarSync(
                         requestId = UUID.randomUUID().toString(),
                         ownerIdentityRef = contact.identityRef,
-                        knownVersion = known?.version ?: 0,
-                        knownManifestHash = known?.stateHash.orEmpty()
+                        knownVersion = knownVersion,
+                        knownManifestHash = if (localImageMatches) known?.stateHash.orEmpty() else ""
                     )
                 ) {
                     Log.d(TAG, "La solicitud de perfil quedó pendiente hasta conectar el WebSocket.")
@@ -1065,6 +1085,59 @@ class AppViewModel : ViewModel() {
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo solicitar el estado de perfil de un contacto.", exception)
             }
+        }
+    }
+
+    private suspend fun requestProfileAvatarIfMissing(
+        ownerIdentityRef: String,
+        ownerUserId: String,
+        manifest: ProfileAvatarManifest
+    ) {
+        if (manifest.status == "REMOVED") {
+            val serverUrl = realtimeServerUrl ?: return
+            withContext(Dispatchers.IO) {
+                localProfilePhotoStore?.delete(serverUrl, ownerUserId)
+            }
+            return
+        }
+        if (storedProfilePhotoMatches(ownerUserId, manifest)) return
+        requestProfileAvatarSync(ownerIdentityRef, 0, "")
+    }
+
+    private suspend fun storedProfilePhotoMatches(
+        ownerUserId: String,
+        manifest: ProfileAvatarManifest
+    ): Boolean {
+        val serverUrl = realtimeServerUrl ?: return false
+        val photoStore = localProfilePhotoStore ?: return false
+        return try {
+            val localImage = withContext(Dispatchers.IO) {
+                photoStore.metadata(serverUrl, ownerUserId)
+            } ?: return false
+            localImage.sizeBytes == manifest.imageSizeBytes &&
+                localImage.sha256 == manifest.imageSha256
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            Log.w(TAG, "No se pudo verificar la copia local de la foto de perfil.", exception)
+            false
+        }
+    }
+
+    private fun requestProfileAvatarSync(
+        ownerIdentityRef: String,
+        knownVersion: Long,
+        knownManifestHash: String
+    ) {
+        val client = realtimeClient ?: return
+        if (!client.requestProfileAvatarSync(
+                requestId = UUID.randomUUID().toString(),
+                ownerIdentityRef = ownerIdentityRef,
+                knownVersion = knownVersion,
+                knownManifestHash = knownManifestHash
+            )
+        ) {
+            Log.d(TAG, "La solicitud de la foto de perfil espera una conexión Realtime.")
         }
     }
 
@@ -1151,6 +1224,32 @@ class AppViewModel : ViewModel() {
                     policy.recipientIdentityRefs.isNotEmpty()
                 )
             }
+        } else {
+            val localRef = localIdentityRef ?: return
+            val serverUrl = realtimeServerUrl ?: return
+            if (localRef !in policy.recipientIdentityRefs) {
+                withContext(Dispatchers.IO) {
+                    localProfilePhotoStore?.delete(serverUrl, ownerUserId)
+                }
+                _profilePhotoRevision.update { it + 1 }
+            } else {
+                val manifestState = requireNotNull(chatStore).profileAvatarMetadata(
+                    policy.ownerIdentityRef,
+                    PROFILE_MANIFEST
+                )
+                if (manifestState == null) {
+                    requestProfileAvatarSync(policy.ownerIdentityRef, 0, "")
+                } else {
+                    val manifest = ProfileAvatarProtocol.parseManifest(
+                        JSONObject(manifestState.payloadJson)
+                    )
+                    requestProfileAvatarIfMissing(
+                        policy.ownerIdentityRef,
+                        ownerUserId,
+                        manifest
+                    )
+                }
+            }
         }
     }
 
@@ -1160,7 +1259,9 @@ class AppViewModel : ViewModel() {
         manifest: ProfileAvatarManifest,
         manifestSignature: String,
         policy: ProfileAvatarPolicy,
-        policySignature: String
+        policySignature: String,
+        imageBytes: String? = null,
+        requestImageIfMissing: Boolean = false
     ) {
         val remoteUserId = ownerUserId ?: return
         val localRef = localIdentityRef ?: return
@@ -1245,6 +1346,42 @@ class AppViewModel : ViewModel() {
             )
             return
         }
+        val decodedImage = imageBytes?.let { encoded ->
+            val bytes = try {
+                Base64.getUrlDecoder().decode(encoded)
+            } catch (exception: IllegalArgumentException) {
+                Log.w(TAG, "Se rechazó una foto de perfil con Base64 inválido.", exception)
+                return
+            }
+            if (manifest.status != "AVAILABLE" ||
+                bytes.size.toLong() != manifest.imageSizeBytes ||
+                ProfileAvatarProtocol.sha256Hex(bytes) != manifest.imageSha256
+            ) {
+                Log.w(TAG, "Se rechazó una foto de perfil que no coincide con su manifiesto.")
+                return
+            }
+            bytes
+        }
+        val serverUrl = realtimeServerUrl ?: return
+        if (manifest.status == "REMOVED") {
+            withContext(Dispatchers.IO) {
+                localProfilePhotoStore?.delete(serverUrl, remoteUserId)
+            }
+            _profilePhotoRevision.update { it + 1 }
+        } else if (decodedImage != null) {
+            if (!storedProfilePhotoMatches(remoteUserId, manifest)) {
+                requireNotNull(localProfilePhotoStore) {
+                    "El almacenamiento local de fotos de perfil no está disponible."
+                }.saveReceivedJpeg(
+                    serverUrl,
+                    remoteUserId,
+                    decodedImage,
+                    manifest.imageSizeBytes,
+                    manifest.imageSha256
+                )
+                _profilePhotoRevision.update { it + 1 }
+            }
+        }
         store.saveProfileAvatarMetadata(
             StoredProfileAvatarMetadata(
                 identityRef = manifest.identityRef,
@@ -1255,32 +1392,47 @@ class AppViewModel : ViewModel() {
                 signature = manifestSignature
             )
         )
+        if (requestImageIfMissing && manifest.status == "AVAILABLE") {
+            requestProfileAvatarIfMissing(
+                manifest.identityRef,
+                remoteUserId,
+                manifest
+            )
+        }
     }
 
     private suspend fun respondToProfileAvatarSync(
         event: RealtimeInboundEvent.ProfileAvatarSyncRequest
     ) {
         val ownerIdentityRef = localIdentityRef ?: return
-        if (!requireNotNull(chatStore).profileAvatarSharingEnabled(
-                activeAccountId ?: return,
-                ownerIdentityRef
-            )
-        ) return
+        val isOwnerDevice = event.requesterIdentityRef == ownerIdentityRef
+        if (!isOwnerDevice) {
+            if (!requireNotNull(chatStore).profileAvatarSharingEnabled(
+                    activeAccountId ?: return,
+                    ownerIdentityRef
+                )
+            ) return
+        }
         val policyState = requireNotNull(chatStore).profileAvatarMetadata(
             ownerIdentityRef,
             PROFILE_POLICY
         ) ?: return
         val policy = ProfileAvatarProtocol.parsePolicy(JSONObject(policyState.payloadJson))
-        if (event.requesterIdentityRef !in policy.recipientIdentityRefs) return
+        if (!isOwnerDevice && event.requesterIdentityRef !in policy.recipientIdentityRefs) return
         var manifestState = requireNotNull(chatStore).profileAvatarMetadata(
             ownerIdentityRef,
             PROFILE_MANIFEST
         )
         if (manifestState == null) {
+            val serverUrl = realtimeServerUrl ?: return
+            val remoteUserId = realtimeRemoteUserId ?: return
+            val localImage = withContext(Dispatchers.IO) {
+                localProfilePhotoStore?.metadata(serverUrl, remoteUserId)
+            }
+            if (localImage == null) return
             updateLocalProfileManifest(
-                image = null,
-                isInitialLoad = false,
-                allowInitialTombstone = true
+                image = localImage,
+                isInitialLoad = false
             )
             manifestState = requireNotNull(chatStore).profileAvatarMetadata(
                 ownerIdentityRef,
@@ -1302,13 +1454,33 @@ class AppViewModel : ViewModel() {
             require(manifest.hash() == manifestState.stateHash) {
                 "El estado local del manifiesto no coincide con su huella."
             }
+            val serverUrl = realtimeServerUrl ?: return
+            val remoteUserId = realtimeRemoteUserId ?: return
+            val imageBytes = if (manifest.status == "AVAILABLE") {
+                withContext(Dispatchers.IO) {
+                    localProfilePhotoStore?.readOptimizedJpeg(serverUrl, remoteUserId)
+                } ?: return
+            } else {
+                null
+            }
+            if (imageBytes != null &&
+                (imageBytes.size.toLong() != manifest.imageSizeBytes ||
+                    ProfileAvatarProtocol.sha256Hex(imageBytes) != manifest.imageSha256)
+            ) {
+                error("La foto local no coincide con el manifiesto que se va a compartir.")
+            }
             requireNotNull(chatStore).saveProfileAvatarMetadata(
                 manifestState.copy(
                     payloadJson = ProfileAvatarProtocol.manifestJson(manifest).toString(),
                     signature = encodeProfileSignature(signature)
                 )
             )
-            realtimeClient?.respondProfileAvatarSync(event.requestId, manifest, signature)
+            realtimeClient?.respondProfileAvatarSync(
+                event.requestId,
+                manifest,
+                signature,
+                imageBytes
+            )
         } finally {
             deviceKey.close()
         }

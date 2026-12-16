@@ -6,7 +6,7 @@ use crate::{
         now_millis,
     },
     delivery_store::{MessageDeliveryStore, NoPersistenceStore, PendingMessage, RamMessageStore},
-    profile::{PendingProfileSync, ProfileMetadataRegistry},
+    profile::{MAX_AVATAR_BYTES, PendingProfileSync, ProfileMetadataRegistry},
     protocol::{ClientEvent, ServerEvent},
 };
 use axum::{
@@ -19,6 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
@@ -27,6 +28,8 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+
+const MAX_PROFILE_AVATAR_FRAME_BYTES: usize = 768 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -117,8 +120,13 @@ async fn websocket(
     }
     let connection_id = Uuid::new_v4();
     let state_on_upgrade = state.clone();
+    let max_frame_size = state
+        .settings
+        .max_message_bytes
+        .max(MAX_PROFILE_AVATAR_FRAME_BYTES);
     upgrade
-        .max_message_size(state.settings.max_message_bytes)
+        .max_message_size(max_frame_size)
+        .max_frame_size(max_frame_size)
         .protocols(["jchat.v1"])
         .on_upgrade(move |socket| handle_socket(socket, state_on_upgrade, principal, connection_id))
         .into_response()
@@ -226,7 +234,7 @@ async fn handle_socket(
                 );
                 match message {
                     Message::Text(text) => {
-                        if text.len() > state.settings.max_message_bytes {
+                        if text.len() > MAX_PROFILE_AVATAR_FRAME_BYTES.max(state.settings.max_message_bytes) {
                             send_error(&outbound, "frame_too_large", "El paquete supera el tamaño permitido");
                             break;
                         }
@@ -418,6 +426,17 @@ fn handle_client_event(
     outbound: &mpsc::Sender<String>,
 ) -> Result<(), ()> {
     let event: ClientEvent = serde_json::from_str(raw).map_err(|_| ())?;
+    if raw.len() > state.settings.max_message_bytes
+        && !matches!(
+            &event,
+            ClientEvent::ProfileAvatarState {
+                image_bytes: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(());
+    }
     match event {
         ClientEvent::ProfileAvatarPolicyUpdate { policy, signature } => {
             if !principal.can_profile {
@@ -428,6 +447,9 @@ fn handle_client_event(
                 );
                 return Ok(());
             }
+            let mut policy_recipients = state
+                .profile_metadata
+                .authorized_recipients(&policy.owner_identity_ref);
             match state
                 .profile_metadata
                 .accept_policy(principal, policy.clone(), &signature)
@@ -437,6 +459,10 @@ fn handle_client_event(
                         crate::profile::MetadataUpdate::Accepted { .. } => "accepted",
                         crate::profile::MetadataUpdate::Duplicate => "duplicate",
                     };
+                    policy_recipients.extend(policy.recipient_identity_refs.iter().cloned());
+                    policy_recipients.sort();
+                    policy_recipients.dedup();
+                    policy_recipients.retain(|recipient| recipient != &policy.owner_identity_ref);
                     let event = ServerEvent::ProfileAvatarPolicyUpdate {
                         owner_identity_id: principal.identity_id,
                         owner_user_id: principal.user_id.clone(),
@@ -447,6 +473,9 @@ fn handle_client_event(
                     state
                         .connections
                         .deliver_identity(principal.identity_id, &event);
+                    for recipient in policy_recipients {
+                        state.connections.deliver_identity_ref(&recipient, &event);
+                    }
                     let _ =
                         outbound.try_send(ServerEvent::ProfileAvatarPolicyResult { status }.json());
                 }
@@ -590,7 +619,7 @@ fn handle_client_event(
             };
             if !state
                 .profile_metadata
-                .is_authorized(&owner_identity_ref, requester_identity_ref)
+                .is_authorized_or_owner(&owner_identity_ref, requester_identity_ref)
             {
                 let _ = outbound.try_send(
                     ServerEvent::ProfileAvatarSyncStatus {
@@ -658,6 +687,7 @@ fn handle_client_event(
             request_id,
             manifest,
             signature,
+            image_bytes,
         } => {
             if !principal.can_profile {
                 send_error(
@@ -667,7 +697,7 @@ fn handle_client_event(
                 );
                 return Ok(());
             }
-            let Some(request) = state.profile_metadata.take_sync_request(request_id) else {
+            let Some(request) = state.profile_metadata.sync_request(request_id) else {
                 send_error(
                     outbound,
                     "unknown_profile_sync",
@@ -678,9 +708,10 @@ fn handle_client_event(
             if request.owner_identity_ref != manifest.identity_ref
                 || request.owner_identity_ref
                     != principal.identity_ref.as_deref().unwrap_or_default()
-                || !state
-                    .profile_metadata
-                    .is_authorized(&request.owner_identity_ref, &request.requester_identity_ref)
+                || !state.profile_metadata.is_authorized_or_owner(
+                    &request.owner_identity_ref,
+                    &request.requester_identity_ref,
+                )
             {
                 send_error(
                     outbound,
@@ -688,6 +719,36 @@ fn handle_client_event(
                     "La respuesta de perfil no está autorizada",
                 );
                 return Ok(());
+            }
+            if let Some(encoded) = image_bytes.as_deref() {
+                let max_encoded_bytes = (MAX_AVATAR_BYTES as usize + 2) / 3 * 4;
+                if encoded.len() > max_encoded_bytes {
+                    send_error(
+                        outbound,
+                        "invalid_profile_image",
+                        "La foto supera el tamaño máximo permitido",
+                    );
+                    return Ok(());
+                }
+                let decoded = match URL_SAFE_NO_PAD.decode(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        send_error(
+                            outbound,
+                            "invalid_profile_image",
+                            "Los bytes de la foto no están codificados correctamente",
+                        );
+                        return Ok(());
+                    }
+                };
+                if manifest.validate_image_bytes(&decoded).is_err() {
+                    send_error(
+                        outbound,
+                        "invalid_profile_image",
+                        "La foto no coincide con el manifiesto firmado",
+                    );
+                    return Ok(());
+                }
             }
             if let Err(error) =
                 state
@@ -717,6 +778,14 @@ fn handle_client_event(
                 );
                 return Ok(());
             };
+            let Some(request) = state.profile_metadata.take_sync_request(request_id) else {
+                send_error(
+                    outbound,
+                    "unknown_profile_sync",
+                    "La solicitud expiró o no existe",
+                );
+                return Ok(());
+            };
             let event = ServerEvent::ProfileAvatarState {
                 request_id,
                 owner_identity_id: principal.identity_id,
@@ -725,6 +794,7 @@ fn handle_client_event(
                 signature,
                 policy,
                 policy_signature,
+                image_bytes,
             }
             .json();
             if state.connections.deliver(

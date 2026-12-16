@@ -45,6 +45,8 @@ pub enum ClientEvent {
         request_id: Uuid,
         manifest: ProfileAvatarManifest,
         signature: String,
+        #[serde(default)]
+        image_bytes: Option<String>,
     },
 }
 
@@ -126,6 +128,8 @@ pub enum ServerEvent {
         signature: String,
         policy: ProfileAvatarPolicy,
         policy_signature: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_bytes: Option<String>,
     },
     Error {
         code: &'static str,

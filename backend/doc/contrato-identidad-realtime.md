@@ -215,22 +215,34 @@ las líneas ordenadas de destinatarios; la firma cubre además dispositivo y
 clave. La versión contigua requiere que `previous_policy_hash` coincida con el
 hash local; las versiones saltadas recibidas tras una desconexión se aceptan
 como checkpoint firmado. Un contenido distinto para una versión ya conocida
-se rechaza como conflicto. Los
-eventos de texto `profile_avatar_policy_update`,
+se rechaza como conflicto. Los eventos de texto `profile_avatar_policy_update`,
 `profile_avatar_publish`, `profile_avatar_sync_request` y
 `profile_avatar_state` solo aceptan manifiestos, hashes, identificadores,
-políticas y firmas. Las notificaciones `profile_avatar_updated` y respuestas
-`profile_avatar_state` incluyen la política firmada para que el receptor pueda
-confirmar su autorización. No existe campo ni evento de transferencia binaria.
+políticas y firmas, excepto la respuesta `profile_avatar_state`, que puede
+incluir `image_bytes` codificado Base64URL. `profile_avatar_updated` sigue
+siendo solo de metadatos. Rust notifica una revocación a las identidades que
+tenían permiso y a las que lo reciben; Android elimina la copia local si deja
+de estar autorizado.
 
 Rust mantiene en RAM las versiones/hash actuales y solicitudes pendientes con
 TTL de 60 segundos; no persiste fotos ni manifiestos. Los dispositivos
-reconectados vuelven a publicar política y estado; los receptores comparan
-versión/hash y solicitan sincronización solo de metadatos. Un propietario
-desconectado no genera una transferencia diferida. El estado inicial tras un
-reinicio del gateway es un checkpoint firmado; se detectan regresiones y forks
-una vez que el proceso conoce una versión más reciente. No se ofrece federación
-ni revocación durable entre servidores.
+reconectados vuelven a publicar política y estado. Un receptor autorizado pide
+la foto al propietario cuando necesita una copia: Android lee únicamente el
+JPEG optimizado oficial en `files/profile/`, lo envía en Base64URL con la
+respuesta `profile_avatar_state`, y Rust valida tamaño, firma asociada, formato
+JPEG y SHA-256 antes de retransmitirlo al dispositivo solicitante. El límite
+del JPEG es 512 KiB y el límite de trama Realtime para esa respuesta es 768 KiB.
+El receptor vuelve a verificar tamaño/hash y que el JPEG se pueda decodificar,
+lo guarda en su propio almacenamiento privado y conserva solo la ruta local en
+SQLCipher. La foto original seleccionada en la galería nunca se transmite.
+
+Esta transferencia usa `wss://`/TLS_ONLY: no hay cifrado E2EE y el gateway
+puede leer los bytes mientras los retransmite. Rust solo mantiene esos bytes
+transitoriamente en memoria; no los escribe en disco, no los incluye en logs ni
+los retiene para destinatarios desconectados. Si el propietario no está
+conectado, se reintentará en una conexión posterior. No se modifica PostgreSQL,
+no se almacena la foto en Quarkus y no se ofrece federación ni revocación
+durable entre servidores.
 
 ## Consulta administrativa de conexiones
 

@@ -82,6 +82,83 @@ class LocalProfilePhotoStore(
         return BitmapFactory.decodeFile(thumbnail.absolutePath)
     }
 
+    fun readOptimizedJpeg(serverOrigin: String, remoteUserId: String): ByteArray? {
+        val imagePath = chatStore.profilePhotoPath(serverOrigin, remoteUserId) ?: return null
+        val imageFile = resolveStoredPath(imagePath)
+        require(imageFile.isFile) { "No se encontró el archivo local de la foto." }
+        require(imageFile.length() in 1..MAX_SHARED_AVATAR_BYTES) {
+            "La foto local supera el tamaño máximo de transferencia."
+        }
+        val bytes = FileInputStream(imageFile).use { it.readBytes() }
+        require(bytes.size.toLong() in 1..MAX_SHARED_AVATAR_BYTES) {
+            "La foto local cambió mientras se preparaba la transferencia."
+        }
+        return bytes
+    }
+
+    fun saveReceivedJpeg(
+        serverOrigin: String,
+        remoteUserId: String,
+        jpeg: ByteArray,
+        expectedSizeBytes: Long,
+        expectedSha256: String
+    ) {
+        require(jpeg.size.toLong() == expectedSizeBytes) {
+            "El tamaño de la foto recibida no coincide con su manifiesto."
+        }
+        require(jpeg.size.toLong() in 1..MAX_SHARED_AVATAR_BYTES) {
+            "La foto recibida supera el tamaño máximo permitido."
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(jpeg)
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        require(digest == expectedSha256) {
+            "La huella de la foto recibida no coincide con su manifiesto."
+        }
+        require(jpeg.size >= 4 &&
+            jpeg[0] == 0xFF.toByte() &&
+            jpeg[1] == 0xD8.toByte() &&
+            jpeg[jpeg.lastIndex - 1] == 0xFF.toByte() &&
+            jpeg[jpeg.lastIndex] == 0xD9.toByte()
+        ) { "El contenido recibido no tiene formato JPEG." }
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            ?: error("No se pudo decodificar la foto recibida.")
+        val previousPath = chatStore.profilePhotoPath(serverOrigin, remoteUserId)
+        val accountDirectory = File(profileDirectory, accountDirectoryName(serverOrigin, remoteUserId))
+        val newDirectory = File(accountDirectory, UUID.randomUUID().toString())
+        check(newDirectory.mkdirs()) { "No se pudo guardar la foto en el almacenamiento privado." }
+
+        try {
+            writeBytes(
+                jpeg,
+                File(newDirectory, AVATAR_FILE)
+            )
+            writeResizedJpeg(
+                bitmap,
+                File(newDirectory, THUMBNAIL_FILE),
+                THUMBNAIL_MAX_DIMENSION,
+                THUMBNAIL_QUALITY
+            )
+        } catch (exception: Exception) {
+            deleteDirectoryFiles(newDirectory)
+            throw exception
+        } finally {
+            bitmap.recycle()
+        }
+
+        val relativePath = "$PROFILE_DIRECTORY/${accountDirectory.name}/${newDirectory.name}/$AVATAR_FILE"
+        try {
+            chatStore.saveProfilePhotoPath(serverOrigin, remoteUserId, relativePath)
+        } catch (exception: Exception) {
+            deleteDirectoryFiles(newDirectory)
+            throw exception
+        }
+
+        if (previousPath != null && previousPath != relativePath) {
+            deleteStoredPhoto(previousPath)
+        }
+    }
+
     fun metadata(serverOrigin: String, remoteUserId: String): LocalProfileImageMetadata? {
         val imagePath = chatStore.profilePhotoPath(serverOrigin, remoteUserId) ?: return null
         val imageFile = resolveStoredPath(imagePath)
@@ -156,6 +233,33 @@ class LocalProfilePhotoStore(
                 check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)) {
                     "No se pudo comprimir la foto de perfil."
                 }
+                output.flush()
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } finally {
+            Files.deleteIfExists(temporary.toPath())
+        }
+    }
+
+    private fun writeBytes(bytes: ByteArray, destination: File) {
+        val temporary = File(destination.parentFile, "${destination.name}.tmp")
+        try {
+            FileOutputStream(temporary).use { output ->
+                output.write(bytes)
                 output.flush()
                 output.fd.sync()
             }

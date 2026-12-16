@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const MAX_AVATAR_BYTES: u64 = 512 * 1024;
+pub const MAX_AVATAR_BYTES: u64 = 512 * 1024;
 const MAX_POLICY_RECIPIENTS: usize = 1_000;
 const SYNC_REQUEST_TTL: Duration = Duration::from_secs(60);
 
@@ -93,6 +93,20 @@ impl ProfileAvatarManifest {
             _ => Err(ProfileMetadataError::InvalidManifest),
         }
     }
+
+    pub fn validate_image_bytes(&self, image: &[u8]) -> Result<(), ProfileMetadataError> {
+        self.validate()?;
+        if self.status != "AVAILABLE"
+            || image.len() as u64 != self.image_size_bytes
+            || self.image_size_bytes > MAX_AVATAR_BYTES
+            || !image.starts_with(&[0xff, 0xd8, 0xff])
+            || !image.ends_with(&[0xff, 0xd9])
+            || digest_hex(image) != self.image_sha256
+        {
+            return Err(ProfileMetadataError::InvalidImage);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -163,6 +177,8 @@ pub enum ProfileMetadataError {
     InvalidManifest,
     #[error("invalid profile avatar policy")]
     InvalidPolicy,
+    #[error("invalid profile avatar image payload")]
+    InvalidImage,
     #[error("profile metadata signer does not match the authenticated device")]
     InvalidSigner,
     #[error("profile metadata signature is invalid")]
@@ -352,6 +368,15 @@ impl ProfileMetadataRegistry {
         })
     }
 
+    pub fn is_authorized_or_owner(
+        &self,
+        owner_identity_ref: &str,
+        recipient_identity_ref: &str,
+    ) -> bool {
+        owner_identity_ref == recipient_identity_ref
+            || self.is_authorized(owner_identity_ref, recipient_identity_ref)
+    }
+
     pub fn add_sync_request(&self, request_id: Uuid, request: PendingProfileSync) -> bool {
         self.expire_sync_requests();
         if self.sync_requests.contains_key(&request_id) {
@@ -366,6 +391,13 @@ impl ProfileMetadataRegistry {
         self.sync_requests
             .remove(&request_id)
             .map(|(_, request)| request)
+    }
+
+    pub fn sync_request(&self, request_id: Uuid) -> Option<PendingProfileSync> {
+        self.expire_sync_requests();
+        self.sync_requests
+            .get(&request_id)
+            .map(|request| request.clone())
     }
 
     fn expire_sync_requests(&self) {
@@ -551,6 +583,28 @@ mod tests {
     }
 
     #[test]
+    fn validates_transferred_image_bytes_against_the_signed_manifest() {
+        let (principal, _) = owner();
+        let image = vec![0xff, 0xd8, 0xff, 0x00, 0xff, 0xd9];
+        let mut signed_manifest = manifest(&principal, String::new(), 1);
+        signed_manifest.image_size_bytes = image.len() as u64;
+        signed_manifest.image_sha256 = digest_hex(&image);
+
+        assert!(signed_manifest.validate_image_bytes(&image).is_ok());
+
+        let mut tampered = image.clone();
+        tampered[3] = 0x01;
+        assert_eq!(
+            signed_manifest.validate_image_bytes(&tampered),
+            Err(ProfileMetadataError::InvalidImage)
+        );
+        assert_eq!(
+            signed_manifest.validate_image_bytes(b"not jpeg"),
+            Err(ProfileMetadataError::InvalidImage)
+        );
+    }
+
+    #[test]
     fn rejects_unsigned_or_unsorted_policy_grants() {
         let (principal, key) = owner();
         let registry = ProfileMetadataRegistry::default();
@@ -569,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_devices_publish_and_sync_signed_metadata_without_image_payload() {
+    async fn two_devices_publish_and_sync_signed_metadata_and_image_payload() {
         let recipient_identity_ref = identity_ref('B');
         let (first_device, first_key) = owner_device(Uuid::from_u128(2), identity_ref('A'));
         let (second_device, second_key) = owner_device(Uuid::from_u128(3), identity_ref('A'));
@@ -602,8 +656,12 @@ mod tests {
         registry
             .accept_manifest(&first_device, first_manifest, &first_manifest_signature)
             .unwrap();
-        let second_manifest = manifest(&second_device, first_hash.clone(), 2);
+        let image_bytes = vec![0xff, 0xd8, 0xff, 0x00, 0xff, 0xd9];
+        let mut second_manifest = manifest(&second_device, first_hash.clone(), 2);
+        second_manifest.image_sha256 = digest_hex(&image_bytes);
+        second_manifest.image_size_bytes = image_bytes.len() as u64;
         let second_manifest_signature = sign(&second_key, &second_manifest.canonical_bytes());
+        second_manifest.validate_image_bytes(&image_bytes).unwrap();
         registry
             .accept_manifest(
                 &second_device,
@@ -651,7 +709,7 @@ mod tests {
         let received_two = recipient_two_rx.recv().await.unwrap();
         assert_eq!(received_one, received_two);
         assert!(received_one.contains("\"avatar_version\":2"));
-        assert!(received_one.contains("\"image_size_bytes\":123"));
+        assert!(received_one.contains("\"image_size_bytes\":6"));
         assert!(!received_one.contains("image_bytes"));
 
         let (owner_one_tx, mut owner_one_rx) = mpsc::channel(8);
@@ -734,6 +792,7 @@ mod tests {
             signature: second_manifest_signature,
             policy,
             policy_signature,
+            image_bytes: Some(URL_SAFE_NO_PAD.encode(&image_bytes)),
         }
         .json();
         assert_eq!(
@@ -746,7 +805,12 @@ mod tests {
         );
         let response = requester_rx.recv().await.unwrap();
         assert!(response.contains("\"type\":\"profile_avatar_state\""));
-        assert!(!response.contains("image_bytes"));
+        assert!(response.contains("\"image_bytes\""));
+        let response_json: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let received_image = URL_SAFE_NO_PAD
+            .decode(response_json["image_bytes"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(received_image, image_bytes);
     }
 
     fn connection_info(identity_id: Uuid, device_id: Uuid, identity_ref: String) -> ConnectionInfo {

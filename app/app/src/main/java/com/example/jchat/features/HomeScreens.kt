@@ -1,5 +1,6 @@
 package com.example.jchat.features
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
@@ -11,6 +12,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -19,9 +24,13 @@ import com.example.jchat.core.ui.*
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.data.auth.ContactSearchResult
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.local.LocalConversation
+import com.example.jchat.data.media.LocalProfilePhotoStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
@@ -270,12 +279,63 @@ fun CallsScreen() {
 }
 
 @Composable
-fun SettingsScreen(onOpen: (String) -> Unit, dark: Boolean, onDarkChange: (Boolean) -> Unit) {
+fun SettingsScreen(
+    onOpen: (String) -> Unit,
+    dark: Boolean,
+    onDarkChange: (Boolean) -> Unit,
+    account: SavedAccount? = null,
+    profilePhotoStore: LocalProfilePhotoStore? = null,
+    profilePhotoRefreshKey: Int = 0
+) {
+    var profilePhotoLoadError by remember(account?.id) { mutableStateOf<String?>(null) }
+    val profileAvatar by produceState<ImageBitmap?>(
+        initialValue = null,
+        account?.id,
+        profilePhotoRefreshKey
+    ) {
+        try {
+            value = withContext(Dispatchers.IO) {
+                account?.let {
+                    profilePhotoStore?.loadThumbnail(it.serverUrl, it.userId)?.asImageBitmap()
+                }
+            }
+            profilePhotoLoadError = null
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            profilePhotoLoadError = exception.message ?: "No se pudo cargar la foto local."
+            value = null
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Ajustes", "Tu espacio, a tu manera")
         Row(Modifier.fillMaxWidth().clickable { onOpen("profile") }.padding(horizontal = 22.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            ContactAvatar("J", 0xFFD1F2E8, size = 62)
-            Column(Modifier.weight(1f).padding(start = 14.dp)) { Text("Cuenta", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold); Text("Ver perfil", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            val avatar = profileAvatar
+            if (avatar == null) {
+                ContactAvatar(
+                    account?.displayName?.take(1)?.uppercase().orEmpty().ifBlank { "J" },
+                    0xFFD1F2E8,
+                    size = 62
+                )
+            } else {
+                Image(
+                    bitmap = avatar,
+                    contentDescription = "Foto de perfil local",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(62.dp).clip(CircleShape)
+                )
+            }
+            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                Text("Cuenta", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    profilePhotoLoadError ?: "Ver perfil",
+                    color = if (profilePhotoLoadError == null) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    }
+                )
+            }
             MaterialSymbol("chevron_right", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SectionLabel("Preferencias")

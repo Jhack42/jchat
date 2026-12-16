@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import {
   ArrowLeft,
   ArrowRight,
   BadgeCheck,
   CircleAlert,
   LoaderCircle,
-  MessageCircle,
   ShieldCheck,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -137,9 +137,13 @@ export default function EmailRedirectPage() {
         <div className="px-6 pb-8 pt-7 sm:px-12 sm:pb-12 sm:pt-9">
           <header className="flex items-center justify-between">
             <Link href="/" className="inline-flex items-center gap-2.5">
-              <span className="flex size-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-lg shadow-indigo-600/20">
-                <MessageCircle aria-hidden="true" className="size-5" />
-              </span>
+              <Image
+                alt="JChat"
+                className="size-10 rounded-xl shadow-lg shadow-indigo-600/20"
+                height={40}
+                src="/img/logo.png"
+                width={40}
+              />
               <span className="text-lg font-bold tracking-tight text-slate-950">
                 jchat<span className="text-indigo-600">.</span>
               </span>

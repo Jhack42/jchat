@@ -100,7 +100,8 @@ sealed interface RealtimeInboundEvent {
         val manifest: ProfileAvatarManifest,
         val signature: String,
         val policy: ProfileAvatarPolicy,
-        val policySignature: String
+        val policySignature: String,
+        val imageBytes: String?
     ) : RealtimeInboundEvent
 }
 
@@ -437,14 +438,22 @@ class RealtimePresenceClient {
     fun respondProfileAvatarSync(
         requestId: String,
         manifest: ProfileAvatarManifest,
-        signature: ByteArray
-    ): Boolean = sendProfileMetadata(
-        JSONObject()
+        signature: ByteArray,
+        imageBytes: ByteArray? = null
+    ): Boolean {
+        val event = JSONObject()
             .put("type", "profile_avatar_state")
             .put("request_id", requestId)
             .put("manifest", ProfileAvatarProtocol.manifestJson(manifest))
             .put("signature", encodeSignature(signature))
-    )
+        imageBytes?.let {
+            event.put(
+                "image_bytes",
+                java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(it)
+            )
+        }
+        return sendProfileMetadata(event)
+    }
 
     private fun sendProfileMetadata(event: JSONObject): Boolean = socket?.send(event.toString()) ?: false
 
@@ -600,7 +609,8 @@ class RealtimePresenceClient {
                 ProfileAvatarProtocol.parseManifest(event.getJSONObject("manifest")),
                 event.getString("signature"),
                 ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
-                event.getString("policy_signature")
+                event.getString("policy_signature"),
+                event.optString("image_bytes").takeIf(String::isNotBlank)
             )
             else -> null
         }
