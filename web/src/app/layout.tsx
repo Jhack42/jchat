@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { ViewTransitions } from "next-view-transitions";
 import "sileo/styles.css";
 import "./globals.css";
 import { Providers } from "./providers";
@@ -36,7 +37,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
-        <Providers>{children}</Providers>
+        <ViewTransitions>
+          <Providers>{children}</Providers>
+        </ViewTransitions>
       </body>
     </html>
   );

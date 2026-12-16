@@ -109,6 +109,7 @@ export async function proxyAdminRequest(
   method: "GET" | "PUT" | "POST" | "PATCH" | "DELETE",
   payload?: unknown,
   timeoutMs = 15_000,
+  accept = "application/json",
 ) {
   if (method !== "GET" && !isSameOriginRequest(request)) {
     return errorResponse("Origen de solicitud no permitido.", 403);
@@ -126,7 +127,7 @@ export async function proxyAdminRequest(
   const backendUrl = resolvedBackendUrl.url;
 
   const headers: Record<string, string> = {
-    Accept: "application/json",
+    Accept: accept,
     Cookie: request.headers.get("cookie") ?? "",
   };
   if (path === "/api/admin/federation/alliances/propose") {

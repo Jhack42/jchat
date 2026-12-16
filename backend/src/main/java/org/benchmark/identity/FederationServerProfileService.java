@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @ApplicationScoped
@@ -98,7 +99,7 @@ public class FederationServerProfileService {
                 stringValue(row[0]),
                 stringValue(row[1]),
                 imageStore.hasImage()
-                        ? "/api/federation/v1/profile-image"
+                        ? "/api/admin/federation/profile/image"
                         : null,
                 Boolean.TRUE.equals(row[2]),
                 Boolean.TRUE.equals(row[3]),
@@ -296,25 +297,8 @@ public class FederationServerProfileService {
             throw new ProfileException(503, "La clave pública de firma de este servidor no está configurada.");
         }
         ProfileSettings settings = getSettings();
-        Map<String, Object> profile = new LinkedHashMap<>();
-        if (settings.publishTitle() && settings.title() != null && !settings.title().isBlank()) {
-            profile.put("title", settings.title());
-        }
-        if (settings.publishDescription()
-                && settings.description() != null
-                && !settings.description().isBlank()) {
-            profile.put("description", settings.description());
-        }
-        if (settings.publishImage() && settings.imageUrl() != null) {
-            profile.put("imageUrl", publicImageUrl(origin.toString()));
-        }
-        if (settings.publishUserCount()) {
-            Number count = (Number) entityManager.createNativeQuery("""
-                    SELECT COUNT(*)
-                    FROM public."user"
-                    """).getSingleResult();
-            profile.put("userCount", count.longValue());
-        }
+        Map<String, Object> profile =
+                buildPublicProfile(settings, publicImageUrl(origin.toString()));
 
         Map<String, Object> descriptor = new LinkedHashMap<>();
         descriptor.put("schema", "jchat.server-descriptor-v1");
@@ -329,6 +313,59 @@ public class FederationServerProfileService {
         return new PublicDescriptor(
                 Map.copyOf(descriptor),
                 new DescriptorSignature("Ed25519", signed.keyId(), IdentityCrypto.encode(signed.signature())));
+    }
+
+    @Transactional
+    public Map<String, Object> publicProfile() {
+        ProfileSettings settings = getSettings();
+        return buildPublicProfile(
+                settings,
+                settings.imageUrl() == null ? null : "/api/public/server-profile/image");
+    }
+
+    @Transactional
+    public Optional<byte[]> publicProfileImage() {
+        @SuppressWarnings("unchecked")
+        List<Object[]> rows = entityManager.createNativeQuery("""
+                SELECT profile.publicar_imagen
+                FROM public.servidor_instancia local
+                LEFT JOIN public.perfil_servidor profile
+                  ON profile.servidor_id = local.servidor_id
+                WHERE local.instancia_unica = TRUE
+                """).getResultList();
+        if (rows.isEmpty()) {
+            throw new ProfileException(503, "La identidad de este servidor no está configurada.");
+        }
+        if (!Boolean.TRUE.equals(rows.get(0)[0])) return Optional.empty();
+        return imageStore.read();
+    }
+
+    @Transactional
+    public Optional<byte[]> privateProfileImage() {
+        return imageStore.read();
+    }
+
+    private Map<String, Object> buildPublicProfile(ProfileSettings settings, String imageUrl) {
+        Map<String, Object> profile = new LinkedHashMap<>();
+        if (settings.publishTitle() && settings.title() != null && !settings.title().isBlank()) {
+            profile.put("title", settings.title());
+        }
+        if (settings.publishDescription()
+                && settings.description() != null
+                && !settings.description().isBlank()) {
+            profile.put("description", settings.description());
+        }
+        if (settings.publishImage() && imageUrl != null) {
+            profile.put("imageUrl", imageUrl);
+        }
+        if (settings.publishUserCount()) {
+            Number count = (Number) entityManager.createNativeQuery("""
+                    SELECT COUNT(*)
+                    FROM public."user"
+                    """).getSingleResult();
+            profile.put("userCount", count.longValue());
+        }
+        return Map.copyOf(profile);
     }
 
     private UUID localServerId() {

@@ -64,7 +64,7 @@ export function GoogleLoginButton() {
   return (
     <button
       aria-busy={isLoading}
-      className="flex h-14 w-full items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white px-5 text-[15px] font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-70"
+      className="flex h-13 w-full items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white px-5 text-[15px] font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-70 dark:border-[#374248] dark:bg-[#202c33] dark:text-[#d1d7db] dark:hover:border-[#46545d] dark:hover:bg-[#2a3942] dark:focus-visible:outline-[#00a884]"
       disabled={isLoading}
       onClick={() => void startGoogleLogin()}
       type="button"

@@ -325,6 +325,11 @@ normalized to `server-profile.png` in
 directory. Set `FEDERATION_SERVER_PROFILE_IMAGE_DIRECTORY` to an absolute path
 if the service uses a different working directory or should store uploads
 elsewhere.
+The login page reads `/api/public/server-profile`, an unauthenticated endpoint
+that returns only profile fields explicitly enabled for publication. The
+published image is served from `/api/public/server-profile/image` and returns
+404 unless image publication is enabled. The administrator's image preview
+uses the authenticated `/api/admin/federation/profile/image` endpoint.
 
 The `backend/doc/base de datos.sql` script defines the `public."user"`,
 `smtp_settings`, `google_oauth_settings`, `qr_login_settings`, `auth_sessions`, and

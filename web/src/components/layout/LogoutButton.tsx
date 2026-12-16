@@ -3,14 +3,14 @@
 import { LogOut } from "lucide-react";
 import { sileo } from "sileo";
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useTransitionRouter } from "next-view-transitions";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
 export function LogoutButton({ className }: Readonly<{ className: string }>) {
-  const router = useRouter();
+  const router = useTransitionRouter();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   async function handleLogout() {

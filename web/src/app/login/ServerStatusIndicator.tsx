@@ -68,11 +68,10 @@ export function ServerStatusIndicator() {
       role="status"
       aria-live="polite"
       aria-label={label}
-      title={label}
-      className={`fixed right-5 top-5 z-20 flex items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium shadow-sm backdrop-blur ${
+      className={`fixed right-5 top-5 z-20 flex size-10 items-center justify-center rounded-full border shadow-sm backdrop-blur ${
         isConnected
-          ? "border-emerald-200 bg-emerald-50/95 text-emerald-700"
-          : "border-orange-200 bg-orange-50/95 text-orange-700"
+          ? "border-emerald-200 bg-emerald-50/95 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/80 dark:text-emerald-300"
+          : "border-orange-200 bg-orange-50/95 text-orange-700 dark:border-orange-900 dark:bg-orange-950/80 dark:text-orange-300"
       }`}
     >
       {isChecking ? (
@@ -82,7 +81,6 @@ export function ServerStatusIndicator() {
       ) : (
         <WifiOff aria-hidden="true" className="size-4" />
       )}
-      <span className="hidden sm:inline">{label}</span>
     </div>
   );
 }

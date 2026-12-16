@@ -1,8 +1,8 @@
 "use client";
 
-import Link from "next/link";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
+import { Link, useTransitionRouter } from "next-view-transitions";
 import {
   ArrowRight,
   Eye,
@@ -11,12 +11,15 @@ import {
   LockKeyhole,
   Mail,
   QrCode,
+  Server,
+  Users,
 } from "lucide-react";
 import { sileo } from "sileo";
 import { useEffect, useState, type FormEvent } from "react";
 import { ServerStatusIndicator } from "./ServerStatusIndicator";
 import { QrLoginPanel } from "../../components/auth/QrLoginPanel";
 import { GoogleLoginButton } from "../../components/auth/GoogleLoginButton";
+import { ThemeToggle } from "../../components/theme/ThemeToggle";
 
 type LoginResponse = {
   success: boolean;
@@ -28,6 +31,102 @@ type SetupStatus = {
   qrLoginEnabled: boolean;
   googleLoginEnabled?: boolean;
 };
+
+type PublicServerProfile = {
+  title?: string;
+  description?: string;
+  imagePublished: boolean;
+  userCount?: number;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function getPublicServerProfile(value: unknown): PublicServerProfile | null {
+  if (!isRecord(value) || !isRecord(value.profile)) return null;
+  const profile = value.profile;
+
+  const title =
+    typeof profile.title === "string" ? profile.title.trim() : "";
+  const description =
+    typeof profile.description === "string" ? profile.description.trim() : "";
+  const imagePublished =
+    typeof profile.imageUrl === "string" && profile.imageUrl.length > 0;
+  const userCount =
+    typeof profile.userCount === "number" &&
+    Number.isSafeInteger(profile.userCount) &&
+    profile.userCount >= 0
+      ? profile.userCount
+      : undefined;
+
+  if (!title && !description && !imagePublished && userCount === undefined) {
+    return null;
+  }
+
+  return {
+    title: title || undefined,
+    description: description || undefined,
+    imagePublished,
+    userCount,
+  };
+}
+
+function PublicServerProfileCard({
+  profile,
+}: {
+  profile: PublicServerProfile;
+}) {
+  return (
+    <section
+      aria-label="Información pública del servidor"
+      className="mb-7 rounded-2xl border border-white/15 bg-white/[0.07] p-4 text-left shadow-lg shadow-black/10 backdrop-blur"
+    >
+      <div className="flex items-center gap-3">
+        {profile.imagePublished ? (
+          <Image
+            alt=""
+            className="size-12 shrink-0 rounded-xl object-cover"
+            height={48}
+            src="/api/public/server-profile/image"
+            unoptimized
+            width={48}
+          />
+        ) : (
+          <div className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-indigo-400/15 text-indigo-200">
+            <Server aria-hidden="true" className="size-6" />
+          </div>
+        )}
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-indigo-200">
+            Servidor público
+          </p>
+          <h2 className="truncate text-base font-semibold text-white">
+            {profile.title ?? "Servidor JChat"}
+          </h2>
+        </div>
+        {profile.userCount !== undefined && (
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 text-right">
+            <Users aria-hidden="true" className="size-3.5 text-indigo-200" />
+            <p className="text-sm font-semibold text-white">
+              {new Intl.NumberFormat().format(profile.userCount)}
+            </p>
+          </div>
+        )}
+      </div>
+      {profile.userCount !== undefined && (
+        <p className="mt-1 text-right text-[10px] text-slate-400">
+          {profile.userCount === 1 ? "usuario registrado" : "usuarios registrados"}
+        </p>
+      )}
+      {profile.description && (
+        <p className="mt-3 line-clamp-2 text-xs leading-5 text-slate-300">
+          {profile.description}
+        </p>
+      )}
+    </section>
+  );
+}
 
 function isSetupStatus(value: unknown): value is SetupStatus {
   return (
@@ -84,7 +183,7 @@ function BrandMark({
         width={44}
       />
       <span
-        className={`text-xl font-bold tracking-tight ${inverted ? "text-white" : "text-slate-950"}`}
+        className={`text-xl font-bold tracking-tight ${inverted ? "text-white" : "text-slate-950 dark:text-[#e9edef]"}`}
       >
         jchat<span className="text-indigo-500">.</span>
       </span>
@@ -94,9 +193,12 @@ function BrandMark({
 
 export default function LoginPage() {
   const router = useRouter();
+  const transitionRouter = useTransitionRouter();
   const [loginMode, setLoginMode] = useState<"qr" | "password">("password");
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [setupError, setSetupError] = useState("");
+  const [publicServerProfile, setPublicServerProfile] =
+    useState<PublicServerProfile | null>(null);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -106,7 +208,7 @@ export default function LoginPage() {
     const url = new URL(window.location.href);
     if (url.searchParams.get("oauth") === "success") {
       sileo.success({ title: "Sesión iniciada con Google" });
-      router.replace("/");
+      transitionRouter.replace("/");
       return;
     }
 
@@ -115,7 +217,40 @@ export default function LoginPage() {
       sileo.error({ title: "No se pudo iniciar sesión con Google", description: error });
       router.replace("/login");
     }
-  }, [router]);
+  }, [router, transitionRouter]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadPublicServerProfile() {
+      try {
+        const response = await fetch("/api/public/server-profile", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!response.ok) return;
+
+        const result: unknown = await response.json();
+        if (active) {
+          setPublicServerProfile(getPublicServerProfile(result));
+        }
+      } catch (error) {
+        if (active) setPublicServerProfile(null);
+        if (
+          !(error instanceof TypeError) &&
+          !(error instanceof SyntaxError) &&
+          !(error instanceof Error && error.name === "TimeoutError")
+        ) {
+          throw error;
+        }
+      }
+    }
+
+    void loadPublicServerProfile();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -130,7 +265,7 @@ export default function LoginPage() {
           const session: unknown = await sessionResponse.json();
           if (!active) return;
           if (isAuthenticatedResponse(session)) {
-            router.replace("/");
+            transitionRouter.replace("/");
             return;
           }
         }
@@ -158,7 +293,7 @@ export default function LoginPage() {
 
         if (!active) return;
         if (result.registrationOpen) {
-          router.replace("/register");
+          transitionRouter.replace("/register");
           return;
         }
         setLoginMode(result.qrLoginEnabled ? "qr" : "password");
@@ -178,7 +313,7 @@ export default function LoginPage() {
     return () => {
       active = false;
     };
-  }, [router]);
+  }, [router, transitionRouter]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -228,7 +363,7 @@ export default function LoginPage() {
         title: result.message,
       });
       setPassword("");
-      router.replace("/");
+      transitionRouter.replace("/");
     } catch (error) {
       sileo.error({
         title: error instanceof Error ? error.message : String(error),
@@ -239,9 +374,10 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-[#f4f6fb] p-4 sm:p-8">
-      <div className="grid min-h-[min(760px,calc(100vh-4rem))] w-full max-w-6xl overflow-hidden rounded-[2rem] bg-white shadow-[0_32px_100px_-48px_rgba(27,39,76,0.35)] lg:grid-cols-[1.02fr_0.98fr]">
-        <aside className="relative hidden overflow-hidden bg-[#10152a] px-12 py-12 text-white lg:flex lg:flex-col lg:justify-between xl:px-16">
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#eef1f7] p-4 transition-colors sm:p-6 lg:p-8 dark:bg-[#0b141a]">
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_15%_20%,rgba(99,102,241,0.12),transparent_28%),radial-gradient(circle_at_85%_80%,rgba(14,165,233,0.10),transparent_24%)] dark:opacity-60" />
+      <div className="relative grid min-h-[min(720px,calc(100vh-3rem))] w-full max-w-6xl overflow-hidden rounded-[28px] border border-white/80 bg-white shadow-[0_30px_90px_-42px_rgba(15,23,42,0.45)] lg:grid-cols-[1.02fr_0.98fr] dark:border-[#26343b] dark:bg-[#111b21] dark:shadow-[0_30px_90px_-42px_rgba(0,0,0,0.8)]">
+        <aside className="relative hidden overflow-hidden bg-[#11162b] px-12 py-12 text-white lg:flex lg:flex-col lg:justify-between xl:px-16 dark:bg-[#0d171c]">
           <div className="pointer-events-none absolute -right-36 -top-32 size-[26rem] rounded-full border border-white/[0.07]" />
           <div className="pointer-events-none absolute -right-16 -top-12 size-[22rem] rounded-full border border-white/[0.07]" />
           <div className="pointer-events-none absolute -bottom-48 -left-36 size-[32rem] rounded-full bg-indigo-500/10 blur-3xl" />
@@ -265,34 +401,38 @@ export default function LoginPage() {
               tus propios términos.
             </p>
 
-            <div className="mt-12 max-w-sm rounded-2xl border border-white/10 bg-white/[0.07] p-5 shadow-2xl shadow-black/10 backdrop-blur">
-              <div className="flex items-center gap-3">
-                <div className="flex size-10 items-center justify-center rounded-full bg-gradient-to-br from-violet-300 to-indigo-500 text-sm font-bold text-white">
-                  M
+            {publicServerProfile ? (
+              <PublicServerProfileCard profile={publicServerProfile} />
+            ) : (
+              <div className="mt-12 max-w-sm rounded-2xl border border-white/10 bg-white/[0.07] p-5 shadow-2xl shadow-black/10 backdrop-blur">
+                <div className="flex items-center gap-3">
+                  <div className="flex size-10 items-center justify-center rounded-full bg-gradient-to-br from-violet-300 to-indigo-500 text-sm font-bold text-white">
+                    M
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-white">María</p>
+                    <p className="text-xs text-slate-400">en línea ahora</p>
+                  </div>
+                  <span className="ml-auto size-2 rounded-full bg-emerald-400" />
                 </div>
-                <div>
-                  <p className="text-sm font-semibold text-white">María</p>
-                  <p className="text-xs text-slate-400">en línea ahora</p>
+                <div className="mt-5 space-y-3">
+                  <div className="w-fit rounded-2xl rounded-tl-md bg-white/10 px-4 py-2.5 text-sm text-slate-200">
+                    ¿Nos vemos pronto? ✨
+                  </div>
+                  <div className="ml-auto w-fit rounded-2xl rounded-tr-md bg-indigo-500 px-4 py-2.5 text-sm text-white">
+                    ¡Claro que sí! 💜
+                  </div>
                 </div>
-                <span className="ml-auto size-2 rounded-full bg-emerald-400" />
+                <div className="mt-5 flex items-center gap-2 border-t border-white/10 pt-4">
+                  <span className="size-1.5 rounded-full bg-indigo-300" />
+                  <span className="size-1.5 rounded-full bg-indigo-300/70" />
+                  <span className="size-1.5 rounded-full bg-indigo-300/40" />
+                  <span className="ml-1 text-xs text-slate-400">
+                    Mensajes privados, siempre.
+                  </span>
+                </div>
               </div>
-              <div className="mt-5 space-y-3">
-                <div className="w-fit rounded-2xl rounded-tl-md bg-white/10 px-4 py-2.5 text-sm text-slate-200">
-                  ¿Nos vemos pronto? ✨
-                </div>
-                <div className="ml-auto w-fit rounded-2xl rounded-tr-md bg-indigo-500 px-4 py-2.5 text-sm text-white">
-                  ¡Claro que sí! 💜
-                </div>
-              </div>
-              <div className="mt-5 flex items-center gap-2 border-t border-white/10 pt-4">
-                <span className="size-1.5 rounded-full bg-indigo-300" />
-                <span className="size-1.5 rounded-full bg-indigo-300/70" />
-                <span className="size-1.5 rounded-full bg-indigo-300/40" />
-                <span className="ml-1 text-xs text-slate-400">
-                  Mensajes privados, siempre.
-                </span>
-              </div>
-            </div>
+            )}
           </div>
 
           <p className="relative z-10 text-xs text-slate-500">
@@ -300,37 +440,45 @@ export default function LoginPage() {
           </p>
         </aside>
 
-        <section className="flex items-center justify-center px-6 py-10 sm:px-12 lg:px-14 xl:px-20">
+        <section className="relative flex items-center justify-center px-6 py-10 sm:px-12 lg:px-14 xl:px-16">
+          <div className="absolute right-16 top-5 sm:right-16 sm:top-7">
+            <ThemeToggle />
+          </div>
           <div className="w-full max-w-md">
-            <div className="mb-10 lg:hidden">
+            <div className="mb-8 lg:hidden">
               <BrandMark compact />
             </div>
+            {publicServerProfile && (
+              <div className="lg:hidden">
+                <PublicServerProfileCard profile={publicServerProfile} />
+              </div>
+            )}
 
-            <div className="mb-9">
-              <p className="mb-3 text-sm font-semibold uppercase tracking-[0.16em] text-indigo-600">
+            <div className="mb-7">
+              <p className="mb-3 text-xs font-bold uppercase tracking-[0.18em] text-indigo-600 dark:text-[#53c7a3]">
                 Qué bueno verte
               </p>
-              <h2 className="text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+              <h2 className="text-3xl font-semibold tracking-tight text-slate-950 sm:text-[40px] dark:text-[#e9edef]">
                 {loginMode === "qr" ? "Vincula tu dispositivo" : "Inicia sesión"}
               </h2>
-              <p className="mt-3 text-[15px] leading-6 text-slate-500">
-                {loginMode === "qr"
-                  ? "Escanea el código con la app de JChat y aprueba el acceso."
-                  : "Ingresa tus datos para continuar en JChat."}
-              </p>
+              {loginMode === "password" && (
+                <p className="mt-3 text-[15px] leading-6 text-slate-500 dark:text-[#8696a0]">
+                  Ingresa tus datos para continuar en JChat.
+                </p>
+              )}
             </div>
 
             {!setupStatus ? (
               setupError ? (
                 <p
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300"
                   role="alert"
                 >
                   {setupError}
                 </p>
               ) : (
                 <div
-                  className="flex items-center justify-center gap-3 py-12 text-sm text-slate-500"
+                  className="flex items-center justify-center gap-3 py-12 text-sm text-slate-500 dark:text-[#8696a0]"
                   role="status"
                 >
                   <LoaderCircle aria-hidden="true" className="size-5 animate-spin" />
@@ -341,11 +489,11 @@ export default function LoginPage() {
               <QrLoginPanel />
             ) : (
               <>
-            <form className="space-y-5" onSubmit={handleSubmit}>
+            <form className="space-y-4" onSubmit={handleSubmit}>
               <div>
                 <label
                   htmlFor="email"
-                  className="mb-2 block text-sm font-medium text-slate-700"
+                  className="mb-2 block text-sm font-medium text-slate-700 dark:text-[#d1d7db]"
                 >
                   Correo electrónico
                 </label>
@@ -363,7 +511,7 @@ export default function LoginPage() {
                     value={email}
                     onChange={(event) => setEmail(event.target.value)}
                     placeholder="tu@correo.com"
-                    className="h-14 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-12 pr-4 text-[15px] text-slate-950 outline-none transition placeholder:text-slate-400 hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-4 focus:ring-indigo-100"
+                    className="h-13 w-full rounded-xl border border-slate-200 bg-slate-50/80 pl-12 pr-4 text-[15px] text-slate-950 outline-none transition placeholder:text-slate-400 hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-4 focus:ring-indigo-100 dark:border-[#374248] dark:bg-[#202c33] dark:text-[#e9edef] dark:placeholder:text-[#8696a0] dark:hover:border-[#46545d] dark:focus:border-[#00a884] dark:focus:bg-[#202c33] dark:focus:ring-[#00a884]/10"
                   />
                 </div>
               </div>
@@ -372,7 +520,7 @@ export default function LoginPage() {
                 <div className="mb-2 flex items-center justify-between">
                   <label
                     htmlFor="password"
-                    className="block text-sm font-medium text-slate-700"
+                    className="block text-sm font-medium text-slate-700 dark:text-[#d1d7db]"
                   >
                     Contraseña
                   </label>
@@ -389,14 +537,14 @@ export default function LoginPage() {
                     value={password}
                     onChange={(event) => setPassword(event.target.value)}
                     placeholder="Ingresa tu contraseña"
-                    className="h-14 w-full rounded-xl border border-slate-200 bg-slate-50/70 pl-12 pr-14 text-[15px] text-slate-950 outline-none transition placeholder:text-slate-400 hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-4 focus:ring-indigo-100"
+                    className="h-13 w-full rounded-xl border border-slate-200 bg-slate-50/80 pl-12 pr-14 text-[15px] text-slate-950 outline-none transition placeholder:text-slate-400 hover:border-slate-300 focus:border-indigo-400 focus:bg-white focus:ring-4 focus:ring-indigo-100 dark:border-[#374248] dark:bg-[#202c33] dark:text-[#e9edef] dark:placeholder:text-[#8696a0] dark:hover:border-[#46545d] dark:focus:border-[#00a884] dark:focus:bg-[#202c33] dark:focus:ring-[#00a884]/10"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((visible) => !visible)}
                     aria-label={showPassword ? "Ocultar contraseña" : "Mostrar contraseña"}
                     aria-pressed={showPassword}
-                    className="absolute inset-y-0 right-0 flex items-center px-4 text-slate-400 transition hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-5px] focus-visible:outline-indigo-500"
+                    className="absolute inset-y-0 right-0 flex items-center px-4 text-slate-400 transition hover:text-slate-700 focus-visible:outline-2 focus-visible:outline-offset-[-5px] focus-visible:outline-indigo-500 dark:text-[#8696a0] dark:hover:text-[#e9edef]"
                   >
                     {showPassword ? (
                       <EyeOff aria-hidden="true" className="size-5" />
@@ -410,7 +558,7 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="mt-2 flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-[15px] font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-70"
+                className="mt-1 flex h-13 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 text-[15px] font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-70 dark:bg-[#00a884] dark:text-[#062e25] dark:shadow-[#00a884]/10 dark:hover:bg-[#06cf9c] dark:focus-visible:outline-[#00a884]"
               >
                 {isSubmitting ? (
                   <>
@@ -428,26 +576,26 @@ export default function LoginPage() {
 
             {setupStatus.googleLoginEnabled !== false && (
               <>
-                <div className="my-8 flex items-center gap-4">
-                  <span className="h-px flex-1 bg-slate-200" />
-                  <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                <div className="my-6 flex items-center gap-4">
+                  <span className="h-px flex-1 bg-slate-200 dark:bg-[#26343b]" />
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400 dark:text-[#8696a0]">
                     O continúa con
                   </span>
-                  <span className="h-px flex-1 bg-slate-200" />
+                  <span className="h-px flex-1 bg-slate-200 dark:bg-[#26343b]" />
                 </div>
 
                 <GoogleLoginButton />
 
-                <p className="text-center text-xs leading-5 text-slate-400">
+                <p className="text-center text-xs leading-5 text-slate-400 dark:text-[#8696a0]">
                   Acceso seguro con tu cuenta de Google o tus credenciales de JChat.
                 </p>
               </>
             )}
-            <p className="mt-6 text-center text-sm text-slate-500">
+            <p className="mt-5 text-center text-sm text-slate-500 dark:text-[#8696a0]">
               ¿Aún no tienes cuenta?{" "}
               <Link
                 href="/register"
-                className="font-semibold text-indigo-600 transition hover:text-indigo-700"
+                className="font-semibold text-indigo-600 transition hover:text-indigo-700 dark:text-[#53c7a3] dark:hover:text-[#06cf9c]"
               >
                 Crear cuenta
               </Link>
@@ -457,7 +605,7 @@ export default function LoginPage() {
 
             {setupStatus?.qrLoginEnabled && (
               <button
-                className="mt-6 flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 transition hover:border-indigo-200 hover:bg-indigo-50/50 hover:text-indigo-700"
+                className="mt-5 flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 transition hover:border-indigo-200 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-[#374248] dark:bg-[#202c33] dark:text-[#d1d7db] dark:hover:border-[#46545d] dark:hover:bg-[#2a3942] dark:hover:text-[#53c7a3]"
                 onClick={() =>
                   setLoginMode((mode) => (mode === "qr" ? "password" : "qr"))
                 }
@@ -477,11 +625,11 @@ export default function LoginPage() {
               </button>
             )}
             {loginMode === "qr" && (
-              <p className="mt-5 text-center text-sm text-slate-500">
+              <p className="mt-5 text-center text-sm text-slate-500 dark:text-[#8696a0]">
                 ¿Aún no tienes cuenta?{" "}
                 <Link
                   href="/register"
-                  className="font-semibold text-indigo-600 transition hover:text-indigo-700"
+                  className="font-semibold text-indigo-600 transition hover:text-indigo-700 dark:text-[#53c7a3] dark:hover:text-[#06cf9c]"
                 >
                   Crear cuenta
                 </Link>

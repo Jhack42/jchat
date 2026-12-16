@@ -1,13 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
-import { LoaderCircle, RefreshCw, Smartphone } from "lucide-react";
+import { useTransitionRouter } from "next-view-transitions";
+import { LoaderCircle, RefreshCw } from "lucide-react";
 
 type QrChallenge = {
   challengeId: string;
   secret: string;
-  expiresAt: number;
 };
 
 type ApiResult = {
@@ -32,13 +31,12 @@ async function readResult(response: Response): Promise<ApiResult> {
 }
 
 export function QrLoginPanel() {
-  const router = useRouter();
+  const router = useTransitionRouter();
   const qrContainerRef = useRef<HTMLDivElement>(null);
   const [challenge, setChallenge] = useState<QrChallenge | null>(null);
   const [status, setStatus] = useState<"loading" | "pending" | "expired">("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
-  const [now, setNow] = useState<number | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -80,9 +78,7 @@ export function QrLoginPanel() {
         setChallenge({
           challengeId: result.challengeId,
           secret: result.secret,
-          expiresAt: result.expiresAt,
         });
-        setNow(Date.now());
         setStatus("pending");
       } catch (error) {
         if (!active) return;
@@ -96,12 +92,6 @@ export function QrLoginPanel() {
       active = false;
     };
   }, [generation]);
-
-  useEffect(() => {
-    if (!challenge || status !== "pending") return;
-    const interval = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(interval);
-  }, [challenge, status]);
 
   useEffect(() => {
     const currentChallenge = challenge;
@@ -224,24 +214,14 @@ export function QrLoginPanel() {
     };
   }, [challenge, router, status]);
 
-  const expiresIn = challenge && now !== null
-    ? Math.max(0, Math.ceil(challenge.expiresAt - now / 1000))
-    : 0;
-
   return (
     <div className="flex flex-col items-center text-center">
-      <div className="mb-5 flex size-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-        <Smartphone aria-hidden="true" className="size-6" />
-      </div>
-      <h3 className="text-xl font-semibold tracking-tight text-slate-950">
-        Inicia sesión con un código QR
-      </h3>
-      <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">
+      <p className="max-w-sm text-sm leading-6 text-slate-500 dark:text-[#aebac1]">
         Abre JChat en tu teléfono, entra en <strong>Dispositivos vinculados</strong>{" "}
         y escanea este código para aprobar el acceso.
       </p>
 
-      <div className="relative mt-6 flex size-[264px] items-center justify-center rounded-3xl border border-slate-200 bg-white p-3 shadow-sm">
+      <div className="relative mt-5 flex size-[264px] items-center justify-center rounded-3xl border border-slate-200 bg-white p-3 shadow-sm dark:border-[#374248]">
         <div aria-label="Código QR de inicio de sesión" ref={qrContainerRef} />
         {status === "loading" && (
           <div className="absolute inset-0 flex items-center justify-center rounded-3xl bg-white/90">
@@ -250,12 +230,6 @@ export function QrLoginPanel() {
         )}
       </div>
 
-      {status === "pending" && (
-        <p aria-live="polite" className="mt-4 text-sm text-slate-500">
-          Esperando aprobación desde la app
-          {expiresIn > 0 ? ` · ${expiresIn}s` : ""}
-        </p>
-      )}
       {errorMessage && (
         <p aria-live="polite" className="mt-4 max-w-sm text-sm text-rose-600">
           {errorMessage}

@@ -54,6 +54,31 @@ public class FederationServerProfileAdminResource {
         }
     }
 
+    @GET
+    @Path("/image")
+    @Produces("image/png")
+    @Blocking
+    public Response getImage(@Context HttpHeaders headers) {
+        Authorization authorization = authorize(headers);
+        if (authorization.error() != null) return authorization.error();
+        try {
+            Optional<byte[]> image = profiles.privateProfileImage();
+            if (image.isEmpty()) {
+                return Response.status(404)
+                        .header("Cache-Control", "no-store")
+                        .build();
+            }
+            return Response.ok(image.get())
+                    .type("image/png")
+                    .header("Cache-Control", "no-store")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Content-Disposition", "inline; filename=\"server-profile.png\"")
+                    .build();
+        } catch (FederationServerProfileImageStore.ImageException exception) {
+            return authSupport.error(exception.status(), exception.getMessage());
+        }
+    }
+
     @PUT
     @Consumes(MediaType.APPLICATION_JSON)
     @Blocking
