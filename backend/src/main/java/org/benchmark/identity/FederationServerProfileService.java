@@ -325,8 +325,7 @@ public class FederationServerProfileService {
 
     @Transactional
     public Optional<byte[]> publicProfileImage() {
-        @SuppressWarnings("unchecked")
-        List<Object[]> rows = entityManager.createNativeQuery("""
+        List<?> rows = entityManager.createNativeQuery("""
                 SELECT profile.publicar_imagen
                 FROM public.servidor_instancia local
                 LEFT JOIN public.perfil_servidor profile
@@ -336,7 +335,7 @@ public class FederationServerProfileService {
         if (rows.isEmpty()) {
             throw new ProfileException(503, "La identidad de este servidor no está configurada.");
         }
-        if (!Boolean.TRUE.equals(rows.get(0)[0])) return Optional.empty();
+        if (!Boolean.TRUE.equals(rows.get(0))) return Optional.empty();
         return imageStore.read();
     }
 
