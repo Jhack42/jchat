@@ -3,6 +3,8 @@ package com.example.jchat
 import android.app.Application
 import android.app.Activity
 import android.os.Bundle
+import coil3.ImageLoader
+import coil3.gif.AnimatedImageDecoder
 import com.example.jchat.data.local.SqlCipherChatStore
 
 class JChatApplication : Application() {
@@ -10,6 +12,11 @@ class JChatApplication : Application() {
 
     lateinit var localChatStore: SqlCipherChatStore
         private set
+    val gifImageLoader: ImageLoader by lazy {
+        ImageLoader.Builder(this)
+            .components { add(AnimatedImageDecoder.Factory()) }
+            .build()
+    }
 
     @Volatile
     var isForeground: Boolean = false

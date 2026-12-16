@@ -6,10 +6,17 @@ import androidx.lifecycle.viewModelScope
 import android.util.Log
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.local.LocalMessage
+import com.example.jchat.data.local.StoredImageAttachment
 import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.StoredDeviceKey
 import com.example.jchat.data.local.StoredProfileAvatarMetadata
+import com.example.jchat.data.local.LocalSticker
+import com.example.jchat.data.local.LocalGif
+import com.example.jchat.data.local.StickerImage
+import com.example.jchat.data.local.GifImage
+import com.example.jchat.data.local.StoredMessageSticker
+import com.example.jchat.data.local.StoredMessageGif
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
@@ -24,6 +31,9 @@ import com.example.jchat.data.realtime.ProfileAvatarPolicy
 import com.example.jchat.data.realtime.ProfileAvatarProtocol
 import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.data.media.PrivateMediaFileManager
+import com.example.jchat.data.media.GifImageProcessor
+import com.example.jchat.data.media.StickerImageProcessor
 import com.example.jchat.data.push.ChatNotificationPublisher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,10 +48,12 @@ import java.util.UUID
 import java.util.Base64
 import java.time.Instant
 import org.json.JSONObject
+import java.io.IOException
 
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
     private var localProfilePhotoStore: LocalProfilePhotoStore? = null
+    private var mediaFileManager: PrivateMediaFileManager? = null
     private var activeAccountId: String? = null
     private val _darkTheme = MutableStateFlow<Boolean?>(true)
     val darkTheme: StateFlow<Boolean?> = _darkTheme.asStateFlow()
@@ -53,6 +65,14 @@ class AppViewModel : ViewModel() {
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
     private val _messageSendError = MutableStateFlow<String?>(null)
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
+    private val _localStickers = MutableStateFlow<List<LocalSticker>>(emptyList())
+    val localStickers: StateFlow<List<LocalSticker>> = _localStickers.asStateFlow()
+    private val _stickerLibraryError = MutableStateFlow<String?>(null)
+    val stickerLibraryError: StateFlow<String?> = _stickerLibraryError.asStateFlow()
+    private val _localGifs = MutableStateFlow<List<LocalGif>>(emptyList())
+    val localGifs: StateFlow<List<LocalGif>> = _localGifs.asStateFlow()
+    private val _gifLibraryError = MutableStateFlow<String?>(null)
+    val gifLibraryError: StateFlow<String?> = _gifLibraryError.asStateFlow()
     private val _conversationSettingsError = MutableStateFlow<String?>(null)
     val conversationSettingsError: StateFlow<String?> = _conversationSettingsError.asStateFlow()
     private val _profilePhotoRevision = MutableStateFlow(0)
@@ -67,6 +87,8 @@ class AppViewModel : ViewModel() {
     private var localDeviceId: String? = null
     private var localIdentityRef: String? = null
     private var activeConversationId: String? = null
+    private var activeStickerConversationId: String? = null
+    private var activeGifConversationId: String? = null
     private var messagesRevision = 0L
     private val _realtimeMessagePolicy = MutableStateFlow<RealtimeMessagePolicy?>(null)
     val realtimeMessagePolicy: StateFlow<RealtimeMessagePolicy?> =
@@ -75,10 +97,19 @@ class AppViewModel : ViewModel() {
     fun attachLocalStore(
         store: SqlCipherChatStore,
         accountId: String?,
-        profilePhotoStore: LocalProfilePhotoStore
+        profilePhotoStore: LocalProfilePhotoStore,
+        mediaFiles: PrivateMediaFileManager
     ) {
         localProfilePhotoStore = profilePhotoStore
+        mediaFileManager = mediaFiles
         if (chatStore === store && activeAccountId == accountId) return
+        if (activeAccountId != accountId) {
+            _messages.value = emptyList()
+            _localStickers.value = emptyList()
+            _localGifs.value = emptyList()
+            activeStickerConversationId = null
+            activeGifConversationId = null
+        }
         chatStore = store
         activeAccountId = accountId
         refreshConversations()
@@ -88,6 +119,10 @@ class AppViewModel : ViewModel() {
         if (activeAccountId == accountId) return
         activeAccountId = accountId
         _messages.value = emptyList()
+        _localStickers.value = emptyList()
+        _localGifs.value = emptyList()
+        activeStickerConversationId = null
+        activeGifConversationId = null
         refreshConversations()
     }
 
@@ -214,7 +249,431 @@ class AppViewModel : ViewModel() {
             chatStore?.imageAttachment(messageId)
         }
 
-    private fun sendPayload(conversationId: String, displayText: String, payload: ByteArray) {
+    suspend fun loadImageStorageItems(conversationId: String): List<StoredImageAttachment> {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        return withContext(Dispatchers.IO) {
+            store.imageAttachments(conversationId, accountId)
+        }
+    }
+
+    fun loadStickers(conversationId: String) {
+        val accountId = activeAccountId ?: return
+        activeStickerConversationId = conversationId
+        _localStickers.value = emptyList()
+        _stickerLibraryError.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val stickers = requireNotNull(chatStore)
+                    .stickersForConversation(conversationId, accountId)
+                if (
+                    activeAccountId == accountId &&
+                    activeStickerConversationId == conversationId
+                ) {
+                    _localStickers.value = stickers
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar la biblioteca local de stickers.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeStickerConversationId == conversationId
+                ) {
+                    _stickerLibraryError.value =
+                        exception.message ?: "No se pudieron cargar los stickers."
+                }
+            }
+        }
+    }
+
+    fun saveSticker(conversationId: String, image: StickerImage) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            var filePath: String? = null
+            var packServerOrigin: String? = null
+            if (
+                activeAccountId == accountId &&
+                activeStickerConversationId == conversationId
+            ) {
+                _stickerLibraryError.value = null
+            }
+            try {
+                val store = requireNotNull(chatStore)
+                val fileManager = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de stickers no está disponible."
+                }
+                val pack = store.getOrCreateDefaultStickerPack(conversationId, accountId)
+                packServerOrigin = pack.serverOrigin
+                val stickerId = UUID.randomUUID().toString()
+                filePath = fileManager.savePackSticker(
+                    pack.serverOrigin,
+                    accountId,
+                    pack.id,
+                    stickerId,
+                    image.bytes
+                )
+                val sticker = store.saveStickerAsset(
+                    conversationId = conversationId,
+                    localAccountId = accountId,
+                    packId = pack.id,
+                    stickerId = stickerId,
+                    filePath = filePath,
+                    image = image
+                )
+                if (
+                    activeAccountId == accountId &&
+                    activeStickerConversationId == conversationId
+                ) {
+                    _localStickers.update { current ->
+                        listOf(sticker) + current.filterNot { it.id == sticker.id }
+                    }
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                if (filePath != null && packServerOrigin != null) {
+                    try {
+                        requireNotNull(mediaFileManager).deleteSticker(
+                            packServerOrigin,
+                            accountId,
+                            filePath
+                        )
+                    } catch (cleanupException: Exception) {
+                        Log.e(TAG, "No se pudo limpiar un archivo de sticker incompleto.", cleanupException)
+                    }
+                }
+                Log.w(TAG, "No se pudo guardar el sticker local.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeStickerConversationId == conversationId
+                ) {
+                    _stickerLibraryError.value =
+                        exception.message ?: "No se pudo guardar el sticker."
+                }
+            }
+        }
+    }
+
+    fun sendSticker(conversationId: String, stickerId: String) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val store = requireNotNull(chatStore)
+                val sticker = store.stickerForConversation(
+                    conversationId,
+                    accountId,
+                    stickerId
+                ) ?: error("El sticker ya no está disponible en esta cuenta.")
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de stickers no está disponible."
+                }.readSticker(sticker.serverOrigin, accountId, sticker.filePath)
+                require(ChatMessagePayload.sha256(bytes) == sticker.sha256) {
+                    "El archivo local del sticker no coincide con su hash."
+                }
+                val payload = ChatMessagePayload.encodeSticker(
+                    bytes,
+                    sticker.format,
+                    sticker.width,
+                    sticker.height
+                )
+                if (activeAccountId != accountId) return@launch
+                sendPayload(
+                    conversationId = conversationId,
+                    displayText = ChatMessagePayload.STICKER_PLACEHOLDER,
+                    payload = payload,
+                    storedPayload = ChatMessagePayload.stickerReference(sticker.id),
+                    sticker = sticker
+                )
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo preparar el sticker para enviar.", exception)
+                if (activeAccountId == accountId && activeConversationId == conversationId) {
+                    _messageSendError.value =
+                        exception.message ?: "No se pudo preparar el sticker para enviar."
+                }
+            }
+        }
+    }
+
+    fun loadGifs(conversationId: String) {
+        val accountId = activeAccountId ?: return
+        activeGifConversationId = conversationId
+        _localGifs.value = emptyList()
+        _gifLibraryError.value = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val gifs = requireNotNull(chatStore)
+                    .gifsForConversation(conversationId, accountId)
+                if (
+                    activeAccountId == accountId &&
+                    activeGifConversationId == conversationId
+                ) {
+                    _localGifs.value = gifs
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar la biblioteca local de GIFs.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeGifConversationId == conversationId
+                ) {
+                    _gifLibraryError.value =
+                        exception.message ?: "No se pudieron cargar los GIFs."
+                }
+            }
+        }
+    }
+
+    fun saveGif(conversationId: String, image: GifImage) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            var filePath: String? = null
+            var serverOrigin: String? = null
+            if (
+                activeAccountId == accountId &&
+                activeGifConversationId == conversationId
+            ) {
+                _gifLibraryError.value = null
+            }
+            try {
+                val store = requireNotNull(chatStore)
+                val fileManager = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de GIFs no está disponible."
+                }
+                val resolvedServerOrigin =
+                    store.conversationServerOrigin(conversationId, accountId)
+                serverOrigin = resolvedServerOrigin
+                val gifId = UUID.randomUUID().toString()
+                val resolvedFilePath = fileManager.saveGif(
+                    resolvedServerOrigin,
+                    accountId,
+                    gifId,
+                    image.bytes
+                )
+                filePath = resolvedFilePath
+                val gif = store.saveGifAsset(
+                    conversationId,
+                    accountId,
+                    gifId,
+                    resolvedFilePath,
+                    image
+                )
+                if (
+                    activeAccountId == accountId &&
+                    activeGifConversationId == conversationId
+                ) {
+                    _localGifs.update { current ->
+                        listOf(gif) + current.filterNot { it.id == gif.id }
+                    }
+                }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                val cleanupPath = filePath
+                val cleanupServerOrigin = serverOrigin
+                if (cleanupPath != null && cleanupServerOrigin != null) {
+                    try {
+                        requireNotNull(mediaFileManager).deleteGif(
+                            cleanupServerOrigin,
+                            accountId,
+                            cleanupPath
+                        )
+                    } catch (cleanupException: Exception) {
+                        Log.e(TAG, "No se pudo limpiar un archivo GIF incompleto.", cleanupException)
+                    }
+                }
+                Log.w(TAG, "No se pudo guardar el GIF local.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeGifConversationId == conversationId
+                ) {
+                    _gifLibraryError.value =
+                        exception.message ?: "No se pudo guardar el GIF."
+                }
+            }
+        }
+    }
+
+    fun sendGif(conversationId: String, gifId: String) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val store = requireNotNull(chatStore)
+                val gif = store.gifForConversation(conversationId, accountId, gifId)
+                    ?: error("El GIF ya no está disponible en esta cuenta.")
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de GIFs no está disponible."
+                }.readGif(gif.serverOrigin, accountId, gif.filePath)
+                require(bytes.size.toLong() == gif.sizeBytes) {
+                    "El tamaño del archivo local del GIF no coincide."
+                }
+                require(ChatMessagePayload.sha256(bytes) == gif.sha256) {
+                    "El archivo local del GIF no coincide con su hash."
+                }
+                val payload = ChatMessagePayload.encodeGif(bytes)
+                if (activeAccountId != accountId) return@launch
+                sendPayload(
+                    conversationId = conversationId,
+                    displayText = ChatMessagePayload.GIF_PLACEHOLDER,
+                    payload = payload,
+                    storedPayload = ChatMessagePayload.gifReference(gif.id),
+                    gif = gif
+                )
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo preparar el GIF para enviar.", exception)
+                if (activeAccountId == accountId && activeConversationId == conversationId) {
+                    _messageSendError.value =
+                        exception.message ?: "No se pudo preparar el GIF para enviar."
+                }
+            }
+        }
+    }
+
+    suspend fun loadGifAsset(conversationId: String, gifId: String): ByteArray? {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        return withContext(Dispatchers.IO) {
+            try {
+                val gif = store.gifForConversation(conversationId, accountId, gifId)
+                    ?: return@withContext null
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de GIFs no está disponible."
+                }.readGif(gif.serverOrigin, accountId, gif.filePath)
+                require(bytes.size.toLong() == gif.sizeBytes) {
+                    "El tamaño del GIF local no coincide."
+                }
+                require(ChatMessagePayload.sha256(bytes) == gif.sha256) {
+                    "El archivo GIF local no coincide con su hash."
+                }
+                bytes
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar un GIF de la biblioteca.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeGifConversationId == conversationId
+                ) {
+                    _gifLibraryError.value = exception.message ?: "No se pudo cargar el GIF."
+                }
+                null
+            }
+        }
+    }
+
+    suspend fun loadGifAttachment(messageId: String): ByteArray? {
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        return withContext(Dispatchers.IO) {
+            try {
+                val attachment = requireNotNull(chatStore).messageGif(messageId, accountId)
+                    ?: return@withContext null
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de GIFs no está disponible."
+                }.readGif(attachment.serverOrigin, accountId, attachment.filePath)
+                require(bytes.size.toLong() == attachment.sizeBytes) {
+                    "El tamaño del archivo GIF local no coincide."
+                }
+                require(ChatMessagePayload.sha256(bytes) == attachment.sha256) {
+                    "El hash del archivo GIF local no coincide."
+                }
+                ChatMessagePayload.gifDimensions(bytes)
+                bytes
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar un GIF de la conversación.", exception)
+                null
+            }
+        }
+    }
+
+    suspend fun loadStickerAsset(conversationId: String, stickerId: String): ByteArray? {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        return withContext(Dispatchers.IO) {
+            try {
+                val sticker = store.stickerForConversation(conversationId, accountId, stickerId)
+                    ?: return@withContext null
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de stickers no está disponible."
+                }.readSticker(sticker.serverOrigin, accountId, sticker.filePath)
+                require(ChatMessagePayload.sha256(bytes) == sticker.sha256) {
+                    "El archivo local del sticker no coincide con su hash."
+                }
+                bytes
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar un sticker de la biblioteca.", exception)
+                if (
+                    activeAccountId == accountId &&
+                    activeStickerConversationId == conversationId
+                ) {
+                    _stickerLibraryError.value =
+                        exception.message ?: "No se pudo cargar el sticker."
+                }
+                null
+            }
+        }
+    }
+
+    suspend fun loadStickerAttachment(messageId: String): ByteArray? {
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        return withContext(Dispatchers.IO) {
+            try {
+                val attachment = requireNotNull(chatStore).messageSticker(messageId, accountId)
+                    ?: return@withContext null
+                val bytes = requireNotNull(mediaFileManager) {
+                    "El almacenamiento local de stickers no está disponible."
+                }.readSticker(
+                    attachment.serverOrigin,
+                    accountId,
+                    attachment.filePath
+                )
+                require(bytes.size.toLong() == attachment.sizeBytes) {
+                    "El tamaño del archivo local del sticker no coincide."
+                }
+                require(ChatMessagePayload.sha256(bytes) == attachment.sha256) {
+                    "El hash del archivo local del sticker no coincide."
+                }
+                bytes
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo cargar un sticker de la conversación.", exception)
+                null
+            }
+        }
+    }
+
+    suspend fun deleteImageMessages(conversationId: String, messageIds: List<String>) {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        messagesJob?.cancel()
+        messagesRevision += 1
+        val refreshed = withContext(Dispatchers.IO) {
+            store.deleteImageMessages(conversationId, messageIds, accountId)
+            store.messages(conversationId, accountId) to store.conversations(accountId)
+        }
+        if (activeAccountId == accountId) {
+            if (activeConversationId == conversationId) _messages.value = refreshed.first
+            _conversations.value = refreshed.second
+        }
+    }
+
+    private fun sendPayload(
+        conversationId: String,
+        displayText: String,
+        payload: ByteArray,
+        storedPayload: ByteArray = payload,
+        sticker: LocalSticker? = null,
+        gif: LocalGif? = null
+    ) {
         val accountId = activeAccountId ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -233,6 +692,33 @@ class AppViewModel : ViewModel() {
                 val messageId = UUID.randomUUID().toString()
                 val senderSequence = store.nextMessageSequence(conversationId, senderDeviceId)
                 pendingMessageId = messageId
+                val stickerAttachment = sticker?.let {
+                    StoredMessageSticker(
+                        messageId = messageId,
+                        serverOrigin = it.serverOrigin,
+                        localAccountId = it.localAccountId,
+                        filePath = it.filePath,
+                        format = it.format,
+                        width = it.width,
+                        height = it.height,
+                        sha256 = it.sha256,
+                        sizeBytes = it.sizeBytes,
+                        stickerId = it.id
+                    )
+                }
+                val gifAttachment = gif?.let {
+                    StoredMessageGif(
+                        messageId = messageId,
+                        serverOrigin = it.serverOrigin,
+                        localAccountId = it.localAccountId,
+                        filePath = it.filePath,
+                        width = it.width,
+                        height = it.height,
+                        sha256 = it.sha256,
+                        sizeBytes = it.sizeBytes,
+                        gifId = it.id
+                    )
+                }
                 val initialDiagnostic = buildMessageDiagnostic(
                     messageId = messageId,
                     state = "QUEUED",
@@ -247,12 +733,15 @@ class AppViewModel : ViewModel() {
                     senderDeviceId = senderDeviceId,
                     createdAt = createdAt,
                     plaintext = displayText,
-                    encryptedEnvelope = payload,
+                    encryptedEnvelope = storedPayload,
                     deliveryState = "PENDING",
                     isMine = true,
                     deliveryDiagnostic = initialDiagnostic,
                     clientCreatedAt = createdAt,
-                    senderSequence = senderSequence
+                    senderSequence = senderSequence,
+                    pendingEnvelope = storedPayload,
+                    stickerAttachment = stickerAttachment,
+                    gifAttachment = gifAttachment
                 )
                 if (!inserted) {
                     Log.w(TAG, "MESSAGE_DUPLICATE_LOCAL message_id=$messageId")
@@ -610,22 +1099,164 @@ class AppViewModel : ViewModel() {
                     } catch (_: Exception) {
                         return@launch
                     }
-                    val plaintext = ChatMessagePayload.displayText(payload)
-                    store.saveMessage(
-                        messageId = event.messageId,
-                        conversationId = conversation.id,
-                        senderIdentityRef = event.senderIdentityId,
-                        senderDeviceId = event.senderDeviceId,
-                        createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
-                        plaintext = plaintext,
-                        encryptedEnvelope = payload,
-                        deliveryState = "DELIVERED",
-                        isMine = false,
-                        clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
-                        senderSequence = event.senderSequence,
-                        acceptedAt = event.acceptedAt,
-                        deliveredAt = System.currentTimeMillis()
-                    )
+                    val sticker = try {
+                        ChatMessagePayload.decodeSticker(payload)
+                    } catch (exception: IllegalArgumentException) {
+                        Log.w(TAG, "Se rechazó un sticker Realtime no válido.", exception)
+                        return@launch
+                    }
+                    val gif = try {
+                        ChatMessagePayload.decodeGif(payload)?.also {
+                            GifImageProcessor.validateGifBytes(it.bytes, it.width, it.height)
+                        }
+                    } catch (exception: IOException) {
+                        Log.w(
+                            TAG,
+                            "Se rechazó un GIF Realtime que Android no pudo decodificar.",
+                            exception
+                        )
+                        return@launch
+                    } catch (exception: IllegalArgumentException) {
+                        Log.w(TAG, "Se rechazó un GIF Realtime no válido.", exception)
+                        return@launch
+                    }
+                    if (ChatMessagePayload.isSticker(payload) && sticker == null) {
+                        Log.w(TAG, "Se rechazó un sticker Realtime incompleto.")
+                        return@launch
+                    }
+                    if (ChatMessagePayload.isGif(payload) && gif == null) {
+                        Log.w(TAG, "Se rechazó un GIF Realtime incompleto.")
+                        return@launch
+                    }
+                    if (ChatMessagePayload.isStickerReference(payload)) {
+                        Log.w(TAG, "Se rechazó una referencia local de sticker recibida por Realtime.")
+                        return@launch
+                    }
+                    if (ChatMessagePayload.isGifReference(payload)) {
+                        Log.w(TAG, "Se rechazó una referencia local de GIF recibida por Realtime.")
+                        return@launch
+                    }
+                    if (sticker == null && gif == null) {
+                        store.saveMessage(
+                            messageId = event.messageId,
+                            conversationId = conversation.id,
+                            senderIdentityRef = event.senderIdentityId,
+                            senderDeviceId = event.senderDeviceId,
+                            createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                            plaintext = ChatMessagePayload.displayText(payload),
+                            encryptedEnvelope = payload,
+                            deliveryState = "DELIVERED",
+                            isMine = false,
+                            clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                            senderSequence = event.senderSequence,
+                            acceptedAt = event.acceptedAt,
+                            deliveredAt = System.currentTimeMillis()
+                        )
+                    } else if (sticker != null) {
+                        StickerImageProcessor.validateReceivedSticker(sticker)
+                        val fileManager = requireNotNull(mediaFileManager) {
+                            "El almacenamiento local de stickers no está disponible."
+                        }
+                        val serverOrigin = store.conversationServerOrigin(
+                            conversation.id,
+                            accountId
+                        )
+                        val filePath = fileManager.saveReceivedSticker(
+                            serverOrigin,
+                            accountId,
+                            sticker.format,
+                            sticker.bytes
+                        )
+                        var keepFile = false
+                        try {
+                            val stored = store.saveMessage(
+                                messageId = event.messageId,
+                                conversationId = conversation.id,
+                                senderIdentityRef = event.senderIdentityId,
+                                senderDeviceId = event.senderDeviceId,
+                                createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                                plaintext = ChatMessagePayload.STICKER_PLACEHOLDER,
+                                encryptedEnvelope = ChatMessagePayload.stickerReference(
+                                    UUID.randomUUID().toString()
+                                ),
+                                deliveryState = "DELIVERED",
+                                isMine = false,
+                                clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                                senderSequence = event.senderSequence,
+                                acceptedAt = event.acceptedAt,
+                                deliveredAt = System.currentTimeMillis(),
+                                stickerAttachment = StoredMessageSticker(
+                                    messageId = event.messageId,
+                                    serverOrigin = serverOrigin,
+                                    localAccountId = accountId,
+                                    filePath = filePath,
+                                    format = sticker.format,
+                                    width = sticker.width,
+                                    height = sticker.height,
+                                    sha256 = sticker.sha256,
+                                    sizeBytes = sticker.bytes.size.toLong()
+                                )
+                            )
+                            keepFile = stored
+                        } finally {
+                            if (!keepFile) {
+                                fileManager.deleteSticker(
+                                    serverOrigin,
+                                    accountId,
+                                    filePath
+                                )
+                            }
+                        }
+                    } else {
+                        val receivedGif = requireNotNull(gif)
+                        val fileManager = requireNotNull(mediaFileManager) {
+                            "El almacenamiento local de GIFs no está disponible."
+                        }
+                        val serverOrigin = store.conversationServerOrigin(
+                            conversation.id,
+                            accountId
+                        )
+                        val filePath = fileManager.saveReceivedGif(
+                            serverOrigin,
+                            accountId,
+                            receivedGif.bytes
+                        )
+                        var keepFile = false
+                        try {
+                            val stored = store.saveMessage(
+                                messageId = event.messageId,
+                                conversationId = conversation.id,
+                                senderIdentityRef = event.senderIdentityId,
+                                senderDeviceId = event.senderDeviceId,
+                                createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                                plaintext = ChatMessagePayload.GIF_PLACEHOLDER,
+                                encryptedEnvelope = ChatMessagePayload.gifReference(
+                                    UUID.randomUUID().toString()
+                                ),
+                                deliveryState = "DELIVERED",
+                                isMine = false,
+                                clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
+                                senderSequence = event.senderSequence,
+                                acceptedAt = event.acceptedAt,
+                                deliveredAt = System.currentTimeMillis(),
+                                gifAttachment = StoredMessageGif(
+                                    messageId = event.messageId,
+                                    serverOrigin = serverOrigin,
+                                    localAccountId = accountId,
+                                    filePath = filePath,
+                                    width = receivedGif.width,
+                                    height = receivedGif.height,
+                                    sha256 = receivedGif.sha256,
+                                    sizeBytes = receivedGif.bytes.size.toLong()
+                                )
+                            )
+                            keepFile = stored
+                        } finally {
+                            if (!keepFile) {
+                                fileManager.deleteGif(serverOrigin, accountId, filePath)
+                            }
+                        }
+                    }
                     realtimeClient?.acknowledge(
                         event.messageId,
                         event.senderIdentityId,
@@ -746,13 +1377,84 @@ class AppViewModel : ViewModel() {
                         ?: return@forEach
                     val route = ensureRealtimeRoute(store, conversation, accountId)
                         ?: return@forEach
+                    val payload = try {
+                        when {
+                            ChatMessagePayload.isStickerReference(packet.encryptedEnvelope) -> {
+                                val attachment = store.messageSticker(packet.messageId, accountId)
+                                    ?: error("No existe el archivo local del sticker pendiente.")
+                                require(
+                                    attachment.serverOrigin.trimEnd('/') ==
+                                        packet.routeServerOrigin.trimEnd('/') &&
+                                        attachment.localAccountId == accountId
+                                ) { "El sticker pendiente pertenece a otra cuenta o servidor." }
+                                val bytes = requireNotNull(mediaFileManager) {
+                                    "El almacenamiento local de stickers no está disponible."
+                                }.readSticker(
+                                    attachment.serverOrigin,
+                                    accountId,
+                                    attachment.filePath
+                                )
+                                require(ChatMessagePayload.sha256(bytes) == attachment.sha256) {
+                                    "El hash del sticker pendiente no coincide."
+                                }
+                                ChatMessagePayload.encodeSticker(
+                                    bytes,
+                                    attachment.format,
+                                    attachment.width,
+                                    attachment.height
+                                )
+                            }
+                            ChatMessagePayload.isGifReference(packet.encryptedEnvelope) -> {
+                                val attachment = store.messageGif(packet.messageId, accountId)
+                                    ?: error("No existe el archivo GIF local pendiente.")
+                                require(
+                                    attachment.serverOrigin.trimEnd('/') ==
+                                        packet.routeServerOrigin.trimEnd('/') &&
+                                        attachment.localAccountId == accountId
+                                ) { "El GIF pendiente pertenece a otra cuenta o servidor." }
+                                val bytes = requireNotNull(mediaFileManager) {
+                                    "El almacenamiento local de GIFs no está disponible."
+                                }.readGif(
+                                    attachment.serverOrigin,
+                                    accountId,
+                                    attachment.filePath
+                                )
+                                require(bytes.size.toLong() == attachment.sizeBytes) {
+                                    "El tamaño del GIF pendiente no coincide."
+                                }
+                                require(ChatMessagePayload.sha256(bytes) == attachment.sha256) {
+                                    "El hash del GIF pendiente no coincide."
+                                }
+                                ChatMessagePayload.encodeGif(bytes)
+                            }
+                            else -> packet.encryptedEnvelope
+                        }
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (exception: Exception) {
+                        Log.e(
+                            TAG,
+                            "No se pudo reconstruir el adjunto multimedia pendiente " +
+                                "message_id=${packet.messageId}",
+                            exception
+                        )
+                        _messageSendError.value =
+                            exception.message
+                                ?: "No se pudo reconstruir el adjunto multimedia pendiente."
+                        store.updateDeliveryState(
+                            packet.messageId,
+                            "PENDING",
+                            "El archivo multimedia local no está disponible; el mensaje queda pendiente."
+                        )
+                        return@forEach
+                    }
                     val result = client.sendAndAwaitAcknowledgment(
                         packet.messageId,
                         conversation.id,
                         route.identityId,
                         route.deviceId,
                         Base64.getUrlEncoder().withoutPadding()
-                            .encodeToString(packet.encryptedEnvelope),
+                            .encodeToString(payload),
                         packet.createdAt,
                         packet.senderSequence ?: 0L
                     )

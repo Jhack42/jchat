@@ -1,0 +1,311 @@
+package com.example.jchat.features.conversation
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.jchat.core.navigation.AppViewModel
+import com.example.jchat.core.ui.EmptyState
+import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.data.local.ChatMessagePayload
+import com.example.jchat.data.local.LocalMessage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private val mediaFilters = listOf(
+    "Fotos" to "image",
+    "Videos" to "videocam",
+    "Documentos" to "description",
+    "Enlaces" to "link"
+)
+
+@Composable
+fun ConversationMediaScreen(
+    id: String,
+    viewModel: AppViewModel,
+    onBack: () -> Unit
+) {
+    val messages by viewModel.messages.collectAsState()
+    var selectedFilter by remember(id) { mutableStateOf("Fotos") }
+    val photos = messages
+        .filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
+        .sortedByDescending { it.createdAt }
+    val links = remember(messages) { conversationMessageLinks(messages) }
+    val now = remember(messages) { System.currentTimeMillis() }
+
+    LaunchedEffect(id) {
+        viewModel.loadMessages(id)
+    }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            androidx.compose.material3.IconButton(onClick = onBack) {
+                MaterialSymbol("arrow_back", color = MaterialTheme.colorScheme.primary)
+            }
+            Text(
+                "Todos los archivos",
+                style = MaterialTheme.typography.titleLarge
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(
+                horizontal = 12.dp,
+                vertical = 4.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            mediaFilters.forEach { (label, icon) ->
+                FilterChip(
+                    selected = selectedFilter == label,
+                    onClick = { selectedFilter = label },
+                    label = { Text(label) },
+                    leadingIcon = { MaterialSymbol(icon, size = 18.sp) }
+                )
+            }
+        }
+        when (selectedFilter) {
+            "Fotos" -> {
+                if (photos.isEmpty()) {
+                    EmptyState(
+                        "Aún no hay fotos",
+                        "Las imágenes compartidas en este chat aparecerán aquí."
+                    )
+                } else {
+                    val sections = remember(photos, now) {
+                        photos.groupBy { mediaSection(it.createdAt, now) }
+                    }
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        sections.forEach { (section, sectionPhotos) ->
+                            item(
+                                key = "section-$section",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                Text(
+                                    section,
+                                    Modifier.fillMaxWidth().padding(
+                                        start = 14.dp,
+                                        top = 14.dp,
+                                        bottom = 8.dp
+                                    ),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            items(sectionPhotos, key = { it.id }) { message ->
+                                ConversationMediaThumbnail(
+                                    message = message,
+                                    viewModel = viewModel,
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            "Enlaces" -> {
+                if (links.isEmpty()) {
+                    EmptyState(
+                        "Aún no hay enlaces",
+                        "Los enlaces compartidos en este chat aparecerán aquí."
+                    )
+                } else {
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+                    ) {
+                        items(links) { link ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                MaterialSymbol(
+                                    "link",
+                                    Modifier.padding(end = 14.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    link,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            "Videos" -> EmptyState(
+                "Aún no hay videos",
+                "El envío y la recepción de videos todavía no están disponibles."
+            )
+            else -> EmptyState(
+                "Aún no hay documentos",
+                "El envío y la recepción de documentos todavía no están disponibles."
+            )
+        }
+    }
+}
+
+@Composable
+fun ConversationMediaPreview(
+    messages: List<LocalMessage>,
+    viewModel: AppViewModel,
+    onOpenMedia: () -> Unit
+) {
+    val photos = remember(messages) {
+        messages.filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
+            .sortedByDescending { it.createdAt }
+    }
+    val previewPhotos = photos.take(4)
+    val links = remember(messages) { conversationMessageLinks(messages) }
+    val itemCount = photos.size + links.size
+
+    Column {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(onClick = onOpenMedia)
+                .padding(top = 20.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                Modifier.weight(1f)
+            ) {
+                Text(
+                    "Archivos multimedia, enlaces y documentos",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2
+                )
+                Text(
+                    "$itemCount elementos",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            MaterialSymbol("chevron_right", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (previewPhotos.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                previewPhotos.forEach { message ->
+                    ConversationMediaThumbnail(
+                        message = message,
+                        viewModel = viewModel,
+                        modifier = Modifier.size(width = 112.dp, height = 100.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                }
+            }
+        } else {
+            Text(
+                "Ver fotos, videos, enlaces y documentos compartidos",
+                Modifier.padding(bottom = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+fun ConversationMediaThumbnail(
+    message: LocalMessage,
+    viewModel: AppViewModel,
+    modifier: Modifier = Modifier
+) {
+    val bitmap by produceState<ImageBitmap?>(null, message.id) {
+        val bytes = viewModel.loadImageAttachment(message.id)
+        value = withContext(Dispatchers.IO) {
+            bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
+        }
+    }
+    Box(
+        modifier.clip(RoundedCornerShape(4.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bitmap == null) {
+            MaterialSymbol(
+                "image",
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            Image(
+                bitmap = bitmap!!,
+                contentDescription = "Imagen compartida",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+fun conversationMessageLinks(messages: List<LocalMessage>): List<String> =
+    messages.flatMap { message ->
+        MESSAGE_URL_PATTERN.findAll(message.plaintext)
+            .map { it.value.trimEnd('.', ',', ')', ']') }
+            .toList()
+    }.distinct()
+
+private fun mediaSection(createdAt: Long, now: Long): String {
+    val age = (now - createdAt).coerceAtLeast(0)
+    return when {
+        age < DAY_IN_MILLIS -> "RECIENTES"
+        age < WEEK_IN_MILLIS -> "ESTA SEMANA"
+        age < MONTH_IN_MILLIS -> "ESTE MES"
+        else -> "ANTERIORES"
+    }
+}
+
+private const val DAY_IN_MILLIS = 24 * 60 * 60 * 1000L
+private const val WEEK_IN_MILLIS = 7 * DAY_IN_MILLIS
+private const val MONTH_IN_MILLIS = 30 * DAY_IN_MILLIS
+private val MESSAGE_URL_PATTERN = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)

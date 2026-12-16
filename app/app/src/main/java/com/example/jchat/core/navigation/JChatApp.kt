@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.FloatingActionButton
@@ -24,10 +25,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -52,13 +55,17 @@ import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimePresenceStatus
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.settings.ThemeModeStore
+import com.example.jchat.data.settings.DevelopmentModeSettings
+import com.example.jchat.data.settings.DevelopmentModeStore
 import com.example.jchat.data.push.PushTokenRegistrar
 import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
 import com.example.jchat.features.ContactsScreen
 import com.example.jchat.features.DetailScreen
+import com.example.jchat.features.DevelopmentModeScreen
 import com.example.jchat.features.MyProfileScreen
 import com.example.jchat.features.SettingsScreen
 import com.example.jchat.features.auth.LinkedDevicesScreen
@@ -70,6 +77,8 @@ import com.example.jchat.features.auth.ServerIdentifiers
 import com.example.jchat.features.auth.ServerSettingsScreen
 import com.example.jchat.features.conversation.ConversationScreen
 import com.example.jchat.features.conversation.ConversationInfoScreen
+import com.example.jchat.features.conversation.ConversationMediaScreen
+import com.example.jchat.features.conversation.ConversationStorageScreen
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
@@ -100,13 +109,18 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val localProfilePhotoStore = remember(context, localChatStore) {
         LocalProfilePhotoStore(context, localChatStore)
     }
+    val mediaFileManager = remember(context) { PrivateMediaFileManager(context) }
     val tokenStore = remember(context) { SecureTokenStore(context) }
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
+    val developmentModeStore = remember(context) { DevelopmentModeStore(context) }
     val realtimePresenceClient = remember { RealtimePresenceClient() }
     val scope = rememberCoroutineScope()
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val themeMode = ThemeMode.fromDarkSetting(darkSetting)
+    var developmentSettings by remember(developmentModeStore) {
+        mutableStateOf(developmentModeStore.read())
+    }
     var serverUrl by remember { mutableStateOf(serverStore.readUrl()) }
     var serverUrls by remember { mutableStateOf(serverStore.readUrls()) }
     var mobileToken by remember { mutableStateOf<String?>(null) }
@@ -125,8 +139,19 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         ActivityResultContracts.RequestPermission()
     ) {}
 
-    LaunchedEffect(appViewModel, localChatStore, localProfilePhotoStore, activeAccountId) {
-        appViewModel.attachLocalStore(localChatStore, activeAccountId, localProfilePhotoStore)
+    LaunchedEffect(
+        appViewModel,
+        localChatStore,
+        localProfilePhotoStore,
+        mediaFileManager,
+        activeAccountId
+    ) {
+        appViewModel.attachLocalStore(
+            localChatStore,
+            activeAccountId,
+            localProfilePhotoStore,
+            mediaFileManager
+        )
     }
 
     LaunchedEffect(themeModeStore) {
@@ -433,6 +458,11 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 appViewModel = appViewModel,
                 serverUrl = serverUrl,
                 serverUrls = serverUrls,
+                developmentSettings = developmentSettings,
+                onDevelopmentSettingsChange = { settings ->
+                    developmentSettings = settings
+                    developmentModeStore.save(settings)
+                },
                 token = mobileToken.orEmpty(),
                 localChatStore = localChatStore,
                 localProfilePhotoStore = localProfilePhotoStore,
@@ -523,6 +553,8 @@ private fun AuthenticatedJChatApp(
     appViewModel: AppViewModel,
     serverUrl: String,
     serverUrls: List<String>,
+    developmentSettings: DevelopmentModeSettings,
+    onDevelopmentSettingsChange: (DevelopmentModeSettings) -> Unit,
     token: String,
     localChatStore: com.example.jchat.data.local.SqlCipherChatStore,
     localProfilePhotoStore: LocalProfilePhotoStore,
@@ -544,6 +576,7 @@ private fun AuthenticatedJChatApp(
     onConnectServer: (String, (Boolean) -> Unit) -> Unit
 ) {
     val navController = rememberNavController()
+    var mediaPickerTab by rememberSaveable { mutableIntStateOf(0) }
     val activity = LocalContext.current as? Activity
     LaunchedEffect(navController) {
         val conversationId = activity?.intent?.getStringExtra(
@@ -626,7 +659,7 @@ private fun AuthenticatedJChatApp(
         NavHost(
             navController = navController,
             startDestination = "chats",
-            modifier = Modifier.padding(innerPadding)
+            modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding)
         ) {
             composable("chats") {
                 ChatsScreen(appViewModel) {
@@ -704,6 +737,13 @@ private fun AuthenticatedJChatApp(
             composable("linked-devices") {
                 LinkedDevicesScreen(serverUrl, token)
             }
+            composable("development-mode") {
+                DevelopmentModeScreen(
+                    settings = developmentSettings,
+                    onSettingsChange = onDevelopmentSettingsChange,
+                    onBack = { navController.popBackStack() }
+                )
+            }
             composable("accounts") {
                 AccountsScreen(
                     accounts = accounts,
@@ -727,7 +767,46 @@ private fun AuthenticatedJChatApp(
                         navController.navigate(
                             "conversation-info/${backStack.arguments?.getString("id").orEmpty()}"
                         )
-                    }
+                    },
+                    developmentSettings,
+                    {
+                        navController.navigate(
+                            "conversation-media/${backStack.arguments?.getString("id").orEmpty()}"
+                        )
+                    },
+                    {
+                        navController.navigate(
+                            "conversation-storage/${backStack.arguments?.getString("id").orEmpty()}"
+                        )
+                    },
+                    { video ->
+                        val conversationId = backStack.arguments?.getString("id").orEmpty()
+                        navController.navigate(
+                            "${if (video) "video" else "call"}/$conversationId"
+                        )
+                    },
+                    mediaPickerTab,
+                    { mediaPickerTab = it }
+                )
+            }
+            composable(
+                "conversation-media/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                ConversationMediaScreen(
+                    id = backStack.arguments?.getString("id").orEmpty(),
+                    viewModel = appViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(
+                "conversation-storage/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStack ->
+                ConversationStorageScreen(
+                    id = backStack.arguments?.getString("id").orEmpty(),
+                    viewModel = appViewModel,
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(
@@ -735,10 +814,21 @@ private fun AuthenticatedJChatApp(
                 arguments = listOf(navArgument("id") { type = NavType.StringType })
             ) { backStack ->
                 ConversationInfoScreen(
-                    backStack.arguments?.getString("id").orEmpty(),
-                    appViewModel,
-                    serverUrl
-                ) { navController.popBackStack() }
+                    id = backStack.arguments?.getString("id").orEmpty(),
+                    viewModel = appViewModel,
+                    serverOrigin = serverUrl,
+                    onBack = { navController.popBackStack() },
+                    onOpenMedia = {
+                        navController.navigate(
+                            "conversation-media/${backStack.arguments?.getString("id").orEmpty()}"
+                        )
+                    },
+                    onOpenStorage = {
+                        navController.navigate(
+                            "conversation-storage/${backStack.arguments?.getString("id").orEmpty()}"
+                        )
+                    }
+                )
             }
             composable(
                 "contact/{id}",

@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,6 +25,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.auth.SavedAccount
@@ -30,6 +33,8 @@ import com.example.jchat.data.local.ProfileAvatarContact
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.data.settings.DevelopmentModeSettings
+import com.example.jchat.core.ui.SectionLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,6 +111,102 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
                 Text("Mensajería sencilla, conversaciones que importan.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+    }
+}
+
+@Composable
+fun DevelopmentModeScreen(
+    settings: DevelopmentModeSettings,
+    onSettingsChange: (DevelopmentModeSettings) -> Unit,
+    onBack: () -> Unit
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MaterialSymbol(
+                "arrow_back",
+                Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp),
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                "Modo de desarrollo",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Text(
+            "Activa herramientas temporales para revisar el funcionamiento de JChat. "
+                + "Solo aparecerán en las secciones que selecciones.",
+            Modifier.padding(horizontal = 22.dp, vertical = 16.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        DevelopmentSettingRow(
+            title = "Activar modo de desarrollo",
+            subtitle = "Muestra controles técnicos dentro de la aplicación.",
+            checked = settings.enabled,
+            onCheckedChange = {
+                onSettingsChange(settings.copy(enabled = it))
+            }
+        )
+        SectionLabel("Secciones")
+        DevelopmentSettingRow(
+            title = "Chats: copiar detalles del mensaje",
+            subtitle = "Agrega un botón para copiar el diagnóstico de entrega.",
+            checked = settings.showMessageCopy,
+            enabled = settings.enabled,
+            onCheckedChange = {
+                onSettingsChange(settings.copy(showMessageCopy = it))
+            }
+        )
+        DevelopmentSettingRow(
+            title = "Chats: estado del cifrado",
+            subtitle = "Muestra el modo de cifrado guardado para cada mensaje.",
+            checked = settings.showEncryptionStatus,
+            enabled = settings.enabled,
+            onCheckedChange = {
+                onSettingsChange(settings.copy(showEncryptionStatus = it))
+            }
+        )
+        Text(
+            "El modo E2EE aún no está integrado. Este indicador muestra el modo "
+                + "registrado en el mensaje y no confirma que su contenido esté cifrado de extremo a extremo.",
+            Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
+}
+
+@Composable
+private fun DevelopmentSettingRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(horizontal = 22.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled
+        )
     }
 }
 
@@ -394,15 +495,23 @@ fun MyProfileScreen(
 
 @Composable
 fun CallScreen(route: String, onBack: () -> Unit) {
+    val videoCall = route.startsWith("video:")
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         MaterialSymbol(
             "arrow_back",
             Modifier.align(Alignment.Start).clickable(onClick = onBack).padding(20.dp),
             color = MaterialTheme.colorScheme.primary
         )
+        MaterialSymbol(
+            if (videoCall) "videocam" else "call",
+            Modifier.padding(top = 48.dp),
+            size = 48.sp,
+            color = MaterialTheme.colorScheme.primary
+        )
         Text(
-            "Las llamadas aún no están disponibles.",
-            Modifier.padding(top = 40.dp),
+            if (videoCall) "Las videollamadas aún no están disponibles."
+            else "Las llamadas de voz aún no están disponibles.",
+            Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }

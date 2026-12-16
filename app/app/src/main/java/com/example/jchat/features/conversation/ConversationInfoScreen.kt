@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -25,12 +27,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
+import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
@@ -40,7 +46,9 @@ fun ConversationInfoScreen(
     id: String,
     viewModel: AppViewModel,
     serverOrigin: String,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenMedia: () -> Unit,
+    onOpenStorage: () -> Unit
 ) {
     val context = LocalContext.current
     val conversations by viewModel.conversations.collectAsState()
@@ -48,6 +56,7 @@ fun ConversationInfoScreen(
     val settingsError by viewModel.conversationSettingsError.collectAsState()
     val realtimeMessagePolicy by viewModel.realtimeMessagePolicy.collectAsState()
     val conversation = conversations.firstOrNull { it.id == id }
+    var menuExpanded by remember(id) { mutableStateOf(false) }
     val ringtonePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -73,15 +82,40 @@ fun ConversationInfoScreen(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            MaterialSymbol(
-                "arrow_back",
-                Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp),
-                color = MaterialTheme.colorScheme.primary
-            )
+            IconButton(onClick = onBack) {
+                MaterialSymbol("arrow_back", color = MaterialTheme.colorScheme.primary)
+            }
             Text(
                 conversation?.title ?: "Información del chat",
-                style = MaterialTheme.typography.titleLarge
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+            androidx.compose.foundation.layout.Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    MaterialSymbol("more_vert", color = MaterialTheme.colorScheme.primary)
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Archivos multimedia, enlaces y documentos") },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenMedia()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Administrar almacenamiento") },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenStorage()
+                        }
+                    )
+                }
+            }
         }
 
         if (conversation == null) {
@@ -102,6 +136,38 @@ fun ConversationInfoScreen(
             )
         ) {
             item {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    ContactAvatar(
+                        conversation.title.take(2).uppercase(),
+                        0xFFD1F2E8,
+                        size = 104
+                    )
+                    Text(
+                        conversation.title,
+                        Modifier.padding(top = 14.dp),
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        if (conversation.group) "Grupo" else "Chat",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                ConversationMediaPreview(
+                    messages = messages,
+                    viewModel = viewModel,
+                    onOpenMedia = onOpenMedia
+                )
+                ConversationStorageAction(
+                    id = id,
+                    messageIds = messages.map { it.id },
+                    viewModel = viewModel,
+                    onClick = onOpenStorage
+                )
+                Spacer(Modifier.height(24.dp))
                 Text("Cifrado", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -251,46 +317,6 @@ fun ConversationInfoScreen(
                     )
                 }
 
-                Text("Fotos y videos", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "El envío y la recepción de archivos multimedia aún no están implementados.",
-                    Modifier.padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(Modifier.height(12.dp))
-                Text("Documentos y archivos", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "No hay soporte de archivos compartidos conectado.",
-                    Modifier.padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(Modifier.height(12.dp))
-                Text("Enlaces", style = MaterialTheme.typography.titleMedium)
-            }
-            val links = messages.flatMap { message ->
-                URL_PATTERN.findAll(message.plaintext).map { it.value.trimEnd('.', ',', ')', ']') }.toList()
-            }.distinct()
-            if (links.isEmpty()) {
-                item {
-                    Text(
-                        "No hay enlaces en los mensajes locales.",
-                        Modifier.padding(vertical = 8.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-            } else {
-                items(links) { link ->
-                    Text(
-                        link,
-                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
             }
         }
     }
@@ -350,8 +376,6 @@ private fun com.example.jchat.data.local.LocalConversation.settings() = Conversa
     vibrationEnabled = vibrationEnabled,
     persistenceMode = persistenceMode
 )
-
-private val URL_PATTERN = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
 
 private fun Intent.pickedRingtoneUri(): Uri? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

@@ -3,6 +3,7 @@ package com.example.jchat.data.local
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.jchat.data.auth.IdentityKeyService
+import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.MessagePersistenceMode
@@ -143,6 +144,265 @@ class SqlCipherChatStoreTest {
             assertFalse(String(File(file.path).readBytes(), Charsets.ISO_8859_1).contains(secretText))
         }
         reopenedStore.close()
+    }
+
+    @Test
+    fun deletesOnlySelectedImageMessagesForTheRequestedLocalAccount() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val accountAConversation = "account-a-$suffix"
+        val accountBConversation = "account-b-$suffix"
+        val selectedMessageId = "selected-$suffix"
+        val remainingMessageId = "remaining-$suffix"
+        val otherAccountMessageId = "other-account-$suffix"
+        val imagePayload = ChatMessagePayload.encodeImage(byteArrayOf(1, 2, 3, 4))
+
+        store.open()
+        store.saveServer(serverOrigin, "server-$suffix", null)
+        store.saveConversation(
+            accountAConversation,
+            serverOrigin,
+            "DIRECT",
+            "Account A",
+            localAccountId = "account-a"
+        )
+        store.saveConversation(
+            accountBConversation,
+            serverOrigin,
+            "DIRECT",
+            "Account B",
+            localAccountId = "account-b"
+        )
+        listOf(
+            Triple(selectedMessageId, accountAConversation, "account-a"),
+            Triple(remainingMessageId, accountAConversation, "account-a"),
+            Triple(otherAccountMessageId, accountBConversation, "account-b")
+        ).forEach { (messageId, conversationId, _) ->
+            store.saveMessage(
+                messageId = messageId,
+                conversationId = conversationId,
+                senderIdentityRef = "identity-$suffix",
+                createdAt = System.currentTimeMillis(),
+                plaintext = ChatMessagePayload.IMAGE_PLACEHOLDER,
+                encryptedEnvelope = imagePayload,
+                deliveryState = "QUEUED",
+                isMine = true
+            )
+        }
+
+        assertEquals(
+            imagePayload.size - "JCHAT_IMAGE_V1\n".toByteArray(Charsets.US_ASCII).size,
+            store.imageAttachments(accountAConversation, "account-a").first().sizeBytes.toInt()
+        )
+        store.deleteImageMessages(
+            accountAConversation,
+            listOf(selectedMessageId),
+            "account-a"
+        )
+
+        assertEquals(
+            setOf(remainingMessageId),
+            store.messages(accountAConversation, "account-a").map { it.id }.toSet()
+        )
+        val pendingMessageIds = store.pendingPackets().map { it.messageId }
+        assertFalse(pendingMessageIds.contains(selectedMessageId))
+        assertTrue(pendingMessageIds.contains(remainingMessageId))
+        assertTrue(pendingMessageIds.contains(otherAccountMessageId))
+        assertEquals(
+            listOf(otherAccountMessageId),
+            store.messages(accountBConversation, "account-b").map { it.id }
+        )
+        store.close()
+    }
+
+    @Test
+    fun keepsStickerFilesReferencedLocallyAndScopedToServerAndAccount() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val otherServerOrigin = "https://other-$suffix.invalid"
+        val conversationId = "sticker-conversation-$suffix"
+        val otherServerConversationId = "sticker-other-server-$suffix"
+        val messageId = "sticker-message-$suffix"
+        val accountId = "sticker-account-$suffix"
+        val imageBytes = byteArrayOf(1, 2, 3, 4)
+        val image = StickerImage(
+            bytes = imageBytes,
+            width = 32,
+            height = 32,
+            format = "PNG",
+            sha256 = ChatMessagePayload.sha256(imageBytes)
+        )
+
+        store.open()
+        store.saveServer(serverOrigin, "server-$suffix", null)
+        store.saveServer(otherServerOrigin, "other-server-$suffix", null)
+        store.saveConversation(
+            conversationId,
+            serverOrigin,
+            "DIRECT",
+            "Sticker",
+            localAccountId = accountId
+        )
+        store.saveConversation(
+            otherServerConversationId,
+            otherServerOrigin,
+            "DIRECT",
+            "Other server",
+            localAccountId = accountId
+        )
+        val pack = store.getOrCreateDefaultStickerPack(conversationId, accountId)
+        val stickerId = UUID.randomUUID().toString()
+        val filePath = "packs/${pack.id}/$stickerId.png"
+        val sticker = store.saveStickerAsset(
+            conversationId,
+            accountId,
+            pack.id,
+            stickerId,
+            filePath,
+            image
+        )
+        val stickerFiles = PrivateMediaFileManager(context)
+        stickerFiles.savePackSticker(
+            serverOrigin,
+            accountId,
+            pack.id,
+            stickerId,
+            imageBytes
+        )
+        val reference = ChatMessagePayload.stickerReference(stickerId)
+        val inserted = store.saveMessage(
+            messageId = messageId,
+            conversationId = conversationId,
+            senderIdentityRef = "local",
+            createdAt = System.currentTimeMillis(),
+            plaintext = ChatMessagePayload.STICKER_PLACEHOLDER,
+            encryptedEnvelope = reference,
+            pendingEnvelope = reference,
+            deliveryState = "PENDING",
+            isMine = true,
+            stickerAttachment = StoredMessageSticker(
+                messageId = messageId,
+                serverOrigin = serverOrigin,
+                localAccountId = accountId,
+                filePath = sticker.filePath,
+                format = sticker.format,
+                width = sticker.width,
+                height = sticker.height,
+                sha256 = sticker.sha256,
+                sizeBytes = sticker.sizeBytes,
+                stickerId = sticker.id
+            )
+        )
+
+        store.close()
+        val reopenedStore = SqlCipherChatStore(context)
+        reopenedStore.open()
+        assertTrue(inserted)
+        assertEquals(
+            stickerId,
+            reopenedStore.stickersForConversation(conversationId, accountId).single().id
+        )
+        assertTrue(reopenedStore.stickersForConversation(conversationId, "another-account").isEmpty())
+        assertTrue(
+            reopenedStore.stickersForConversation(otherServerConversationId, accountId).isEmpty()
+        )
+        assertEquals(filePath, reopenedStore.messageSticker(messageId, accountId)?.filePath)
+        assertEquals(
+            imageBytes.toList(),
+            stickerFiles.readSticker(serverOrigin, accountId, filePath).toList()
+        )
+        assertNull(runCatching {
+            stickerFiles.readSticker(otherServerOrigin, accountId, filePath)
+        }.getOrNull())
+        assertEquals(
+            reference.toList(),
+            reopenedStore.pendingPackets().single { it.messageId == messageId }
+                .encryptedEnvelope.toList()
+        )
+        stickerFiles.deleteSticker(serverOrigin, accountId, filePath)
+        reopenedStore.close()
+    }
+
+    @Test
+    fun persistsGifAssetsAndMessageReferencesWithinAccountAndServerScope() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val accountId = "account-$suffix"
+        val serverOrigin = "https://$suffix.invalid"
+        val otherServerOrigin = "https://other-$suffix.invalid"
+        val conversationId = "conversation-$suffix"
+        val otherServerConversationId = "other-conversation-$suffix"
+        val gifId = UUID.randomUUID().toString()
+        val messageId = "gif-message-$suffix"
+        val bytes = byteArrayOf(
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x3b
+        )
+        val image = GifImage(bytes, 1, 1, ChatMessagePayload.sha256(bytes))
+
+        store.open()
+        store.saveServer(serverOrigin, "server-$suffix", null)
+        store.saveServer(otherServerOrigin, "other-server-$suffix", null)
+        store.saveConversation(
+            conversationId,
+            serverOrigin,
+            "DIRECT",
+            "GIF",
+            localAccountId = accountId
+        )
+        store.saveConversation(
+            otherServerConversationId,
+            otherServerOrigin,
+            "DIRECT",
+            "Other server",
+            localAccountId = accountId
+        )
+        val mediaFiles = PrivateMediaFileManager(context)
+        val filePath = mediaFiles.saveGif(serverOrigin, accountId, gifId, bytes)
+        val gif = store.saveGifAsset(conversationId, accountId, gifId, filePath, image)
+        val reference = ChatMessagePayload.gifReference(gifId)
+        store.saveMessage(
+            messageId = messageId,
+            conversationId = conversationId,
+            senderIdentityRef = "local",
+            createdAt = System.currentTimeMillis(),
+            plaintext = ChatMessagePayload.GIF_PLACEHOLDER,
+            encryptedEnvelope = reference,
+            pendingEnvelope = reference,
+            deliveryState = "PENDING",
+            isMine = true,
+            gifAttachment = StoredMessageGif(
+                messageId = messageId,
+                serverOrigin = serverOrigin,
+                localAccountId = accountId,
+                filePath = gif.filePath,
+                width = gif.width,
+                height = gif.height,
+                sha256 = gif.sha256,
+                sizeBytes = gif.sizeBytes,
+                gifId = gif.id
+            )
+        )
+
+        assertEquals(gifId, store.gifsForConversation(conversationId, accountId).single().id)
+        assertTrue(store.gifsForConversation(conversationId, "another-account").isEmpty())
+        assertTrue(store.gifsForConversation(otherServerConversationId, accountId).isEmpty())
+        assertEquals(filePath, store.messageGif(messageId, accountId)?.filePath)
+        assertEquals(bytes.toList(), mediaFiles.readGif(serverOrigin, accountId, filePath).toList())
+        assertNull(runCatching {
+            mediaFiles.readGif(otherServerOrigin, accountId, filePath)
+        }.getOrNull())
+        assertEquals(
+            reference.toList(),
+            store.pendingPackets().single { it.messageId == messageId }.encryptedEnvelope.toList()
+        )
+
+        mediaFiles.deleteGif(serverOrigin, accountId, filePath)
+        store.close()
     }
 
     @Test

@@ -342,6 +342,7 @@ fun SettingsScreen(
         SettingRow("palette", "Apariencia", "Tema, colores y visualización") { onOpen("appearance") }
         SettingRow("notifications", "Notificaciones", "Sonidos y alertas") { onOpen("notifications") }
         SettingRow("shield_lock", "Privacidad y seguridad", "Controla quién puede verte") { onOpen("privacy") }
+        SettingRow("code", "Modo de desarrollo", "Herramientas de diagnóstico por sección") { onOpen("development-mode") }
         SettingRow("key", "Identidad y recuperación", "Administra tus claves de identidad") { onOpen("identity-security") }
         SectionLabel("Cuenta")
         SettingRow("dns", "Servidor", "Dominio y detección automática del protocolo") { onOpen("server") }

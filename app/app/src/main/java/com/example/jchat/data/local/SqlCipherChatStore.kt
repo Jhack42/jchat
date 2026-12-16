@@ -860,9 +860,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         senderSequence: Long? = null,
         acceptedAt: Long? = null,
         deliveredAt: Long? = null,
-        serverSequence: Long? = null
+        serverSequence: Long? = null,
+        pendingEnvelope: ByteArray = encryptedEnvelope,
+        stickerAttachment: StoredMessageSticker? = null,
+        gifAttachment: StoredMessageGif? = null
     ): Boolean {
         require(encryptedEnvelope.isNotEmpty()) { "El mensaje debe tener un sobre E2EE." }
+        require(pendingEnvelope.isNotEmpty()) { "El paquete pendiente no puede estar vacío." }
         require(deliveryState in DELIVERY_STATES) { "Estado de entrega no válido." }
         val database = requireDatabase()
         database.beginTransaction()
@@ -896,18 +900,43 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             database.insertOrThrow("messages", null, messageValues)
 
             val routeCursor = database.rawQuery(
-                "SELECT route_server_origin FROM conversations WHERE conversation_id = ?",
+                "SELECT route_server_origin, local_account_id FROM conversations WHERE conversation_id = ?",
                 arrayOf(conversationId)
             )
-            val routeServerOrigin = routeCursor.use { cursor ->
+            val conversationScope = routeCursor.use { cursor ->
                 check(cursor.moveToFirst()) { "La conversación local no existe." }
-                cursor.getString(0)
+                cursor.getString(0) to cursor.getString(1)
+            }
+            val routeServerOrigin = conversationScope.first
+            stickerAttachment?.let { attachment ->
+                require(attachment.messageId == messageId) {
+                    "La referencia del sticker no coincide con el mensaje."
+                }
+                require(attachment.serverOrigin.trimEnd('/') == routeServerOrigin.trimEnd('/')) {
+                    "El sticker pertenece a otro servidor."
+                }
+                require(attachment.localAccountId == conversationScope.second) {
+                    "El sticker pertenece a otra cuenta."
+                }
+                insertMessageSticker(database, attachment)
+            }
+            gifAttachment?.let { attachment ->
+                require(attachment.messageId == messageId) {
+                    "La referencia del GIF no coincide con el mensaje."
+                }
+                require(attachment.serverOrigin.trimEnd('/') == routeServerOrigin.trimEnd('/')) {
+                    "El GIF pertenece a otro servidor."
+                }
+                require(attachment.localAccountId == conversationScope.second) {
+                    "El GIF pertenece a otra cuenta."
+                }
+                insertMessageGif(database, attachment)
             }
             if (deliveryState == "PENDING" || deliveryState == "QUEUED") {
                 val pendingValues = ContentValues().apply {
                     put("message_id", messageId)
                     put("route_server_origin", routeServerOrigin)
-                    put("encrypted_envelope", encryptedEnvelope)
+                    put("encrypted_envelope", pendingEnvelope)
                     put("created_at", createdAt)
                 }
                 database.insertOrThrow("pending_packets", null, pendingValues)
@@ -921,6 +950,468 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         } finally {
             database.endTransaction()
         }
+    }
+
+    fun getOrCreateDefaultStickerPack(
+        conversationId: String,
+        localAccountId: String
+    ): StickerPack {
+        val database = requireDatabase()
+        val scope = stickerConversationScope(database, conversationId, localAccountId)
+        ensureServer(scope.first)
+        database.beginTransaction()
+        try {
+            val existing = database.rawQuery(
+                """
+                SELECT pack_id FROM sticker_packs
+                WHERE route_server_origin = ? AND local_account_id = ? AND name = ?
+                """.trimIndent(),
+                arrayOf(scope.first, localAccountId, DEFAULT_STICKER_PACK_NAME)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            val packId = existing ?: UUID.randomUUID().toString().also { id ->
+                database.insertOrThrow(
+                    "sticker_packs",
+                    null,
+                    ContentValues().apply {
+                        put("pack_id", id)
+                        put("route_server_origin", scope.first)
+                        put("local_account_id", localAccountId)
+                        put("name", DEFAULT_STICKER_PACK_NAME)
+                        put("created_at", System.currentTimeMillis())
+                    }
+                )
+            }
+            database.setTransactionSuccessful()
+            return StickerPack(
+                id = packId,
+                name = DEFAULT_STICKER_PACK_NAME,
+                serverOrigin = scope.first,
+                localAccountId = localAccountId
+            )
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun conversationServerOrigin(conversationId: String, localAccountId: String): String =
+        stickerConversationScope(
+            requireDatabase(),
+            conversationId,
+            localAccountId
+        ).first
+
+    fun saveStickerAsset(
+        conversationId: String,
+        localAccountId: String,
+        packId: String,
+        stickerId: String,
+        filePath: String,
+        image: StickerImage
+    ): LocalSticker {
+        requireUuid(stickerId)
+        require(filePath == "packs/$packId/$stickerId.png" && image.format == "PNG") {
+            "La referencia del archivo local del sticker no coincide."
+        }
+        validateStickerMetadata(filePath, image.format, image.width, image.height, image.sha256)
+        require(image.bytes.size.toLong() > 0) { "El sticker no contiene datos." }
+        require(ChatMessagePayload.sha256(image.bytes) == image.sha256) {
+            "El hash del sticker local no coincide."
+        }
+        val database = requireDatabase()
+        val scope = stickerConversationScope(database, conversationId, localAccountId)
+        database.beginTransaction()
+        try {
+            val packExists = database.rawQuery(
+                """
+                SELECT 1 FROM sticker_packs
+                WHERE pack_id = ? AND route_server_origin = ? AND local_account_id = ?
+                """.trimIndent(),
+                arrayOf(packId, scope.first, localAccountId)
+            ).use { cursor -> cursor.moveToFirst() }
+            require(packExists) { "El paquete de stickers no existe en esta cuenta." }
+            database.insertOrThrow(
+                "sticker_assets",
+                null,
+                ContentValues().apply {
+                    put("sticker_id", stickerId)
+                    put("pack_id", packId)
+                    put("file_path", filePath)
+                    put("format", image.format)
+                    put("width", image.width)
+                    put("height", image.height)
+                    put("sha256", image.sha256)
+                    put("size_bytes", image.bytes.size.toLong())
+                    put("created_at", System.currentTimeMillis())
+                    put("sort_order", 0)
+                }
+            )
+            database.setTransactionSuccessful()
+            return LocalSticker(
+                id = stickerId,
+                packId = packId,
+                serverOrigin = scope.first,
+                localAccountId = localAccountId,
+                filePath = filePath,
+                format = image.format,
+                width = image.width,
+                height = image.height,
+                sha256 = image.sha256,
+                sizeBytes = image.bytes.size.toLong()
+            )
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun stickersForConversation(
+        conversationId: String,
+        localAccountId: String
+    ): List<LocalSticker> {
+        val database = requireDatabase()
+        val scope = stickerConversationScope(database, conversationId, localAccountId)
+        return database.rawQuery(
+            """
+            SELECT s.sticker_id, s.pack_id, p.route_server_origin, p.local_account_id,
+                   s.file_path, s.format, s.width, s.height, s.sha256, s.size_bytes
+            FROM sticker_assets s
+            JOIN sticker_packs p ON p.pack_id = s.pack_id
+            WHERE p.route_server_origin = ? AND p.local_account_id = ?
+            ORDER BY s.created_at DESC, s.sort_order, s.sticker_id
+            """.trimIndent(),
+            arrayOf(scope.first, localAccountId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.toLocalSticker())
+            }
+        }
+    }
+
+    fun stickerForConversation(
+        conversationId: String,
+        localAccountId: String,
+        stickerId: String
+    ): LocalSticker? {
+        val database = requireDatabase()
+        val scope = stickerConversationScope(database, conversationId, localAccountId)
+        return database.rawQuery(
+            """
+            SELECT s.sticker_id, s.pack_id, p.route_server_origin, p.local_account_id,
+                   s.file_path, s.format, s.width, s.height, s.sha256, s.size_bytes
+            FROM sticker_assets s
+            JOIN sticker_packs p ON p.pack_id = s.pack_id
+            WHERE s.sticker_id = ? AND p.route_server_origin = ? AND p.local_account_id = ?
+            """.trimIndent(),
+            arrayOf(stickerId, scope.first, localAccountId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.toLocalSticker() else null
+        }
+    }
+
+    fun saveGifAsset(
+        conversationId: String,
+        localAccountId: String,
+        gifId: String,
+        filePath: String,
+        image: GifImage
+    ): LocalGif {
+        requireUuid(gifId)
+        require(filePath == "library/$gifId.gif") {
+            "La referencia del archivo GIF no coincide."
+        }
+        validateGifMetadata(filePath, image.width, image.height, image.sha256, image.bytes.size.toLong())
+        require(ChatMessagePayload.sha256(image.bytes) == image.sha256) {
+            "El hash del GIF local no coincide."
+        }
+        val database = requireDatabase()
+        val scope = stickerConversationScope(database, conversationId, localAccountId)
+        database.insertOrThrow(
+            "gif_assets",
+            null,
+            ContentValues().apply {
+                put("gif_id", gifId)
+                put("route_server_origin", scope.first)
+                put("local_account_id", localAccountId)
+                put("file_path", filePath)
+                put("width", image.width)
+                put("height", image.height)
+                put("sha256", image.sha256)
+                put("size_bytes", image.bytes.size.toLong())
+                put("created_at", System.currentTimeMillis())
+            }
+        )
+        return LocalGif(
+            id = gifId,
+            serverOrigin = scope.first,
+            localAccountId = localAccountId,
+            filePath = filePath,
+            width = image.width,
+            height = image.height,
+            sha256 = image.sha256,
+            sizeBytes = image.bytes.size.toLong()
+        )
+    }
+
+    fun gifsForConversation(conversationId: String, localAccountId: String): List<LocalGif> {
+        val scope = stickerConversationScope(
+            requireDatabase(),
+            conversationId,
+            localAccountId
+        )
+        return requireDatabase().rawQuery(
+            """
+            SELECT gif_id, route_server_origin, local_account_id, file_path,
+                   width, height, sha256, size_bytes
+            FROM gif_assets
+            WHERE route_server_origin = ? AND local_account_id = ?
+            ORDER BY created_at DESC, gif_id
+            """.trimIndent(),
+            arrayOf(scope.first, localAccountId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.toLocalGif())
+            }
+        }
+    }
+
+    fun gifForConversation(
+        conversationId: String,
+        localAccountId: String,
+        gifId: String
+    ): LocalGif? {
+        val scope = stickerConversationScope(
+            requireDatabase(),
+            conversationId,
+            localAccountId
+        )
+        return requireDatabase().rawQuery(
+            """
+            SELECT gif_id, route_server_origin, local_account_id, file_path,
+                   width, height, sha256, size_bytes
+            FROM gif_assets
+            WHERE gif_id = ? AND route_server_origin = ? AND local_account_id = ?
+            """.trimIndent(),
+            arrayOf(gifId, scope.first, localAccountId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.toLocalGif() else null
+        }
+    }
+
+    fun messageGif(messageId: String, localAccountId: String): StoredMessageGif? =
+        requireDatabase().rawQuery(
+            """
+            SELECT message_id, route_server_origin, local_account_id, file_path,
+                   width, height, sha256, size_bytes, gif_id
+            FROM message_gif_attachments
+            WHERE message_id = ? AND local_account_id = ?
+            """.trimIndent(),
+            arrayOf(messageId, localAccountId)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else StoredMessageGif(
+                messageId = cursor.getString(0),
+                serverOrigin = cursor.getString(1),
+                localAccountId = cursor.getString(2),
+                filePath = cursor.getString(3),
+                width = cursor.getInt(4),
+                height = cursor.getInt(5),
+                sha256 = cursor.getString(6),
+                sizeBytes = cursor.getLong(7),
+                gifId = if (cursor.isNull(8)) null else cursor.getString(8)
+            )
+        }
+
+    private fun insertMessageGif(database: SQLiteDatabase, attachment: StoredMessageGif) {
+        validateGifMetadata(
+            attachment.filePath,
+            attachment.width,
+            attachment.height,
+            attachment.sha256,
+            attachment.sizeBytes
+        )
+        require(
+            if (attachment.gifId == null) attachment.filePath.startsWith("received/")
+            else attachment.filePath == "library/${attachment.gifId}.gif"
+        ) { "La ruta del GIF no coincide con su origen." }
+        require(attachment.localAccountId.isNotBlank()) {
+            "La referencia del GIF no tiene una cuenta local."
+        }
+        attachment.gifId?.let(::requireUuid)
+        database.insertOrThrow(
+            "message_gif_attachments",
+            null,
+            ContentValues().apply {
+                put("message_id", attachment.messageId)
+                put("route_server_origin", attachment.serverOrigin.trimEnd('/'))
+                put("local_account_id", attachment.localAccountId)
+                put("file_path", attachment.filePath)
+                put("width", attachment.width)
+                put("height", attachment.height)
+                put("sha256", attachment.sha256)
+                put("size_bytes", attachment.sizeBytes)
+                attachment.gifId?.let { put("gif_id", it) }
+            }
+        )
+    }
+
+    fun messageSticker(messageId: String, localAccountId: String): StoredMessageSticker? =
+        requireDatabase().rawQuery(
+            """
+            SELECT message_id, route_server_origin, local_account_id, file_path,
+                   format, width, height, sha256, size_bytes, sticker_id
+            FROM message_sticker_attachments
+            WHERE message_id = ? AND local_account_id = ?
+            """.trimIndent(),
+            arrayOf(messageId, localAccountId)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else StoredMessageSticker(
+                messageId = cursor.getString(0),
+                serverOrigin = cursor.getString(1),
+                localAccountId = cursor.getString(2),
+                filePath = cursor.getString(3),
+                format = cursor.getString(4),
+                width = cursor.getInt(5),
+                height = cursor.getInt(6),
+                sha256 = cursor.getString(7),
+                sizeBytes = cursor.getLong(8),
+                stickerId = if (cursor.isNull(9)) null else cursor.getString(9)
+            )
+        }
+
+    private fun insertMessageSticker(
+        database: SQLiteDatabase,
+        attachment: StoredMessageSticker
+    ) {
+        require(
+            if (attachment.stickerId == null) attachment.filePath.startsWith("received/")
+            else attachment.filePath.startsWith("packs/")
+        ) { "La ruta del sticker no coincide con su origen." }
+        validateStickerMetadata(
+            attachment.filePath,
+            attachment.format,
+            attachment.width,
+            attachment.height,
+            attachment.sha256
+        )
+        require(attachment.localAccountId.isNotBlank()) {
+            "La referencia del sticker no tiene una cuenta local."
+        }
+        database.insertOrThrow(
+            "message_sticker_attachments",
+            null,
+            ContentValues().apply {
+                put("message_id", attachment.messageId)
+                put("route_server_origin", attachment.serverOrigin.trimEnd('/'))
+                put("local_account_id", attachment.localAccountId)
+                put("file_path", attachment.filePath)
+                put("format", attachment.format)
+                put("width", attachment.width)
+                put("height", attachment.height)
+                put("sha256", attachment.sha256)
+                put("size_bytes", attachment.sizeBytes)
+                attachment.stickerId?.let { put("sticker_id", it) }
+            }
+        )
+    }
+
+    private fun stickerConversationScope(
+        database: SQLiteDatabase,
+        conversationId: String,
+        localAccountId: String
+    ): Pair<String, String> =
+        database.rawQuery(
+            """
+            SELECT route_server_origin FROM conversations
+            WHERE conversation_id = ? AND local_account_id = ?
+            """.trimIndent(),
+            arrayOf(conversationId, localAccountId)
+        ).use { cursor ->
+            check(cursor.moveToFirst()) {
+                "No existe la conversación local para esta cuenta."
+            }
+            cursor.getString(0).trimEnd('/') to localAccountId
+        }
+
+    private fun requireUuid(value: String) {
+        require(UUID.fromString(value).toString().equals(value, ignoreCase = true)) {
+            "El identificador del sticker no es válido."
+        }
+    }
+
+    private fun validateStickerMetadata(
+        filePath: String,
+        format: String,
+        width: Int,
+        height: Int,
+        sha256: String
+    ) {
+        require(
+            filePath.matches(
+                Regex(
+                    "(?:packs/[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}\\.png|" +
+                        "received/[0-9a-fA-F-]{36}\\.(?:png|webp))"
+                )
+            )
+        ) { "La ruta local del sticker no es válida." }
+        require(format == "PNG" || format == "WEBP") {
+            "El formato local del sticker no es válido."
+        }
+        require(width in 1..512 && height in 1..512) {
+            "Las dimensiones del sticker no son válidas."
+        }
+        require(sha256.matches(Regex("[0-9a-f]{64}"))) {
+            "El hash del sticker no es válido."
+        }
+    }
+
+    private fun android.database.Cursor.toLocalSticker() = LocalSticker(
+        id = getString(0),
+        packId = getString(1),
+        serverOrigin = getString(2),
+        localAccountId = getString(3),
+        filePath = getString(4),
+        format = getString(5),
+        width = getInt(6),
+        height = getInt(7),
+        sha256 = getString(8),
+        sizeBytes = getLong(9)
+    )
+
+    private fun android.database.Cursor.toLocalGif() = LocalGif(
+        id = getString(0),
+        serverOrigin = getString(1),
+        localAccountId = getString(2),
+        filePath = getString(3),
+        width = getInt(4),
+        height = getInt(5),
+        sha256 = getString(6),
+        sizeBytes = getLong(7)
+    )
+
+    private fun validateGifMetadata(
+        filePath: String,
+        width: Int,
+        height: Int,
+        sha256: String,
+        sizeBytes: Long
+    ) {
+        require(
+            filePath.matches(
+                Regex(
+                    "(?:library/[0-9a-fA-F-]{36}\\.gif|" +
+                        "received/[0-9a-fA-F-]{36}\\.gif)"
+                )
+            )
+        ) { "La ruta local del GIF no es válida." }
+        require(width in 1..1280 && height in 1..1280 && width.toLong() * height <= 1_228_800L) {
+            "Las dimensiones del GIF no son válidas."
+        }
+        require(sha256.matches(Regex("[0-9a-f]{64}"))) {
+            "El hash del GIF no es válido."
+        }
+        require(sizeBytes > 0) { "El GIF no contiene datos." }
     }
 
     fun updateConversationSettings(conversationId: String, settings: ConversationSettings) {
@@ -1225,6 +1716,68 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         return ChatMessagePayload.imageBytes(payload)
     }
 
+    fun imageAttachments(
+        conversationId: String,
+        localAccountId: String
+    ): List<StoredImageAttachment> =
+        messages(conversationId, localAccountId).mapNotNull { message ->
+            if (message.plaintext != ChatMessagePayload.IMAGE_PLACEHOLDER) {
+                return@mapNotNull null
+            }
+            val image = imageAttachment(message.id) ?: return@mapNotNull null
+            StoredImageAttachment(message, image.size.toLong())
+        }
+
+    fun deleteImageMessages(
+        conversationId: String,
+        messageIds: List<String>,
+        localAccountId: String
+    ) {
+        require(messageIds.isNotEmpty()) { "Selecciona al menos una imagen." }
+        require(messageIds.size == messageIds.toSet().size) {
+            "La selección contiene imágenes duplicadas."
+        }
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            messageIds.forEach { messageId ->
+                val payload = database.rawQuery(
+                    """
+                    SELECT m.encrypted_envelope
+                    FROM messages m
+                    JOIN conversations c ON c.conversation_id = m.conversation_id
+                    WHERE m.message_id = ?
+                      AND m.conversation_id = ?
+                      AND c.local_account_id = ?
+                      AND m.plaintext = ?
+                    """.trimIndent(),
+                    arrayOf(
+                        messageId,
+                        conversationId,
+                        localAccountId,
+                        ChatMessagePayload.IMAGE_PLACEHOLDER
+                    )
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getBlob(0) else null
+                }
+                check(payload?.let { ChatMessagePayload.imageBytes(it) } != null) {
+                    "La imagen seleccionada ya no existe en este chat."
+                }
+                database.delete("pending_packets", "message_id = ?", arrayOf(messageId))
+                check(
+                    database.delete(
+                        "messages",
+                        "message_id = ? AND conversation_id = ?",
+                        arrayOf(messageId, conversationId)
+                    ) == 1
+                ) { "No se pudo eliminar la imagen seleccionada." }
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun pendingPackets(): List<PendingPacket> {
         val cursor = requireDatabase().rawQuery(
             """
@@ -1416,11 +1969,130 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            12 -> {
+                database.beginTransaction()
+                try {
+                    createStickerTables(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            13 -> {
+                database.beginTransaction()
+                try {
+                    createGifTables(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
+        createStickerTables(database)
+        createGifTables(database)
         createProfilePhotoReferences(database)
         createProfileAvatarTables(database)
+    }
+
+    private fun createStickerTables(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sticker_packs (
+                pack_id TEXT PRIMARY KEY NOT NULL,
+                route_server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                local_account_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(route_server_origin, local_account_id, name)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sticker_assets (
+                sticker_id TEXT PRIMARY KEY NOT NULL,
+                pack_id TEXT NOT NULL REFERENCES sticker_packs(pack_id) ON DELETE CASCADE,
+                file_path TEXT NOT NULL,
+                format TEXT NOT NULL CHECK(format IN ('PNG', 'WEBP')),
+                width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 512),
+                height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 512),
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                created_at INTEGER NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS sticker_assets_pack_order
+            ON sticker_assets(pack_id, sort_order, created_at)
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS message_sticker_attachments (
+                message_id TEXT PRIMARY KEY NOT NULL
+                    REFERENCES messages(message_id) ON DELETE CASCADE,
+                route_server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                local_account_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                format TEXT NOT NULL CHECK(format IN ('PNG', 'WEBP')),
+                width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 512),
+                height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 512),
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                sticker_id TEXT
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createGifTables(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS gif_assets (
+                gif_id TEXT PRIMARY KEY NOT NULL,
+                route_server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                local_account_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 1280),
+                height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 1280),
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                created_at INTEGER NOT NULL,
+                CHECK(width * height <= 1228800),
+                UNIQUE(route_server_origin, local_account_id, file_path)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS gif_assets_scope_order
+            ON gif_assets(route_server_origin, local_account_id, created_at)
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS message_gif_attachments (
+                message_id TEXT PRIMARY KEY NOT NULL
+                    REFERENCES messages(message_id) ON DELETE CASCADE,
+                route_server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                local_account_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 1280),
+                height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 1280),
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL CHECK(size_bytes > 0),
+                gif_id TEXT,
+                CHECK(width * height <= 1228800)
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createProfilePhotoReferences(database: SQLiteDatabase) {
@@ -1696,7 +2368,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 12
+        const val DATABASE_VERSION = 14
+        const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"

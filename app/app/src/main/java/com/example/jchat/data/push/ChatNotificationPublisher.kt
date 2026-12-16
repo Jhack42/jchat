@@ -124,6 +124,8 @@ object ChatNotificationPublisher {
                 GENERIC_MESSAGE
             } else if (message.plaintext == com.example.jchat.data.local.ChatMessagePayload.IMAGE_PLACEHOLDER) {
                 "Imagen"
+            } else if (message.plaintext == com.example.jchat.data.local.ChatMessagePayload.STICKER_PLACEHOLDER) {
+                "Sticker"
             } else {
                 message.plaintext.take(MAX_MESSAGE_LENGTH).ifBlank { GENERIC_MESSAGE }
             }
@@ -296,6 +298,8 @@ object ChatNotificationPublisher {
             GENERIC_MESSAGE
         } else if (message.plaintext == com.example.jchat.data.local.ChatMessagePayload.IMAGE_PLACEHOLDER) {
             "Imagen"
+        } else if (message.plaintext == com.example.jchat.data.local.ChatMessagePayload.STICKER_PLACEHOLDER) {
+            "Sticker"
         } else {
             message.plaintext.take(MAX_MESSAGE_LENGTH).ifBlank { GENERIC_MESSAGE }
         }

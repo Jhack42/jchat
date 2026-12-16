@@ -29,8 +29,31 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
 - Envío y recepción de imágenes JPEG en conversaciones mediante el selector
   del sistema; las imágenes se reducen para ajustarse al límite actual de
   mensajes Realtime y se guardan dentro del almacenamiento SQLCipher local.
+- Barra de escritura tipo cápsula con panel de adjuntos y selector de emojis,
+  GIF y stickers. Se pueden importar imágenes como stickers PNG estáticos,
+  recortados al centro y reducidos para enviarse por Realtime, además de
+  importar GIF animados desde el dispositivo; la galería de imágenes sigue
+  enviando JPEG.
+- La biblioteca inicial de stickers usa el paquete local «Mis stickers».
+  Archivos y referencias de mensajes se guardan bajo almacenamiento privado,
+  separados por servidor y cuenta; SQLCipher conserva solo metadatos y rutas.
+  Los stickers enviados se verifican por tamaño, dimensiones y SHA-256 y se
+  guardan localmente al recibirlos. No se agregan endpoints ni tablas de servidor.
+- Los GIF importados se validan y limitan según el máximo del payload Realtime,
+  se guardan como archivos privados separados por servidor y cuenta y se
+  reproducen animados en el chat con Coil. SQLCipher conserva metadatos y rutas;
+  no se agregan endpoints ni tablas de servidor. El selector usa esta biblioteca
+  local; no incluye un catálogo de búsqueda remoto.
+- Galería por conversación con filtros de fotos, videos, documentos y enlaces.
+  Las fotos locales y los enlaces de los mensajes se muestran; videos y
+  documentos indican que todavía no están disponibles.
+- Administración de almacenamiento por conversación: ordena imágenes locales
+  por tamaño o fecha y permite eliminar mensajes con imágenes seleccionados,
+  solo de este dispositivo y tras confirmación. Las copias de otros participantes
+  no se eliminan.
 - Pantalla local de información por conversación, preferencias guardadas de
-  notificaciones/sonido/vibración y visualización del modo E2EE de cada mensaje.
+  notificaciones/sonido/vibración. El modo de cifrado por mensaje se oculta en
+  el chat normal y puede mostrarse desde el modo de desarrollo.
 - Pantalla Mi perfil con los datos guardados localmente y una foto opcional que
   se selecciona con Android Photo Picker. El JPEG optimizado y su miniatura se
   guardan bajo `files/profile/`; SQLCipher almacena únicamente rutas locales.
@@ -111,9 +134,12 @@ global del servidor; Android no permite cambiarla localmente por conversación.
 Los mensajes usan `client_created_at` y `sender_sequence` por dispositivo y
 conversación. Los reintentos conservan ambos valores y `message_id`; la recepción
 deduplica por identificador y ordena con el comparador compartido.
-Cada mensaje incluye un botón para copiar su diagnóstico interno: identificador,
-estado, detalle del resultado, ruta del destinatario y estado devuelto por Rust.
-La información se guarda cifrada junto al mensaje y no incluye el contenido ni
+En Ajustes → Modo de desarrollo se pueden activar herramientas de diagnóstico
+por sección. En Chats, los controles para copiar el diagnóstico interno de un
+mensaje (identificador, estado, detalle del resultado, ruta del destinatario y
+estado devuelto por Rust) y mostrar su modo de cifrado se configuran por
+separado; ambos están ocultos mientras el modo de desarrollo está desactivado.
+El diagnóstico se guarda cifrado junto al mensaje y no incluye el contenido ni
 tokens. La pantalla de información muestra `NONE` o `RAM` como política efectiva
 del servidor; `POSTGRESQL` permanece reservado y deshabilitado.
 El estado local usa `PENDING`, `SENDING`, `QUEUED`, `SENT`, `DELIVERED` y
@@ -134,12 +160,12 @@ lo indica y permite abrir Identidad y recuperación para configurarla; no crea
 claves permanentes silenciosamente. Los identificadores locales del servidor
 los asigna Quarkus.
 
-La app muestra el modo de cifrado guardado por mensaje para que el receptor no
-use la preferencia local del usuario como sustituto de los metadatos del
-remitente. Sin embargo, actualmente no hay mensajes entrantes de Realtime. MLS
-solo existe en `poc/mls-android` y no se integra aquí; el E2EE está desactivado
-y no puede habilitarse como función. La pantalla de información lo señala y
-explica que TLS y SQLCipher no sustituyen E2EE.
+Cuando se activa la opción correspondiente del modo de desarrollo, el chat
+muestra el modo de cifrado registrado en cada mensaje, no una confirmación de
+cifrado efectivo. Actualmente, MLS solo existe en `poc/mls-android` y no se
+integra aquí; el E2EE está desactivado y no puede habilitarse como función. La
+pantalla de información lo señala y explica que TLS y SQLCipher no sustituyen
+E2EE.
 
 Si se desinstala la app, las claves privadas locales se eliminan junto con la
 base cifrada. La identidad sigue existiendo en el servidor, pero la sesión nueva
@@ -165,13 +191,17 @@ Si una operación falla, esa pantalla permite copiar su diagnóstico HTTP y la
 respuesta del servidor; los tokens se redactan antes de copiarlos.
 
 Los ajustes de notificación por conversación se guardan localmente y controlan
-las notificaciones FCM de ese chat. Las imágenes se convierten a JPEG y se
-limitan a 190 KiB para caber en el máximo predeterminado del payload Realtime;
-si el servidor tiene un límite menor, el gateway puede rechazar el envío. El
-contenido de imagen usa el mismo transporte actual que los mensajes, que aún no
-tiene E2EE: no envíes contenido sensible esperando cifrado de extremo a extremo.
-La sección de enlaces se deriva del texto local; envío/recepción de vídeos y
-otros archivos aún no está implementado. También siguen pendientes:
+las notificaciones FCM de ese chat. Las imágenes de galería se convierten a
+JPEG y se limitan a 190 KiB. Los stickers PNG conservan transparencia y su
+envoltura se limita para que la cadena Base64URL no supere 262.144 caracteres,
+el máximo predeterminado del payload Realtime; un servidor con un límite menor
+puede rechazar el envío. Los GIF se limitan con el mismo máximo de Base64URL
+incluyendo su envoltura, y a 1280 × 1280 píxeles. Imágenes, stickers y GIF usan
+el transporte actual, que aún no tiene E2EE: no envíes contenido sensible
+esperando cifrado de extremo a extremo.
+Los stickers animados, favoritos y administración avanzada de paquetes aún no
+están implementados. La sección de enlaces se deriva del texto local; envío y
+recepción de vídeos y otros archivos siguen pendientes:
 
 - incorporación de una identidad portable ya existente a otro servidor;
 - envío, recepción, ACK y sincronización de mensajes mediante Realtime;
@@ -191,7 +221,7 @@ documentado).
 
 - Android Studio con Android SDK 36.1.
 - JDK compatible con Android Gradle Plugin 9.0.1.
-- Android 8.0 (API 26) o posterior.
+- Android 10 (API 29) o posterior.
 - Un backend Quarkus accesible desde el emulador o dispositivo.
 
 La URL del servidor se configura con la propiedad Gradle `jchatBackendUrl`.

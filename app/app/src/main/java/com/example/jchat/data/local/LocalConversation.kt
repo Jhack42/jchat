@@ -58,6 +58,11 @@ data class LocalMessage(
     val deliveryDiagnostic: String? = null
 )
 
+data class StoredImageAttachment(
+    val message: LocalMessage,
+    val sizeBytes: Long
+)
+
 data class ConversationSettings(
     val e2eeEnabled: Boolean,
     val notificationsEnabled: Boolean,
