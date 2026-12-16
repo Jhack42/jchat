@@ -19,8 +19,11 @@ export const metadata: Metadata = {
   description: "Mensajería privada para continuar tus conversaciones.",
   applicationName: "JChat",
   icons: {
-    icon: [{ url: "/img/logo.png", type: "image/png" }],
-    shortcut: [{ url: "/img/logo.png", type: "image/png" }],
+    icon: [
+      { url: "/favicon.ico?v=20261216", type: "image/x-icon" },
+      { url: "/img/logo.png?v=20261216", type: "image/png" },
+    ],
+    shortcut: [{ url: "/favicon.ico?v=20261216", type: "image/x-icon" }],
     apple: [{ url: "/img/logo.png", type: "image/png" }],
   },
 };
