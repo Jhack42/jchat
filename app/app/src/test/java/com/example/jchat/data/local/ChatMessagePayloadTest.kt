@@ -80,7 +80,7 @@ class ChatMessagePayloadTest {
 
     @Test
     fun gifPayloadRoundTripsWithHashDimensionsAndRealtimeLimit() {
-        val gif = gifBytes(ChatMessagePayload.maxGifImageBytes(1, 1))
+        val gif = gifBytes(1024 * 1024)
 
         val payload = ChatMessagePayload.encodeGif(gif)
         val decoded = requireNotNull(ChatMessagePayload.decodeGif(payload))
@@ -90,9 +90,14 @@ class ChatMessagePayloadTest {
         assertEquals(1, decoded.height)
         assertEquals(ChatMessagePayload.sha256(gif), decoded.sha256)
         assertArrayEquals(gif, decoded.bytes)
+        assertTrue(gif.size > ChatMessagePayload.MAX_REALTIME_PAYLOAD_CHARS * 3 / 4)
         assertTrue(
             Base64.getUrlEncoder().withoutPadding().encodeToString(payload).length <=
-                ChatMessagePayload.MAX_REALTIME_PAYLOAD_CHARS
+                ChatMessagePayload.MAX_GIF_REALTIME_PAYLOAD_CHARS
+        )
+        assertEquals(
+            ChatMessagePayload.MAX_GIF_FILE_BYTES,
+            ChatMessagePayload.maxGifImageBytes(1, 1)
         )
     }
 

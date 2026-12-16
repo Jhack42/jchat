@@ -195,10 +195,12 @@ las notificaciones FCM de ese chat. Las imágenes de galería se convierten a
 JPEG y se limitan a 190 KiB. Los stickers PNG conservan transparencia y su
 envoltura se limita para que la cadena Base64URL no supere 262.144 caracteres,
 el máximo predeterminado del payload Realtime; un servidor con un límite menor
-puede rechazar el envío. Los GIF se limitan con el mismo máximo de Base64URL
-incluyendo su envoltura, y a 1280 × 1280 píxeles. Imágenes, stickers y GIF usan
-el transporte actual, que aún no tiene E2EE: no envíes contenido sensible
-esperando cifrado de extremo a extremo.
+puede rechazar el envío. Los GIF admiten hasta 10 MiB por archivo y su payload
+Base64URL hasta 14 MiB; el gateway Realtime también usa 14 MiB por defecto.
+Si el despliegue configura `REALTIME_MAX_MESSAGE_BYTES`, debe permitir al menos
+14.680.064 bytes. Los GIF se limitan además a 1280 × 1280 píxeles. Imágenes,
+stickers y GIF usan el transporte actual, que aún no tiene E2EE: no envíes
+contenido sensible esperando cifrado de extremo a extremo.
 Los stickers animados, favoritos y administración avanzada de paquetes aún no
 están implementados. La sección de enlaces se deriva del texto local; envío y
 recepción de vídeos y otros archivos siguen pendientes:

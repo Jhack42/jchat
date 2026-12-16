@@ -27,7 +27,7 @@ object GifImageProcessor {
                 val count = input.read(buffer)
                 if (count < 0) break
                 require(output.size() + count <= maxBytes) {
-                    "El GIF es demasiado grande para enviarlo por Realtime."
+                    "El GIF supera el límite de 10 MiB para enviarlo por Realtime."
                 }
                 output.write(buffer, 0, count)
             }

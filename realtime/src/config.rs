@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 pub const MINIMUM_RSA_BITS: usize = 2048;
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 14 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessagePersistenceMode {
@@ -88,7 +89,7 @@ impl Settings {
             jwt_public_key,
             admin_token: optional_admin_token()?,
             max_connections_per_device: number("REALTIME_MAX_CONNECTIONS_PER_DEVICE", 3)?,
-            max_message_bytes: number("REALTIME_MAX_MESSAGE_BYTES", 262_144)?,
+            max_message_bytes: number("REALTIME_MAX_MESSAGE_BYTES", DEFAULT_MAX_MESSAGE_BYTES)?,
             outbound_queue_capacity: number("REALTIME_OUTBOUND_QUEUE_CAPACITY", 128)?,
             heartbeat_seconds: number("REALTIME_HEARTBEAT_SECONDS", 20)?,
             heartbeat_timeout_seconds: number("REALTIME_HEARTBEAT_TIMEOUT_SECONDS", 60)?,
@@ -257,13 +258,21 @@ fn number<T: FromStr>(name: &'static str, default: T) -> Result<T, SettingsError
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsError, load_public_key, public_key_path, validate_public_key};
+    use super::{
+        DEFAULT_MAX_MESSAGE_BYTES, SettingsError, load_public_key, public_key_path,
+        validate_public_key,
+    };
     use rand::rngs::OsRng;
     use rsa::{
         RsaPrivateKey,
         pkcs8::{EncodePublicKey, LineEnding},
     };
     use std::{ffi::OsString, path::PathBuf, time::SystemTime};
+
+    #[test]
+    fn default_message_limit_fits_a_ten_mib_gif_and_base64_envelope() {
+        assert_eq!(DEFAULT_MAX_MESSAGE_BYTES, 14 * 1024 * 1024);
+    }
 
     #[test]
     fn uses_internal_public_key_path_when_no_override_is_provided() {

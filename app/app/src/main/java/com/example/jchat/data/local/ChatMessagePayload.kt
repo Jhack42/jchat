@@ -9,6 +9,8 @@ object ChatMessagePayload {
     const val GIF_PLACEHOLDER = "[GIF]"
     const val MAX_IMAGE_BYTES = 190 * 1024
     const val MAX_REALTIME_PAYLOAD_CHARS = 262_144
+    const val MAX_GIF_FILE_BYTES = 10 * 1024 * 1024
+    const val MAX_GIF_REALTIME_PAYLOAD_CHARS = 14 * 1024 * 1024
     private val imageHeader = "JCHAT_IMAGE_V1\n".toByteArray(Charsets.US_ASCII)
     private val stickerHeader = "JCHAT_STICKER_V1\n".toByteArray(Charsets.US_ASCII)
     private val stickerReferenceHeader =
@@ -115,18 +117,21 @@ object ChatMessagePayload {
 
     fun encodeGif(bytes: ByteArray): ByteArray {
         val (width, height) = gifDimensions(bytes)
+        require(bytes.size <= maxGifImageBytes(width, height)) {
+            "El GIF supera el límite de 10 MiB para enviarlo por Realtime."
+        }
         val digest = sha256(bytes)
         val metadata = "GIF\n$width\n$height\n$digest\n".toByteArray(Charsets.US_ASCII)
         val payload = gifHeader + metadata + bytes
-        require(encodedPayloadSize(payload.size) <= MAX_REALTIME_PAYLOAD_CHARS) {
-            "El GIF supera el límite actual de tamaño de Realtime."
+        require(encodedPayloadSize(payload.size) <= MAX_GIF_REALTIME_PAYLOAD_CHARS) {
+            "El GIF supera el límite actual del payload Realtime."
         }
         return payload
     }
 
     fun decodeGif(payload: ByteArray): GifContent? {
         if (!startsWith(payload, gifHeader)) return null
-        require(encodedPayloadSize(payload.size) <= MAX_REALTIME_PAYLOAD_CHARS) {
+        require(encodedPayloadSize(payload.size) <= MAX_GIF_REALTIME_PAYLOAD_CHARS) {
             "El GIF recibido supera el límite actual de Realtime."
         }
         var offset = gifHeader.size
@@ -147,6 +152,9 @@ object ChatMessagePayload {
         require(digest.matches(SHA256_PATTERN)) { "El hash del GIF no es válido." }
         require(offset < payload.size) { "El mensaje GIF no contiene datos." }
         val bytes = payload.copyOfRange(offset, payload.size)
+        require(bytes.size <= MAX_GIF_FILE_BYTES) {
+            "El GIF recibido supera el límite de 10 MiB."
+        }
         val dimensions = gifDimensions(bytes)
         require(dimensions.first == width && dimensions.second == height) {
             "Las dimensiones del GIF no coinciden con sus metadatos."
@@ -195,9 +203,12 @@ object ChatMessagePayload {
         val metadataSize =
             "GIF\n$width\n$height\n${"0".repeat(64)}\n".toByteArray(Charsets.US_ASCII).size
         val headerSize = gifHeader.size + metadataSize
-        var maximum = (MAX_REALTIME_PAYLOAD_CHARS * 3 / 4) - headerSize
+        var maximum = minOf(
+            MAX_GIF_FILE_BYTES,
+            (MAX_GIF_REALTIME_PAYLOAD_CHARS * 3 / 4) - headerSize
+        )
         while (maximum > 0 &&
-            encodedPayloadSize(headerSize + maximum) > MAX_REALTIME_PAYLOAD_CHARS
+            encodedPayloadSize(headerSize + maximum) > MAX_GIF_REALTIME_PAYLOAD_CHARS
         ) {
             maximum -= 1
         }

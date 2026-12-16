@@ -48,6 +48,14 @@ Luego inicia el gateway:
 cargo run --release -- run
 ```
 
+El límite de mensajes `REALTIME_MAX_MESSAGE_BYTES` es 14 MiB
+(`14680064` bytes) por defecto, suficiente para un GIF de hasta 10 MiB codificado
+en Base64URL y el evento WebSocket que lo contiene. Si defines esta variable en
+tu despliegue, usa al menos ese valor y reinicia el gateway. En modo `RAM`, el
+límite predeterminado por destinatario de 16 MiB permite mantener un mensaje
+GIF grande en cola; para más de uno, aumenta ese límite sin superar el máximo
+global configurado.
+
 La modalidad se configura con `REALTIME_MESSAGE_PERSISTENCE_MODE`:
 
 - `NONE` (predeterminado): no conserva mensajes pendientes.
