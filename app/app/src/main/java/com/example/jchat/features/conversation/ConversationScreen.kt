@@ -7,6 +7,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material3.FilledIconButton
@@ -110,6 +113,7 @@ fun ConversationScreen(
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val messageSendError by viewModel.messageSendError.collectAsState()
+    val messageDeletionError by viewModel.messageDeletionError.collectAsState()
     val localStickers by viewModel.localStickers.collectAsState()
     val stickerLibraryError by viewModel.stickerLibraryError.collectAsState()
     val localGifs by viewModel.localGifs.collectAsState()
@@ -122,6 +126,8 @@ fun ConversationScreen(
     var imagePreparationDiagnostic by remember(id) { mutableStateOf<String?>(null) }
     var diagnosticCopied by remember(id) { mutableStateOf(false) }
     var preparingImage by remember(id) { mutableStateOf(false) }
+    var messageToDelete by remember(id) { mutableStateOf<LocalMessage?>(null) }
+    var messageDeleteActionError by remember(id) { mutableStateOf<String?>(null) }
     var menuExpanded by remember(id) { mutableStateOf(false) }
     var attachmentPanelOpen by remember(id) { mutableStateOf(false) }
     var stickerPanelOpen by remember(id) { mutableStateOf(false) }
@@ -314,7 +320,15 @@ fun ConversationScreen(
                     message = it,
                     viewModel = viewModel,
                     showCopyButton = showDevelopmentTools && developmentSettings.showMessageCopy,
-                    showEncryptionStatus = showDevelopmentTools && developmentSettings.showEncryptionStatus
+                    showEncryptionStatus = showDevelopmentTools && developmentSettings.showEncryptionStatus,
+                    onLongPress = {
+                        if (conversations.firstOrNull { conversation -> conversation.id == id }
+                                ?.group == false
+                        ) {
+                            messageDeleteActionError = null
+                            messageToDelete = it
+                        }
+                    }
                 )
             }
         }
@@ -360,6 +374,14 @@ fun ConversationScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
             }
+        }
+        (messageDeleteActionError ?: messageDeletionError)?.let { error ->
+            Text(
+                error,
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -498,6 +520,84 @@ fun ConversationScreen(
             }
         )
     }
+    messageToDelete?.let { message ->
+        val now = System.currentTimeMillis()
+        val canDeleteForEveryone = message.isMine &&
+            !message.isDeletedForEveryone &&
+            now >= message.clientCreatedAt &&
+            now - message.clientCreatedAt <= 60L * 60L * 60L * 1_000L
+        DeleteMessageDialog(
+            canDeleteForEveryone = canDeleteForEveryone,
+            onDismiss = { messageToDelete = null },
+            onDeleteForMe = {
+                scope.launch {
+                    try {
+                        viewModel.deleteMessageLocally(id, message.id)
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (exception: Exception) {
+                        messageDeleteActionError =
+                            exception.message ?: "No se pudo eliminar el mensaje de este dispositivo."
+                    } finally {
+                        messageToDelete = null
+                    }
+                }
+            },
+            onDeleteForEveryone = {
+                scope.launch {
+                    try {
+                        viewModel.deleteMessageForEveryone(id, message.id)
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (exception: Exception) {
+                        messageDeleteActionError =
+                            exception.message ?: "No se pudo eliminar el mensaje para todos."
+                    } finally {
+                        messageToDelete = null
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DeleteMessageDialog(
+    canDeleteForEveryone: Boolean,
+    onDismiss: () -> Unit,
+    onDeleteForMe: () -> Unit,
+    onDeleteForEveryone: () -> Unit
+) {
+    val actionColor = Color(0xFF25D366)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = {
+            Text(
+                "¿Quieres eliminar este mensaje?",
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End
+            ) {
+                if (canDeleteForEveryone) {
+                    TextButton(onClick = onDeleteForEveryone) {
+                        Text("Eliminar para todos", color = actionColor)
+                    }
+                }
+                TextButton(onClick = onDeleteForMe) {
+                    Text("Eliminar para mí", color = actionColor)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancelar", color = actionColor)
+                }
+            }
+        },
+        confirmButton = {}
+    )
 }
 
 private fun buildImageAttachmentDiagnostic(
@@ -534,11 +634,13 @@ private fun buildImageAttachmentDiagnostic(
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun MessageRow(
     message: LocalMessage,
     viewModel: AppViewModel,
     showCopyButton: Boolean,
-    showEncryptionStatus: Boolean
+    showEncryptionStatus: Boolean,
+    onLongPress: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -595,9 +697,20 @@ private fun MessageRow(
                     bottomStart = if (message.isMine) 18.dp else 5.dp
                 )
             ).widthIn(max = 340.dp)
+                .combinedClickable(
+                    enabled = !message.isDeletedForEveryone,
+                    onClick = {},
+                    onLongClick = onLongPress
+                )
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            if (message.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER) {
+            if (message.isDeletedForEveryone) {
+                Text(
+                    "Este mensaje fue eliminado",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = bubbleContentColor.copy(alpha = 0.78f)
+                )
+            } else if (message.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER) {
                 if (imageBitmap == null) {
                     Text(
                         "No se pudo cargar la imagen",

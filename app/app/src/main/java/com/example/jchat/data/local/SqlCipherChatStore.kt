@@ -871,6 +871,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         val database = requireDatabase()
         database.beginTransaction()
         try {
+            val alreadyDeletedForEveryone = database.rawQuery(
+                "SELECT 1 FROM remote_message_deletions WHERE message_id = ?",
+                arrayOf(messageId)
+            ).use { cursor -> cursor.moveToFirst() }
             val messageValues = ContentValues().apply {
                 put("message_id", messageId)
                 put("conversation_id", conversationId)
@@ -882,11 +886,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 acceptedAt?.let { put("accepted_at", it) }
                 deliveredAt?.let { put("delivered_at", it) }
                 serverSequence?.let { put("server_sequence", it) }
-                put("plaintext", plaintext)
-                put("encrypted_envelope", encryptedEnvelope)
+                put(
+                    "plaintext",
+                    if (alreadyDeletedForEveryone) {
+                        DELETED_MESSAGE_PLACEHOLDER
+                    } else {
+                        plaintext
+                    }
+                )
+                put(
+                    "encrypted_envelope",
+                    if (alreadyDeletedForEveryone) byteArrayOf() else encryptedEnvelope
+                )
                 put("delivery_state", deliveryState)
                 put("sender_is_local", if (isMine) 1 else 0)
                 put("encryption_mode", encryptionMode.databaseValue)
+                put("deleted_for_everyone", if (alreadyDeletedForEveryone) 1 else 0)
                 deliveryDiagnostic?.let { put("delivery_diagnostic", it) }
             }
             val existing = database.rawQuery(
@@ -908,7 +923,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 cursor.getString(0) to cursor.getString(1)
             }
             val routeServerOrigin = conversationScope.first
-            stickerAttachment?.let { attachment ->
+            if (!alreadyDeletedForEveryone) stickerAttachment?.let { attachment ->
                 require(attachment.messageId == messageId) {
                     "La referencia del sticker no coincide con el mensaje."
                 }
@@ -920,7 +935,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 }
                 insertMessageSticker(database, attachment)
             }
-            gifAttachment?.let { attachment ->
+            if (!alreadyDeletedForEveryone) gifAttachment?.let { attachment ->
                 require(attachment.messageId == messageId) {
                     "La referencia del GIF no coincide con el mensaje."
                 }
@@ -932,7 +947,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 }
                 insertMessageGif(database, attachment)
             }
-            if (deliveryState == "PENDING" || deliveryState == "QUEUED") {
+            if (!alreadyDeletedForEveryone &&
+                (deliveryState == "PENDING" || deliveryState == "QUEUED")) {
                 val pendingValues = ContentValues().apply {
                     put("message_id", messageId)
                     put("route_server_origin", routeServerOrigin)
@@ -1575,6 +1591,150 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         if (cursor.moveToFirst()) cursor.getString(0) else null
     }
 
+    fun isMessageMarkedDeleted(messageId: String): Boolean =
+        requireDatabase().rawQuery(
+            "SELECT 1 FROM remote_message_deletions WHERE message_id = ?",
+            arrayOf(messageId)
+        ).use { cursor -> cursor.moveToFirst() }
+
+    fun deleteMessageLocally(
+        conversationId: String,
+        messageId: String,
+        localAccountId: String
+    ) {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val exists = database.rawQuery(
+                """
+                SELECT 1 FROM messages m
+                JOIN conversations c ON c.conversation_id = m.conversation_id
+                WHERE m.message_id = ? AND m.conversation_id = ?
+                  AND c.local_account_id = ?
+                """.trimIndent(),
+                arrayOf(messageId, conversationId, localAccountId)
+            ).use { cursor -> cursor.moveToFirst() }
+            check(exists) { "El mensaje ya no existe en este chat." }
+            database.delete("pending_packets", "message_id = ?", arrayOf(messageId))
+            check(
+                database.delete(
+                    "messages",
+                    "message_id = ? AND conversation_id = ?",
+                    arrayOf(messageId, conversationId)
+                ) == 1
+            ) { "No se pudo eliminar el mensaje de este dispositivo." }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun applyMessageDeletion(
+        messageId: String,
+        conversationId: String,
+        localAccountId: String,
+        senderIdentityId: String,
+        senderDeviceId: String,
+        clientCreatedAt: Long,
+        deletedAt: Long,
+        isMine: Boolean
+    ) {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val conversationExists = database.rawQuery(
+                """
+                SELECT 1 FROM conversations
+                WHERE conversation_id = ? AND local_account_id = ?
+                """.trimIndent(),
+                arrayOf(conversationId, localAccountId)
+            ).use { cursor -> cursor.moveToFirst() }
+            check(conversationExists) { "La eliminación pertenece a otro chat o cuenta." }
+            val current = database.rawQuery(
+                """
+                SELECT m.conversation_id, m.sender_identity_ref, m.sender_is_local,
+                       m.client_created_at
+                FROM messages m WHERE m.message_id = ?
+                """.trimIndent(),
+                arrayOf(messageId)
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) null else {
+                    listOf(
+                        cursor.getString(0),
+                        cursor.getString(1),
+                        cursor.getInt(2).toString(),
+                        cursor.getLong(3).toString()
+                    )
+                }
+            }
+            if (current != null) {
+                val senderMatches = if (isMine) {
+                    current[2] == "1"
+                } else {
+                    current[1] == senderIdentityId
+                }
+                check(
+                    current[0] == conversationId &&
+                        senderMatches &&
+                        current[3].toLong() == clientCreatedAt
+                ) { "La solicitud no coincide con el mensaje original." }
+            }
+            database.insertWithOnConflict(
+                "remote_message_deletions",
+                null,
+                ContentValues().apply {
+                    put("message_id", messageId)
+                    put("sender_identity_id", senderIdentityId)
+                    put("client_created_at", clientCreatedAt)
+                    put("deleted_at", deletedAt)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE
+            )
+            if (current != null) {
+                database.update(
+                    "messages",
+                    ContentValues().apply {
+                        put("plaintext", DELETED_MESSAGE_PLACEHOLDER)
+                        put("encrypted_envelope", byteArrayOf())
+                        put("deleted_for_everyone", 1)
+                        putNull("delivery_diagnostic")
+                    },
+                    "message_id = ?",
+                    arrayOf(messageId)
+                )
+                database.delete("pending_packets", "message_id = ?", arrayOf(messageId))
+                database.delete(
+                    "message_sticker_attachments",
+                    "message_id = ?",
+                    arrayOf(messageId)
+                )
+                database.delete("message_gif_attachments", "message_id = ?", arrayOf(messageId))
+            } else {
+                database.insertOrThrow(
+                    "messages",
+                    null,
+                    ContentValues().apply {
+                        put("message_id", messageId)
+                        put("conversation_id", conversationId)
+                        put("sender_identity_ref", senderIdentityId)
+                        put("sender_device_id", senderDeviceId)
+                        put("sender_is_local", if (isMine) 1 else 0)
+                        put("created_at", clientCreatedAt)
+                        put("client_created_at", clientCreatedAt)
+                        put("plaintext", DELETED_MESSAGE_PLACEHOLDER)
+                        put("encrypted_envelope", byteArrayOf())
+                        put("encryption_mode", MessageEncryptionMode.PLAINTEXT.databaseValue)
+                        put("deleted_for_everyone", 1)
+                        put("delivery_state", "DELIVERED")
+                    }
+                )
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun conversationForPeerIdentity(
         localAccountId: String,
         peerIdentityId: String
@@ -1611,6 +1771,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    (SELECT COUNT(*) FROM messages unread
                     WHERE unread.conversation_id = c.conversation_id
                       AND unread.sender_is_local = 0
+                      AND unread.deleted_for_everyone = 0
                       AND unread.read_at IS NULL) AS unread_count
             FROM conversations c
             ${if (localAccountId == null) "" else "WHERE c.local_account_id = ?"}
@@ -1667,7 +1828,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    client_created_at, sender_sequence, accepted_at, delivered_at,
                    server_sequence,
                    plaintext, delivery_state, read_at, sender_is_local, encryption_mode,
-                   delivery_diagnostic
+                   delivery_diagnostic, deleted_for_everyone
             FROM messages
             WHERE conversation_id = ?
             $accountFilter
@@ -1697,7 +1858,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             readAt = if (rows.isNull(11)) null else rows.getLong(11),
                             isMine = rows.getInt(12) == 1,
                             encryptionMode = MessageEncryptionMode.fromDatabase(rows.getString(13)),
-                            deliveryDiagnostic = if (rows.isNull(14)) null else rows.getString(14)
+                            deliveryDiagnostic = if (rows.isNull(14)) null else rows.getString(14),
+                            isDeletedForEveryone = rows.getInt(15) == 1
                         )
                     )
                 }
@@ -1989,6 +2151,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            14 -> {
+                database.beginTransaction()
+                try {
+                    addMessageDeletionColumns(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -1996,6 +2168,30 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createGifTables(database)
         createProfilePhotoReferences(database)
         createProfileAvatarTables(database)
+        addMessageDeletionColumns(database)
+    }
+
+    private fun addMessageDeletionColumns(database: SQLiteDatabase) {
+        val columns = database.rawQuery("PRAGMA table_info(messages)", null).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(cursor.getString(1))
+            }
+        }
+        if ("deleted_for_everyone" !in columns) {
+            database.execSQL(
+                "ALTER TABLE messages ADD COLUMN deleted_for_everyone INTEGER NOT NULL DEFAULT 0"
+            )
+        }
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS remote_message_deletions (
+                message_id TEXT PRIMARY KEY NOT NULL,
+                sender_identity_id TEXT NOT NULL,
+                client_created_at INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createStickerTables(database: SQLiteDatabase) {
@@ -2368,7 +2564,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 14
+        const val DATABASE_VERSION = 15
+        const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"

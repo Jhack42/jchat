@@ -58,6 +58,21 @@ sealed interface RealtimeInboundEvent {
         val senderDeviceId: String
     ) : RealtimeInboundEvent
 
+    data class MessageDeleted(
+        val messageId: String,
+        val conversationId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
+        val recipientIdentityId: String,
+        val clientCreatedAt: Long,
+        val deletedAt: Long
+    ) : RealtimeInboundEvent
+
+    data class MessageDeletionAcknowledgment(
+        val messageId: String,
+        val status: String
+    ) : RealtimeInboundEvent
+
     data class RecipientOnline(
         val recipientIdentityId: String,
         val recipientDeviceId: String
@@ -403,6 +418,21 @@ class RealtimePresenceClient {
             .toString()
     ) ?: false
 
+    fun deleteMessageForEveryone(
+        messageId: String,
+        conversationId: String,
+        recipientIdentityId: String,
+        clientCreatedAt: Long
+    ): Boolean = socket?.send(
+        JSONObject()
+            .put("type", "delete_message")
+            .put("message_id", messageId)
+            .put("conversation_id", conversationId)
+            .put("recipient_identity_id", recipientIdentityId)
+            .put("client_created_at", clientCreatedAt)
+            .toString()
+    ) ?: false
+
     fun publishProfileAvatarPolicy(
         policy: ProfileAvatarPolicy,
         signature: ByteArray
@@ -571,6 +601,19 @@ class RealtimePresenceClient {
                 event.getString("message_id"),
                 event.getString("sender_identity_id"),
                 event.getString("sender_device_id")
+            )
+            "message_deleted" -> RealtimeInboundEvent.MessageDeleted(
+                event.getString("message_id"),
+                event.getString("conversation_id"),
+                event.getString("sender_identity_id"),
+                event.getString("sender_device_id"),
+                event.getString("recipient_identity_id"),
+                event.getLong("client_created_at"),
+                event.getLong("deleted_at")
+            )
+            "message_deletion_ack" -> RealtimeInboundEvent.MessageDeletionAcknowledgment(
+                event.getString("message_id"),
+                event.getString("status")
             )
             "recipient_online" -> RealtimeInboundEvent.RecipientOnline(
                 event.getString("recipient_identity_id"),

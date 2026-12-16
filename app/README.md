@@ -34,6 +34,13 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   recortados al centro y reducidos para enviarse por Realtime, además de
   importar GIF animados desde el dispositivo; la galería de imágenes sigue
   enviando JPEG.
+- Eliminación de mensajes en conversaciones directas desde el menú de pulsación
+  prolongada: «Eliminar para mí» solo borra la copia local y «Eliminar para
+  todos» reemplaza el contenido en dispositivos conectados durante las primeras
+  60 horas. Rust retransmite un evento efímero por el WebSocket; Quarkus y
+  PostgreSQL no guardan mensajes ni eventos de eliminación. Si el destinatario
+  está desconectado, el servidor no conserva la solicitud y no se puede prometer
+  su entrega posterior.
 - La biblioteca inicial de stickers usa el paquete local «Mis stickers».
   Archivos y referencias de mensajes se guardan bajo almacenamiento privado,
   separados por servidor y cuenta; SQLCipher conserva solo metadatos y rutas.

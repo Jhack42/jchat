@@ -65,6 +65,8 @@ class AppViewModel : ViewModel() {
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
     private val _messageSendError = MutableStateFlow<String?>(null)
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
+    private val _messageDeletionError = MutableStateFlow<String?>(null)
+    val messageDeletionError: StateFlow<String?> = _messageDeletionError.asStateFlow()
     private val _localStickers = MutableStateFlow<List<LocalSticker>>(emptyList())
     val localStickers: StateFlow<List<LocalSticker>> = _localStickers.asStateFlow()
     private val _stickerLibraryError = MutableStateFlow<String?>(null)
@@ -188,6 +190,7 @@ class AppViewModel : ViewModel() {
     fun loadMessages(conversationId: String) {
         activeConversationId = conversationId
         _messages.value = emptyList()
+        _messageDeletionError.value = null
         messagesJob?.cancel()
         val revision = messagesRevision
         messagesJob = viewModelScope.launch(Dispatchers.IO) {
@@ -666,6 +669,109 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    suspend fun deleteMessageLocally(conversationId: String, messageId: String) {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        require(store.conversations(accountId).any { it.id == conversationId && !it.group }) {
+            "La conversación no está disponible para eliminar mensajes."
+        }
+        withContext(Dispatchers.IO) {
+            val sticker = store.messageSticker(messageId, accountId)
+            val gif = store.messageGif(messageId, accountId)
+            store.deleteMessageLocally(conversationId, messageId, accountId)
+            sticker?.takeIf { it.filePath.startsWith("received/") }?.let {
+                requireNotNull(mediaFileManager).deleteSticker(
+                    it.serverOrigin,
+                    accountId,
+                    it.filePath
+                )
+            }
+            gif?.takeIf { it.filePath.startsWith("received/") }?.let {
+                requireNotNull(mediaFileManager).deleteGif(
+                    it.serverOrigin,
+                    accountId,
+                    it.filePath
+                )
+            }
+        }
+        refreshActiveConversation(store, accountId)
+    }
+
+    suspend fun deleteMessageForEveryone(conversationId: String, messageId: String) {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        require(!realtimeSessionToken.isNullOrBlank()) {
+            "La sesión Realtime no está disponible."
+        }
+        val conversation = store.conversations(accountId)
+            .firstOrNull { it.id == conversationId && !it.group }
+            ?: error("La conversación directa no está disponible.")
+        val message = store.messages(conversationId, accountId)
+            .firstOrNull { it.id == messageId }
+            ?: error("El mensaje ya no existe en este chat.")
+        require(message.isMine && !message.isDeletedForEveryone) {
+            "Solo puedes eliminar para todos un mensaje que enviaste."
+        }
+        require(System.currentTimeMillis() - message.clientCreatedAt in 0..MESSAGE_DELETE_WINDOW_MILLIS) {
+            "El plazo de 60 horas para eliminar este mensaje ya terminó."
+        }
+        val peerIdentityId = requireNotNull(conversation.peerIdentityId) {
+            "No se encontró la identidad de la otra persona."
+        }
+        val client = requireNotNull(realtimeClient) {
+            "La conexión Realtime no está disponible."
+        }
+        check(
+            client.deleteMessageForEveryone(
+                messageId = messageId,
+                conversationId = conversationId,
+                recipientIdentityId = peerIdentityId,
+                clientCreatedAt = message.clientCreatedAt
+            )
+        ) { "No se pudo enviar la solicitud de eliminación por Realtime." }
+        _messageDeletionError.value = null
+    }
+
+    private suspend fun applyDeletionToLocalMessage(
+        store: SqlCipherChatStore,
+        accountId: String,
+        conversationId: String,
+        messageId: String,
+        senderIdentityId: String,
+        senderDeviceId: String,
+        clientCreatedAt: Long,
+        deletedAt: Long,
+        isMine: Boolean
+    ) {
+        val sticker = store.messageSticker(messageId, accountId)
+        val gif = store.messageGif(messageId, accountId)
+        store.applyMessageDeletion(
+            messageId = messageId,
+            conversationId = conversationId,
+            localAccountId = accountId,
+            senderIdentityId = senderIdentityId,
+            senderDeviceId = senderDeviceId,
+            clientCreatedAt = clientCreatedAt,
+            deletedAt = deletedAt,
+            isMine = isMine
+        )
+        sticker?.takeIf { it.filePath.startsWith("received/") }?.let {
+            requireNotNull(mediaFileManager).deleteSticker(
+                it.serverOrigin,
+                accountId,
+                it.filePath
+            )
+        }
+        gif?.takeIf { it.filePath.startsWith("received/") }?.let {
+            requireNotNull(mediaFileManager).deleteGif(
+                it.serverOrigin,
+                accountId,
+                it.filePath
+            )
+        }
+        refreshActiveConversation(store, accountId)
+    }
+
     private fun sendPayload(
         conversationId: String,
         displayText: String,
@@ -1094,6 +1200,15 @@ class AppViewModel : ViewModel() {
                         )
                         return@launch
                     }
+                    if (store.isMessageMarkedDeleted(event.messageId)) {
+                        realtimeClient?.acknowledge(
+                            event.messageId,
+                            event.senderIdentityId,
+                            event.senderDeviceId
+                        )
+                        refreshActiveConversation(store, accountId)
+                        return@launch
+                    }
                     val payload = try {
                         Base64.getUrlDecoder().decode(event.encryptedPayload)
                     } catch (_: Exception) {
@@ -1286,6 +1401,50 @@ class AppViewModel : ViewModel() {
                     store.markMessageRead(event.messageId)
                     Log.i(TAG, "MESSAGE_READ message_id=${event.messageId}")
                     refreshActiveConversation(store, accountId)
+                    }
+                    is RealtimeInboundEvent.MessageDeleted -> {
+                        val conversation = store.conversations(accountId)
+                            .firstOrNull {
+                                it.id == event.conversationId && !it.group
+                            } ?: return@launch
+                        val ownIdentityId = localIdentityId ?: return@launch
+                        val peerIdentityId = conversation.peerIdentityId ?: return@launch
+                        val senderIsLocal = event.senderIdentityId == ownIdentityId
+                        val participantsMatch = if (senderIsLocal) {
+                            event.recipientIdentityId == peerIdentityId
+                        } else {
+                            event.senderIdentityId == peerIdentityId &&
+                                event.recipientIdentityId == ownIdentityId
+                        }
+                        if (!participantsMatch ||
+                            event.deletedAt < event.clientCreatedAt ||
+                            event.deletedAt - event.clientCreatedAt > MESSAGE_DELETE_WINDOW_MILLIS
+                        ) {
+                            Log.w(
+                                TAG,
+                                "Se ignoró una eliminación Realtime que no coincide " +
+                                    "con los participantes o el plazo."
+                            )
+                            return@launch
+                        }
+                        applyDeletionToLocalMessage(
+                            store = store,
+                            accountId = accountId,
+                            conversationId = conversation.id,
+                            messageId = event.messageId,
+                            senderIdentityId = event.senderIdentityId,
+                            senderDeviceId = event.senderDeviceId,
+                            clientCreatedAt = event.clientCreatedAt,
+                            deletedAt = event.deletedAt,
+                            isMine = senderIsLocal
+                        )
+                    }
+                    is RealtimeInboundEvent.MessageDeletionAcknowledgment -> {
+                        if (event.status == "recipient_offline") {
+                            _messageDeletionError.value =
+                                "La otra persona no está conectada. Sin guardar eventos en el servidor, " +
+                                    "no se puede entregar este borrado más tarde."
+                        }
                     }
                     is RealtimeInboundEvent.RecipientOnline -> {
                         Log.i(
@@ -2253,6 +2412,7 @@ class AppViewModel : ViewModel() {
 
     private companion object {
         const val TAG = "JChatMessaging"
+        const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"
     }

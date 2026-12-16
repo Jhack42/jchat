@@ -94,4 +94,34 @@ class RealtimePresenceClientTest {
         assertEquals("recipient_offline", offline.status)
         assertTrue(accepted.status != offline.status)
     }
+
+    @Test
+    fun parsesEphemeralMessageDeletionAndRecipientAcknowledgment() {
+        val deletion = client.parseInboundEvent(
+            """{"type":"message_deleted","message_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.MessageDeleted(
+                "00000000-0000-4000-8000-000000000001",
+                "conversation-1",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003",
+                "00000000-0000-4000-8000-000000000004",
+                1700000000000,
+                1700000000100
+            ),
+            deletion
+        )
+
+        val acknowledgment = client.parseInboundEvent(
+            """{"type":"message_deletion_ack","message_id":"00000000-0000-4000-8000-000000000001","status":"recipient_offline"}"""
+        )
+        assertEquals(
+            RealtimeInboundEvent.MessageDeletionAcknowledgment(
+                "00000000-0000-4000-8000-000000000001",
+                "recipient_offline"
+            ),
+            acknowledgment
+        )
+    }
 }

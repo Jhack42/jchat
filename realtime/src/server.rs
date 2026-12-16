@@ -30,6 +30,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 const MAX_PROFILE_AVATAR_FRAME_BYTES: usize = 768 * 1024;
+const MESSAGE_DELETE_WINDOW_MILLIS: u64 = 60 * 60 * 60 * 1_000;
 
 #[derive(Clone)]
 struct AppState {
@@ -438,6 +439,60 @@ fn handle_client_event(
         return Err(());
     }
     match event {
+        ClientEvent::DeleteMessage {
+            message_id,
+            conversation_id,
+            recipient_identity_id,
+            client_created_at,
+        } => {
+            let now = now_millis();
+            if !principal.can_send {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "El token no permite eliminar mensajes",
+                );
+                return Ok(());
+            }
+            if conversation_id.trim().is_empty()
+                || conversation_id.len() > 200
+                || recipient_identity_id == principal.identity_id
+                || !is_within_message_delete_window(client_created_at, now)
+            {
+                send_error(
+                    outbound,
+                    "invalid_message_deletion",
+                    "La solicitud de eliminación no es válida o superó las 60 horas",
+                );
+                return Ok(());
+            }
+            let deletion = ServerEvent::MessageDeleted {
+                message_id,
+                conversation_id,
+                sender_identity_id: principal.identity_id,
+                sender_device_id: principal.device_id,
+                recipient_identity_id,
+                client_created_at,
+                deleted_at: now,
+            }
+            .json();
+            state
+                .connections
+                .deliver_identity(principal.identity_id, &deletion);
+            let recipient_notified = state
+                .connections
+                .deliver_identity(recipient_identity_id, &deletion);
+            let acknowledgment = ServerEvent::MessageDeletionAck {
+                message_id,
+                status: if recipient_notified == 0 {
+                    "recipient_offline"
+                } else {
+                    "sent"
+                },
+            }
+            .json();
+            let _ = outbound.try_send(acknowledgment);
+        }
         ClientEvent::ProfileAvatarPolicyUpdate { policy, signature } => {
             if !principal.can_profile {
                 send_error(
@@ -1134,6 +1189,10 @@ fn handle_client_event(
     Ok(())
 }
 
+fn is_within_message_delete_window(client_created_at: u64, now: u64) -> bool {
+    client_created_at <= now && now - client_created_at <= MESSAGE_DELETE_WINDOW_MILLIS
+}
+
 fn notify_pending(
     state: AppState,
     recipient_identity_id: Uuid,
@@ -1249,7 +1308,10 @@ fn valid_profile_hash(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_error, bearer_token, has_valid_admin_bearer};
+    use super::{
+        MESSAGE_DELETE_WINDOW_MILLIS, admin_error, bearer_token, has_valid_admin_bearer,
+        is_within_message_delete_window,
+    };
     use axum::{
         body::to_bytes,
         http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -1299,5 +1361,13 @@ mod tests {
             HeaderValue::from_static("Bearer incorrect-secret"),
         );
         assert!(!has_valid_admin_bearer(&headers, &secret));
+    }
+
+    #[test]
+    fn message_deletion_is_limited_to_sixty_hours_and_rejects_future_timestamps() {
+        let now = MESSAGE_DELETE_WINDOW_MILLIS + 100;
+        assert!(is_within_message_delete_window(100, now));
+        assert!(!is_within_message_delete_window(99, now));
+        assert!(!is_within_message_delete_window(now + 1, now));
     }
 }

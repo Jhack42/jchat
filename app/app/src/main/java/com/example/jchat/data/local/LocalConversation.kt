@@ -55,7 +55,8 @@ data class LocalMessage(
     val readAt: Long?,
     val isMine: Boolean,
     val encryptionMode: MessageEncryptionMode = MessageEncryptionMode.PLAINTEXT,
-    val deliveryDiagnostic: String? = null
+    val deliveryDiagnostic: String? = null,
+    val isDeletedForEveryone: Boolean = false
 )
 
 data class StoredImageAttachment(

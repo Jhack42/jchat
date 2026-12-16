@@ -218,6 +218,76 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun replacesDeletedMessageContentLocallyAndDoesNotRestoreItOnDuplicateDelivery() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val conversationId = "deletion-conversation-$suffix"
+        val messageId = "deletion-message-$suffix"
+        val accountId = "deletion-account-$suffix"
+        val sentAt = System.currentTimeMillis()
+
+        store.open()
+        store.saveServer(serverOrigin, "server-$suffix", null)
+        store.saveConversation(
+            conversationId,
+            serverOrigin,
+            "DIRECT",
+            "Contacto",
+            peerIdentityId = "peer-$suffix",
+            localAccountId = accountId
+        )
+        store.saveMessage(
+            messageId = messageId,
+            conversationId = conversationId,
+            senderIdentityRef = "local",
+            senderDeviceId = "device-$suffix",
+            createdAt = sentAt,
+            plaintext = "contenido privado",
+            encryptedEnvelope = "contenido privado".toByteArray(),
+            deliveryState = "SENT",
+            isMine = true,
+            clientCreatedAt = sentAt
+        )
+
+        store.applyMessageDeletion(
+            messageId = messageId,
+            conversationId = conversationId,
+            localAccountId = accountId,
+            senderIdentityId = "identity-$suffix",
+            senderDeviceId = "device-$suffix",
+            clientCreatedAt = sentAt,
+            deletedAt = sentAt + 1,
+            isMine = true
+        )
+
+        val deletedMessage = store.messages(conversationId, accountId).single()
+        assertEquals("Este mensaje fue eliminado", deletedMessage.plaintext)
+        assertTrue(deletedMessage.isDeletedForEveryone)
+        assertTrue(store.isMessageMarkedDeleted(messageId))
+        assertFalse(
+            store.saveMessage(
+                messageId = messageId,
+                conversationId = conversationId,
+                senderIdentityRef = "local",
+                senderDeviceId = "device-$suffix",
+                createdAt = sentAt,
+                plaintext = "contenido privado",
+                encryptedEnvelope = "contenido privado".toByteArray(),
+                deliveryState = "DELIVERED",
+                isMine = true,
+                clientCreatedAt = sentAt
+            )
+        )
+        assertEquals(
+            "Este mensaje fue eliminado",
+            store.messages(conversationId, accountId).single().plaintext
+        )
+        store.close()
+    }
+
+    @Test
     fun keepsStickerFilesReferencedLocallyAndScopedToServerAndAccount() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

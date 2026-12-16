@@ -27,6 +27,12 @@ pub enum ClientEvent {
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
     },
+    DeleteMessage {
+        message_id: Uuid,
+        conversation_id: String,
+        recipient_identity_id: Uuid,
+        client_created_at: u64,
+    },
     ProfileAvatarPolicyUpdate {
         policy: ProfileAvatarPolicy,
         signature: String,
@@ -82,6 +88,19 @@ pub enum ServerEvent {
         message_id: Uuid,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
+    },
+    MessageDeleted {
+        message_id: Uuid,
+        conversation_id: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        client_created_at: u64,
+        deleted_at: u64,
+    },
+    MessageDeletionAck {
+        message_id: Uuid,
+        status: &'static str,
     },
     RecipientOnline {
         recipient_identity_id: Uuid,
