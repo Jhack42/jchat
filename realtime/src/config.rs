@@ -271,7 +271,22 @@ mod tests {
 
     #[test]
     fn default_message_limit_fits_a_ten_mib_gif_and_base64_envelope() {
-        assert_eq!(DEFAULT_MAX_MESSAGE_BYTES, 14 * 1024 * 1024);
+        let gif_payload_bytes = 10 * 1024 * 1024 + 128;
+        let encoded_payload_chars = (gif_payload_bytes * 8 + 5) / 6;
+        let raw_event = serde_json::json!({
+            "type": "send",
+            "message_id": uuid::Uuid::nil(),
+            "conversation_id": "test",
+            "recipient_identity_id": uuid::Uuid::nil(),
+            "recipient_device_id": uuid::Uuid::nil(),
+            "encrypted_payload": "A".repeat(encoded_payload_chars),
+            "client_created_at": 1,
+            "sender_sequence": 1
+        })
+        .to_string();
+
+        assert!(encoded_payload_chars <= DEFAULT_MAX_MESSAGE_BYTES);
+        assert!(raw_event.len() <= DEFAULT_MAX_MESSAGE_BYTES);
     }
 
     #[test]

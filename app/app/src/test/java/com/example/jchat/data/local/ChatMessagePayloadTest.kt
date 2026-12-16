@@ -102,6 +102,18 @@ class ChatMessagePayloadTest {
     }
 
     @Test
+    fun acceptsGifAtTenMebibyteLimit() {
+        val payload = ChatMessagePayload.encodeGif(
+            gifBytes(ChatMessagePayload.MAX_GIF_FILE_BYTES)
+        )
+
+        assertTrue(
+            ChatMessagePayload.encodedPayloadSize(payload.size) <=
+                ChatMessagePayload.MAX_GIF_REALTIME_PAYLOAD_CHARS
+        )
+    }
+
+    @Test
     fun gifPayloadRejectsInvalidHashDimensionsAndOversizedData() {
         val payload = ChatMessagePayload.encodeGif(gifBytes(32))
         payload[payload.lastIndex - 1] = 1
