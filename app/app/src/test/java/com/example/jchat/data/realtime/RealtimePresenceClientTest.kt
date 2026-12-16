@@ -125,7 +125,7 @@ class RealtimePresenceClientTest {
         )
 
         val confirmation = client.parseInboundEvent(
-            """{"type":"message_deletion_confirmation","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100,"status":"deleted"}"""
+            """{"type":"message_deletion_confirmation","message_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100,"status":"deleted","diagnostic":"SQLiteException: test"}"""
         )
         assertEquals(
             RealtimeInboundEvent.MessageDeletionConfirmation(
@@ -134,7 +134,8 @@ class RealtimePresenceClientTest {
                 "00000000-0000-4000-8000-000000000004",
                 1700000000000,
                 1700000000100,
-                "deleted"
+                "deleted",
+                "SQLiteException: test"
             ),
             confirmation
         )

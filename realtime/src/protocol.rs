@@ -39,6 +39,8 @@ pub enum ClientEvent {
         client_created_at: u64,
         deleted_at: u64,
         status: String,
+        #[serde(default)]
+        diagnostic: Option<String>,
     },
     ProfileAvatarPolicyUpdate {
         policy: ProfileAvatarPolicy,
@@ -116,6 +118,8 @@ pub enum ServerEvent {
         client_created_at: u64,
         deleted_at: u64,
         status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<String>,
     },
     RecipientOnline {
         recipient_identity_id: Uuid,
@@ -241,6 +245,7 @@ mod tests {
             client_created_at: 1_700_000_000_000,
             deleted_at,
             status: "deleted".to_owned(),
+            diagnostic: None,
         }
         .json();
         let decoded: Value = serde_json::from_str(&payload).unwrap();
@@ -264,12 +269,14 @@ mod tests {
             "sender_identity_id": sender_identity_id,
             "client_created_at": 1_700_000_000_000_u64,
             "deleted_at": deleted_at,
-            "status": "deleted"
+            "status": "deleted",
+            "diagnostic": "SQLiteException: test"
         }))
         .unwrap();
         assert!(matches!(
             request,
-            ClientEvent::ConfirmMessageDeletion { status, .. } if status == "deleted"
+            ClientEvent::ConfirmMessageDeletion { status, diagnostic, .. }
+                if status == "deleted" && diagnostic.as_deref() == Some("SQLiteException: test")
         ));
     }
 

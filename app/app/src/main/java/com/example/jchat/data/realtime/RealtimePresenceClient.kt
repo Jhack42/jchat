@@ -84,7 +84,8 @@ sealed interface RealtimeInboundEvent {
         val recipientIdentityId: String,
         val clientCreatedAt: Long,
         val deletedAt: Long,
-        val status: String
+        val status: String,
+        val diagnostic: String?
     ) : RealtimeInboundEvent
 
     data class RecipientOnline(
@@ -452,7 +453,8 @@ class RealtimePresenceClient {
         senderIdentityId: String,
         clientCreatedAt: Long,
         deletedAt: Long,
-        status: String
+        status: String,
+        diagnostic: String? = null
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "confirm_message_deletion")
@@ -461,6 +463,7 @@ class RealtimePresenceClient {
             .put("client_created_at", clientCreatedAt)
             .put("deleted_at", deletedAt)
             .put("status", status)
+            .apply { diagnostic?.let { put("diagnostic", it) } }
             .toString()
     ) ?: false
 
@@ -656,7 +659,8 @@ class RealtimePresenceClient {
                 event.getString("recipient_identity_id"),
                 event.getLong("client_created_at"),
                 event.getLong("deleted_at"),
-                event.getString("status")
+                event.getString("status"),
+                event.optString("diagnostic").takeIf(String::isNotBlank)
             )
             "recipient_online" -> RealtimeInboundEvent.RecipientOnline(
                 event.getString("recipient_identity_id"),

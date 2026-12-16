@@ -499,6 +499,7 @@ fn handle_client_event(
             client_created_at,
             deleted_at,
             status,
+            diagnostic,
         } => {
             if !principal.can_send
                 || sender_identity_id == principal.identity_id
@@ -511,6 +512,9 @@ fn handle_client_event(
                         | "expired"
                         | "apply_failed"
                 )
+                || diagnostic.as_ref().is_some_and(|detail| {
+                    detail.len() > 256 || detail.chars().any(char::is_control)
+                })
             {
                 send_error(
                     outbound,
@@ -526,6 +530,7 @@ fn handle_client_event(
                 client_created_at,
                 deleted_at,
                 status,
+                diagnostic,
             }
             .json();
             state

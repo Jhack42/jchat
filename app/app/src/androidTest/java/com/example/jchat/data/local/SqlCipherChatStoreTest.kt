@@ -324,6 +324,59 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun appliesRemoteDeletionToReceivedMessageUsingTheSenderIdentity() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val suffix = UUID.randomUUID().toString()
+        val serverOrigin = "https://$suffix.invalid"
+        val accountId = "receiver-account-$suffix"
+        val conversationId = "receiver-conversation-$suffix"
+        val messageId = "received-message-$suffix"
+        val senderIdentityId = "sender-identity-$suffix"
+        val sentAt = System.currentTimeMillis()
+
+        store.open()
+        store.saveServer(serverOrigin, "server-$suffix", null)
+        store.saveConversation(
+            conversationId,
+            serverOrigin,
+            "DIRECT",
+            "Remitente",
+            peerIdentityId = senderIdentityId,
+            localAccountId = accountId
+        )
+        store.saveMessage(
+            messageId = messageId,
+            conversationId = conversationId,
+            senderIdentityRef = senderIdentityId,
+            senderDeviceId = "sender-device-$suffix",
+            createdAt = sentAt,
+            plaintext = "contenido recibido",
+            encryptedEnvelope = byteArrayOf(1, 2, 3),
+            deliveryState = "DELIVERED",
+            isMine = false,
+            clientCreatedAt = sentAt
+        )
+
+        store.applyMessageDeletion(
+            messageId = messageId,
+            conversationId = conversationId,
+            localAccountId = accountId,
+            senderIdentityId = senderIdentityId,
+            senderDeviceId = "sender-device-$suffix",
+            clientCreatedAt = sentAt,
+            deletedAt = sentAt + 1,
+            isMine = false
+        )
+
+        val deletedMessage = store.messages(conversationId, accountId).single()
+        assertEquals("Este mensaje fue eliminado", deletedMessage.plaintext)
+        assertTrue(deletedMessage.isDeletedForEveryone)
+        assertTrue(store.isMessageMarkedDeleted(messageId))
+        store.close()
+    }
+
+    @Test
     fun keepsStickerFilesReferencedLocallyAndScopedToServerAndAccount() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

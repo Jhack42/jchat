@@ -976,13 +976,24 @@ class AppViewModel : ViewModel() {
             throw exception
         } catch (exception: Exception) {
             Log.e(TAG, "No se pudo aplicar la eliminación remota.", exception)
+            val technicalDetail = buildDeletionFailureDiagnostic(exception)
+            if (store.isMessageMarkedDeleted(event.messageId)) {
+                updateMessageDeletionDiagnostic(
+                    event.messageId,
+                    peerIdentityId,
+                    "CONFIRMATION_SENT",
+                    "El cambio local se guardó, pero falló una tarea secundaria: $technicalDetail"
+                )
+                sendMessageDeletionConfirmation(event, "deleted", technicalDetail)
+                return
+            }
             updateMessageDeletionDiagnostic(
                 event.messageId,
                 peerIdentityId,
                 "FAILED",
-                "El dispositivo recibió la solicitud, pero no pudo aplicar el cambio local."
+                "No se pudo aplicar el cambio local: $technicalDetail"
             )
-            sendMessageDeletionConfirmation(event, "apply_failed")
+            sendMessageDeletionConfirmation(event, "apply_failed", technicalDetail)
             return
         }
 
@@ -1050,7 +1061,8 @@ class AppViewModel : ViewModel() {
                 "expired" ->
                     "El otro dispositivo rechazó la solicitud porque venció el plazo."
                 "apply_failed" ->
-                    "El otro dispositivo recibió la solicitud, pero no pudo aplicarla."
+                    "El otro dispositivo recibió la solicitud, pero no pudo aplicarla." +
+                        (event.diagnostic?.let { " Detalle: $it" } ?: "")
                 else -> "El otro dispositivo rechazó la eliminación: ${event.status}."
             }
             updateMessageDeletionDiagnostic(
@@ -1125,14 +1137,22 @@ class AppViewModel : ViewModel() {
 
     private fun sendMessageDeletionConfirmation(
         event: RealtimeInboundEvent.MessageDeleted,
-        status: String
+        status: String,
+        diagnostic: String? = null
     ): Boolean = realtimeClient?.confirmMessageDeletion(
         messageId = event.messageId,
         senderIdentityId = event.senderIdentityId,
         clientCreatedAt = event.clientCreatedAt,
         deletedAt = event.deletedAt,
-        status = status
+        status = status,
+        diagnostic = diagnostic
     ) ?: false
+
+    private fun buildDeletionFailureDiagnostic(exception: Exception): String =
+        "${exception.javaClass.simpleName}: " +
+            (exception.message ?: "sin detalle adicional")
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .take(MAX_MESSAGE_DELETION_DIAGNOSTIC_LENGTH)
 
     private fun sendPayload(
         conversationId: String,
@@ -2800,6 +2820,7 @@ class AppViewModel : ViewModel() {
     private companion object {
         const val TAG = "JChatMessaging"
         const val MAX_MESSAGE_DELETION_DIAGNOSTICS = 20
+        const val MAX_MESSAGE_DELETION_DIAGNOSTIC_LENGTH = 180
         const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"
