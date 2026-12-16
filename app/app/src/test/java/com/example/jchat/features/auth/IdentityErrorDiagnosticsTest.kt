@@ -90,7 +90,7 @@ class IdentityErrorDiagnosticsTest {
         )
 
         val diagnostic = buildIdentityErrorDiagnostic(
-            serverUrl = "http://192.168.1.51:8080",
+            serverUrl = "http://jchat_nginx.jakdev.com",
             operation = "Crear identidad segura",
             failure = failure,
             lastCompletedStep = "recovery_key_proof_signed"

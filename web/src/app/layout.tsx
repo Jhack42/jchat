@@ -17,9 +17,11 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "JChat",
   description: "Mensajería privada para continuar tus conversaciones.",
+  applicationName: "JChat",
   icons: {
-    icon: "/img/logo.png",
-    apple: "/img/logo.png",
+    icon: [{ url: "/img/logo.png", type: "image/png" }],
+    shortcut: [{ url: "/img/logo.png", type: "image/png" }],
+    apple: [{ url: "/img/logo.png", type: "image/png" }],
   },
 };
 

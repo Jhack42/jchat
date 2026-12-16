@@ -11,8 +11,8 @@ class RealtimePresenceClientTest {
     @Test
     fun buildsWebSocketUrlThroughNginxForHttpOrigin() {
         assertEquals(
-            "ws://192.168.1.51:8080/ws",
-            client.webSocketUrl("http://192.168.1.51:8080")
+            "ws://jchat_nginx.jakdev.com/ws",
+            client.webSocketUrl("http://jchat_nginx.jakdev.com")
         )
     }
 
