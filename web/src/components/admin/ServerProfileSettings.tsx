@@ -72,6 +72,82 @@ const emptyProfile: ServerProfile = {
   updatedAt: null,
 };
 
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_PIXELS = 4_194_304;
+const SERVER_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/bmp",
+  "image/x-ms-bmp",
+  "image/tiff",
+  "image/tif",
+]);
+const BROWSER_CONVERTED_IMAGE_TYPES = new Set(["image/webp", "image/avif"]);
+const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = {
+  avif: "image/avif",
+  bmp: "image/bmp",
+  gif: "image/gif",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  png: "image/png",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  webp: "image/webp",
+};
+
+function getImageMimeType(file: File) {
+  const declaredType = file.type.toLowerCase();
+  if (declaredType) return declaredType === "image/jpg" ? "image/jpeg" : declaredType;
+  const extension = file.name.toLowerCase().split(".").pop() ?? "";
+  return IMAGE_TYPES_BY_EXTENSION[extension] ?? "";
+}
+
+function encodeImageDataUrl(bytes: Uint8Array, mimeType: string) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return `data:${mimeType};base64,${btoa(binary)}`;
+}
+
+async function createImageDataUrl(file: File, mimeType: string) {
+  if (!BROWSER_CONVERTED_IMAGE_TYPES.has(mimeType)) {
+    return encodeImageDataUrl(new Uint8Array(await file.arrayBuffer()), mimeType);
+  }
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("Tu navegador no puede convertir este formato. Usa PNG o JPEG.");
+  }
+
+  const bitmap = await createImageBitmap(file);
+  try {
+    if (bitmap.width * bitmap.height > MAX_IMAGE_PIXELS) {
+      throw new Error("La imagen no puede superar 4 megapíxeles.");
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("No se pudo preparar la imagen para convertirla.");
+    context.drawImage(bitmap, 0, 0);
+
+    const png = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("No se pudo convertir la imagen a PNG."));
+      }, "image/png");
+    });
+    if (png.size > MAX_IMAGE_BYTES) {
+      throw new Error("La imagen convertida supera el límite de 2 MB.");
+    }
+    return encodeImageDataUrl(new Uint8Array(await png.arrayBuffer()), "image/png");
+  } finally {
+    bitmap.close();
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -264,11 +340,12 @@ export function ServerProfileSettings() {
 
   async function uploadImageFile(file: File | undefined) {
     if (!file || isUploadingImage || isSaving) return;
-    if (file.type !== "image/png" && file.type !== "image/jpeg") {
-      setErrorMessage("Selecciona una imagen PNG o JPEG.");
+    const mimeType = getImageMimeType(file);
+    if (!SERVER_IMAGE_TYPES.has(mimeType) && !BROWSER_CONVERTED_IMAGE_TYPES.has(mimeType)) {
+      setErrorMessage("Formatos admitidos: PNG, JPEG, GIF, BMP, TIFF, WebP y AVIF.");
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
+    if (file.size > MAX_IMAGE_BYTES) {
       setErrorMessage("La imagen no puede superar 2 MB.");
       return;
     }
@@ -276,15 +353,11 @@ export function ServerProfileSettings() {
     setIsUploadingImage(true);
     setErrorMessage("");
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      let binary = "";
-      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-      }
+      const dataUrl = await createImageDataUrl(file, mimeType);
       const response = await fetch("/api/admin/federation/profile/image", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dataUrl: `data:${file.type};base64,${btoa(binary)}` }),
+        body: JSON.stringify({ dataUrl }),
         signal: AbortSignal.timeout(30_000),
       });
       const result = await readBackendResponse(response);
@@ -502,7 +575,7 @@ export function ServerProfileSettings() {
                       )}
                       {isUploadingImage ? "Subiendo…" : "Elegir otra imagen"}
                       <input
-                        accept="image/png,image/jpeg"
+                        accept="image/png,image/jpeg,image/gif,image/bmp,image/x-ms-bmp,image/tiff,image/tif,image/webp,image/avif,.tif,.tiff"
                         className="sr-only"
                         disabled={isUploadingImage || isSaving}
                         onChange={uploadImage}
@@ -515,8 +588,9 @@ export function ServerProfileSettings() {
                   </div>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-[#8696a0]">
-                  PNG o JPEG, máximo 2 MB y 4 megapíxeles. Al cambiarla, la imagen
-                  anterior se reemplaza.
+                  PNG, JPEG, GIF, BMP, TIFF, WebP o AVIF. Máximo 2 MB y 4
+                  megapíxeles. WebP y AVIF se convierten en el navegador; todos
+                  los formatos se guardan como PNG.
                 </p>
               </div>
             </div>

@@ -79,50 +79,48 @@ function PublicServerProfileCard({
 }) {
   return (
     <section
-      aria-label="Información pública del servidor"
-      className="mb-7 rounded-2xl border border-white/15 bg-white/[0.07] p-4 text-left shadow-lg shadow-black/10 backdrop-blur"
+      aria-label="Perfil del servidor"
+      className="relative mb-7 overflow-hidden rounded-3xl border border-slate-200 bg-white p-5 text-left shadow-xl shadow-slate-950/10 dark:border-[#26343b] dark:bg-[#111b21] lg:border-white/15 lg:bg-white/[0.07] lg:shadow-black/10"
     >
-      <div className="flex items-center gap-3">
-        {profile.imagePublished ? (
-          <Image
-            alt=""
-            className="size-12 shrink-0 rounded-xl object-cover"
-            height={48}
-            src="/api/public/server-profile/image"
-            unoptimized
-            width={48}
-          />
-        ) : (
-          <div className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-indigo-400/15 text-indigo-200">
-            <Server aria-hidden="true" className="size-6" />
-          </div>
-        )}
-        <div className="min-w-0">
-          <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-indigo-200">
-            Servidor público
-          </p>
-          <h2 className="truncate text-base font-semibold text-white">
-            {profile.title ?? "Servidor JChat"}
-          </h2>
+      <div className="pointer-events-none absolute -right-10 -top-12 size-36 rounded-full bg-indigo-400/10 blur-2xl lg:bg-indigo-400/20" />
+      <div className="relative flex items-center gap-4">
+        <div className="shrink-0 rounded-[18px] bg-gradient-to-br from-sky-400 via-indigo-500 to-violet-500 p-0.5 shadow-lg shadow-indigo-950/20">
+          {profile.imagePublished ? (
+            <Image
+              alt=""
+              className="size-14 rounded-2xl object-cover"
+              height={56}
+              src="/api/public/server-profile/image"
+              unoptimized
+              width={56}
+            />
+          ) : (
+            <div className="flex size-14 items-center justify-center rounded-2xl bg-slate-50 text-indigo-600 dark:bg-[#202c33] dark:text-[#9d9cff] lg:bg-[#17212b] lg:text-indigo-200">
+              <Server aria-hidden="true" className="size-7" />
+            </div>
+          )}
         </div>
-        {profile.userCount !== undefined && (
-          <div className="ml-auto flex shrink-0 items-center gap-1.5 text-right">
-            <Users aria-hidden="true" className="size-3.5 text-indigo-200" />
-            <p className="text-sm font-semibold text-white">
-              {new Intl.NumberFormat().format(profile.userCount)}
+        <div className="min-w-0">
+          <h2 className="truncate text-lg font-semibold tracking-tight text-slate-950 dark:text-[#e9edef] lg:text-white">
+            {profile.title ?? "JChat"}
+          </h2>
+          {profile.description && (
+            <p className="mt-1 line-clamp-2 text-sm leading-5 text-slate-600 dark:text-[#aebac1] lg:text-slate-300">
+              {profile.description}
             </p>
-          </div>
-        )}
+          )}
+        </div>
       </div>
       {profile.userCount !== undefined && (
-        <p className="mt-1 text-right text-[10px] text-slate-400">
-          {profile.userCount === 1 ? "usuario registrado" : "usuarios registrados"}
-        </p>
-      )}
-      {profile.description && (
-        <p className="mt-3 line-clamp-2 text-xs leading-5 text-slate-300">
-          {profile.description}
-        </p>
+        <div className="relative mt-4 flex items-center gap-2 border-t border-slate-200 pt-3 text-sm text-slate-600 dark:border-[#26343b] dark:text-[#aebac1] lg:border-white/10 lg:text-slate-300">
+          <Users aria-hidden="true" className="size-4 text-indigo-600 dark:text-[#9d9cff] lg:text-indigo-200" />
+          <span>
+            <strong className="font-semibold text-slate-900 dark:text-[#e9edef] lg:text-white">
+              {new Intl.NumberFormat().format(profile.userCount)}
+            </strong>{" "}
+            {profile.userCount === 1 ? "usuario registrado" : "usuarios registrados"}
+          </span>
+        </div>
       )}
     </section>
   );

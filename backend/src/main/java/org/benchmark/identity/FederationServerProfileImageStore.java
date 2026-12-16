@@ -18,6 +18,7 @@ import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
 
@@ -28,8 +29,17 @@ public class FederationServerProfileImageStore {
     private static final int MAX_INPUT_BYTES = 2 * 1024 * 1024;
     private static final long MAX_IMAGE_PIXELS = 4_194_304L;
     private static final int MAX_OUTPUT_BYTES = 12 * 1024 * 1024;
-    private static final String DATA_URL_PNG_PREFIX = "data:image/png;base64,";
-    private static final String DATA_URL_JPEG_PREFIX = "data:image/jpeg;base64,";
+    private static final String BASE64_SEPARATOR = ";base64,";
+    private static final Map<String, String> DATA_URL_FORMATS = Map.of(
+            "image/png", "png",
+            "image/jpeg", "jpeg",
+            "image/jpg", "jpeg",
+            "image/gif", "gif",
+            "image/bmp", "bmp",
+            "image/x-ms-bmp", "bmp",
+            "image/tiff", "tiff",
+            "image/tif", "tiff");
+    private static final String SUPPORTED_FORMATS = "PNG, JPEG, GIF, BMP o TIFF.";
 
     @ConfigProperty(
             name = "federation.server-profile.image-directory",
@@ -51,19 +61,18 @@ public class FederationServerProfileImageStore {
 
     public void saveDataUrl(String value) {
         if (value == null) {
-            throw new ImageException(400, "Selecciona una imagen PNG o JPEG.");
+            throw new ImageException(400, "Selecciona una imagen compatible.");
         }
-        String prefix;
-        String expectedFormat;
-        if (value.startsWith(DATA_URL_PNG_PREFIX)) {
-            prefix = DATA_URL_PNG_PREFIX;
-            expectedFormat = "png";
-        } else if (value.startsWith(DATA_URL_JPEG_PREFIX)) {
-            prefix = DATA_URL_JPEG_PREFIX;
-            expectedFormat = "jpeg";
-        } else {
-            throw new ImageException(400, "La imagen debe ser PNG o JPEG.");
+        int separatorIndex = value.indexOf(BASE64_SEPARATOR);
+        if (!value.startsWith("data:image/") || separatorIndex < 0) {
+            throw new ImageException(400, "La imagen debe ser " + SUPPORTED_FORMATS);
         }
+        String mimeType = value.substring("data:".length(), separatorIndex).toLowerCase(Locale.ROOT);
+        String expectedFormat = DATA_URL_FORMATS.get(mimeType);
+        if (expectedFormat == null) {
+            throw new ImageException(400, "La imagen debe ser " + SUPPORTED_FORMATS);
+        }
+        String prefix = value.substring(0, separatorIndex + BASE64_SEPARATOR.length());
         int maxEncodedLength = ((MAX_INPUT_BYTES + 2) / 3) * 4;
         if (value.length() > prefix.length() + maxEncodedLength) {
             throw new ImageException(413, "La imagen no puede superar 2 MB.");
@@ -221,15 +230,13 @@ public class FederationServerProfileImageStore {
             }
             Iterator<ImageReader> readers = ImageIO.getImageReaders(imageInput);
             if (!readers.hasNext()) {
-                throw new ImageException(400, "El archivo no contiene una imagen PNG o JPEG válida.");
+                throw new ImageException(400, "El archivo no contiene una imagen compatible válida.");
             }
             ImageReader reader = readers.next();
             try {
                 reader.setInput(imageInput, true, true);
                 String actualFormat = reader.getFormatName().toLowerCase(Locale.ROOT);
-                if (expectedFormat != null
-                        && !expectedFormat.equals(actualFormat)
-                        && !("jpeg".equals(expectedFormat) && "jpg".equals(actualFormat))) {
+                if (expectedFormat != null && !matchesExpectedFormat(expectedFormat, actualFormat)) {
                     throw new ImageException(400, "El formato del archivo no coincide con su contenido.");
                 }
                 int width = reader.getWidth(0);
@@ -257,5 +264,11 @@ public class FederationServerProfileImageStore {
         } catch (IOException exception) {
             throw new ImageException(400, "No se pudo leer una imagen compatible.");
         }
+    }
+
+    private static boolean matchesExpectedFormat(String expectedFormat, String actualFormat) {
+        return expectedFormat.equals(actualFormat)
+                || ("jpeg".equals(expectedFormat) && "jpg".equals(actualFormat))
+                || ("tiff".equals(expectedFormat) && "tif".equals(actualFormat));
     }
 }

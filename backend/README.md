@@ -319,8 +319,9 @@ the private key. Once enabled, the
 public descriptor identifies the instance as JChat and only includes the title,
 description, image URL, or total registered account count when that server's
 administrator explicitly enables each field.
-Administrators upload a PNG or JPEG from the server profile settings; it is
-normalized to `server-profile.png` in
+Administrators can upload PNG, JPEG, GIF, BMP, and TIFF images from the server
+profile settings. WebP and AVIF are converted to PNG by the browser before
+upload; all accepted images are normalized to `server-profile.png` in
 `src/main/resources/META-INF/resources/img` when the backend runs from its
 directory. Set `FEDERATION_SERVER_PROFILE_IMAGE_DIRECTORY` to an absolute path
 if the service uses a different working directory or should store uploads

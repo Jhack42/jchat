@@ -36,6 +36,29 @@ class FederationServerProfileImageStoreTest {
     }
 
     @Test
+    void normalizesGifBmpAndTiffIntoPng(@TempDir Path temporaryDirectory) throws Exception {
+        for (String[] format : new String[][] {
+                {"gif", "image/gif"},
+                {"bmp", "image/bmp"},
+                {"tiff", "image/tiff"},
+        }) {
+            FederationServerProfileImageStore store = storeAt(temporaryDirectory.resolve(format[0]));
+            BufferedImage source = new BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB);
+            ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+            assertTrue(ImageIO.write(source, format[0], encoded), format[0]);
+
+            store.saveDataUrl(
+                    "data:" + format[1] + ";base64," + Base64.getEncoder().encodeToString(encoded.toByteArray()));
+
+            BufferedImage normalized = ImageIO.read(
+                    temporaryDirectory.resolve(format[0])
+                            .resolve(FederationServerProfileImageStore.FILE_NAME).toFile());
+            assertEquals(3, normalized.getWidth(), format[0]);
+            assertEquals(2, normalized.getHeight(), format[0]);
+        }
+    }
+
+    @Test
     void readsAnExistingImageWithAnAlternateExtension(@TempDir Path temporaryDirectory) throws Exception {
         FederationServerProfileImageStore store = storeAt(temporaryDirectory);
         BufferedImage source = new BufferedImage(4, 3, BufferedImage.TYPE_INT_RGB);

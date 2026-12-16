@@ -6,6 +6,9 @@ Esta configuracion independiente vive en `nginx/` y enruta:
 - `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
   reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
   `/api/auth/login`.
+- La web solicita el perfil público mediante `/bak/api/public/server-profile`
+  y su imagen mediante `/bak/api/public/server-profile/image`; ambas rutas
+  llegan a Quarkus sin el prefijo `/bak`.
 - `/api/{ruta}` a Quarkus sin cambiar la ruta, para mantener compatibilidad
   con clientes existentes. La web nueva usa `/bak/api/...`.
 - `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
