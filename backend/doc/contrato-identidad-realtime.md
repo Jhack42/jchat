@@ -95,11 +95,14 @@ El JWT dura 300 segundos y lleva `alg=RS256`, `kid=realtime-rsa-1` (configurable
 `iss` único por instancia (recomendado: su `canonicalOrigin`), `aud=jchat-realtime`,
 `sub` igual al UUID local de identidad, `identity_ref` derivada de la clave
 pública de identidad, `device_id` local, `user_id`, `username`, `device_name`,
-`platform`, `session_id` de la sesión de autenticación, `groups`, `permissions`
-(`realtime:connect` y `realtime:send`), `typ=access`, `iat`, `exp` y `jti`
-propio del JWT realtime. El `iss` genérico `quarkus-java-native` no debe
-reutilizarse en despliegues federados. Rust obtiene estos valores únicamente
-del token RS256 validado; no acepta esos identificadores del cliente WebSocket.
+`device_signing_public_key` Base64URL sin padding, `platform`, `session_id` de
+la sesión de autenticación, `groups`, `permissions` (`realtime:connect`,
+`realtime:send` y `realtime:profile`), `typ=access`, `iat`, `exp` y `jti`
+propio del JWT realtime. La clave pública incluida es la que ya está registrada
+para ese `device_id` activo; nunca incluye material privado. El `iss` genérico
+`quarkus-java-native` no debe reutilizarse en despliegues federados. Rust obtiene
+estos valores únicamente del token RS256 validado; no acepta esos
+identificadores del cliente WebSocket.
 
 Quarkus publica la clave pública en `/.well-known/jwks.json`; para emitir estos
 tokens se requieren el PEM público X.509 y el PEM privado PKCS#8 mediante
@@ -114,14 +117,120 @@ subprotocolo `jchat.v1`. En navegadores sin soporte de headers, se permite
 ese valor de logs.
 
 Quarkus expone `GET /api/identities/realtime-route/{userId}` para que Android
-resuelva la identidad local y el dispositivo activo del destinatario antes de
-enviar. El endpoint exige una sesión móvil verificada y no devuelve claves
-privadas. El gateway recibe únicamente `identityId`, `deviceId`, `messageId` y
-el payload opaco.
+resuelva la identidad local y los dispositivos activos del destinatario antes
+de enviar o verificar un manifiesto. El endpoint exige una sesión móvil
+verificada y devuelve `activeDevices` con `deviceId`, `deviceName` y
+`signingPublicKey`; no devuelve claves privadas. Android confía en esta
+asociación porque Quarkus calcula `identityRef` desde la clave de identidad y
+solo incluye dispositivos `ACTIVE` vinculados a esa identidad. Un evento
+Realtime no es por sí solo una fuente de claves confiable.
 
 Los tokens emitidos antes de revocar un dispositivo pueden seguir siendo
 válidos hasta cinco minutos. No existe todavía una lista distribuida de
 revocación o cierre remoto de WebSockets.
+
+## Metadatos de fotos de perfil — Fase 1
+
+La Fase 1 sincroniza exclusivamente estado y metadatos; no transfiere archivos,
+no almacena fotografías en Quarkus o Rust y no cambia el esquema PostgreSQL.
+El único modo de privacidad permitido ahora es `TLS_ONLY`. E2EE aparece como
+opción futura deshabilitada. La fuente del hash en Android es el JPEG optimizado
+local que ya existe en `files/profile/`; el original de la galería no se usa.
+
+### Autoridad y permisos
+
+La cadena de confianza es:
+
+1. `identity_ref` es la huella global de la clave pública Ed25519 de identidad.
+2. `IdentityDevice.identityId` relaciona la clave de firma de cada dispositivo
+   con la identidad local. Un dispositivo solo pasa a `ACTIVE` tras el
+   bootstrap válido o la aprobación firmada por otro dispositivo `ACTIVE`.
+3. Quarkus emite un JWT corto con identidad, dispositivo y clave pública de
+   firma registrados. Rust verifica el JWT RS256 y exige que la firma Ed25519
+   del manifiesto/política corresponda a esa clave y a ese dispositivo.
+4. Android solicita la lista autenticada de dispositivos `ACTIVE` al endpoint
+   anterior y verifica de nuevo firmas, identidad, dispositivo y huella de
+   clave antes de persistir metadatos recibidos.
+
+Los permisos de compartir son una política firmada por el propietario que
+enumera destinatarios por `identity_ref`; no por dispositivo. El propietario
+activa compartir y selecciona contactos desde el perfil. Una conversación,
+una búsqueda por correo o conocer la identidad no autoriza por sí solo.
+Quarkus no es fuente de ACLs; Rust conserva la política solo en memoria y la
+usa para entregar a todos los dispositivos conectados cuya identidad esté
+autorizada. Tras reiniciar Rust, los dispositivos publican nuevamente sus
+políticas. Si falta política, firma válida o versión no conflictiva, Rust
+rechaza la distribución.
+
+### Manifiesto canónico
+
+Los números (`avatar_version`, `image_size_bytes` y `updated_at`) son decimales
+sin ceros iniciales. Los campos se codifican UTF-8 y se separan por LF, sin LF
+final ni normalización Unicode. El mensaje Ed25519 firmado es:
+
+```text
+JCHAT_PROFILE_AVATAR_V1
+<identity_ref>
+<avatar_version>
+<update_id UUID>
+<previous_manifest_hash o cadena vacía>
+<AVAILABLE o REMOVED>
+<image_sha256 o cadena vacía>
+<image_size_bytes>
+<image/jpeg o cadena vacía>
+<updated_at en milisegundos Unix>
+<signing_device_id UUID>
+<signing_key_id dk1:...>
+```
+
+`AVAILABLE` requiere JPEG, tamaño de 1 a 524288 bytes y hash SHA-256 lowercase
+de 64 caracteres hexadecimales. `REMOVED` requiere hash, tamaño y MIME vacíos
+(tamaño cero). La firma se codifica Base64URL sin padding. El hash de estado
+encadena versiones a partir de las primeras diez líneas, sin los campos de
+firma/dispositivo; así un dispositivo autorizado puede volver a firmar el mismo
+estado con su propia clave sin cambiar su versión semántica. `previous_manifest_hash`
+debe coincidir con el hash conocido cuando se recibe la versión siguiente
+contigua. La misma versión con distinto hash es un conflicto y se rechaza. Si
+un receptor estuvo desconectado y se saltó versiones, acepta como checkpoint
+una versión posterior firmada por un dispositivo activo; en ese caso no puede
+verificar la cadena de versiones que no recibió.
+
+### Política canónica y eventos WebSocket
+
+La política firmada utiliza UTF-8, LF y sin LF final:
+
+```text
+JCHAT_PROFILE_AVATAR_POLICY_V1
+<owner_identity_ref>
+<policy_version>
+<previous_policy_hash o cadena vacía>
+TLS_ONLY
+<signing_device_id UUID>
+<signing_key_id dk1:...>
+<recipient_identity_ref ordenado, una línea por identidad>
+```
+
+El hash semántico de política se calcula sobre las primeras cinco líneas más
+las líneas ordenadas de destinatarios; la firma cubre además dispositivo y
+clave. La versión contigua requiere que `previous_policy_hash` coincida con el
+hash local; las versiones saltadas recibidas tras una desconexión se aceptan
+como checkpoint firmado. Un contenido distinto para una versión ya conocida
+se rechaza como conflicto. Los
+eventos de texto `profile_avatar_policy_update`,
+`profile_avatar_publish`, `profile_avatar_sync_request` y
+`profile_avatar_state` solo aceptan manifiestos, hashes, identificadores,
+políticas y firmas. Las notificaciones `profile_avatar_updated` y respuestas
+`profile_avatar_state` incluyen la política firmada para que el receptor pueda
+confirmar su autorización. No existe campo ni evento de transferencia binaria.
+
+Rust mantiene en RAM las versiones/hash actuales y solicitudes pendientes con
+TTL de 60 segundos; no persiste fotos ni manifiestos. Los dispositivos
+reconectados vuelven a publicar política y estado; los receptores comparan
+versión/hash y solicitan sincronización solo de metadatos. Un propietario
+desconectado no genera una transferencia diferida. El estado inicial tras un
+reinicio del gateway es un checkpoint firmado; se detectan regresiones y forks
+una vez que el proceso conoce una versión más reciente. No se ofrece federación
+ni revocación durable entre servidores.
 
 ## Consulta administrativa de conexiones
 

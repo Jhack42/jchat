@@ -6,6 +6,7 @@ use crate::{
         now_millis,
     },
     delivery_store::{MessageDeliveryStore, NoPersistenceStore, PendingMessage, RamMessageStore},
+    profile::{PendingProfileSync, ProfileMetadataRegistry},
     protocol::{ClientEvent, ServerEvent},
 };
 use axum::{
@@ -35,6 +36,7 @@ struct AppState {
     deduplicator: Arc<Deduplicator>,
     deliveries: Arc<DeliveryTracker>,
     presence: Arc<PresenceNotifier>,
+    profile_metadata: Arc<ProfileMetadataRegistry>,
     delivery_store: Arc<dyn MessageDeliveryStore>,
     instance_id: Uuid,
     notification_client: Client,
@@ -59,6 +61,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         deduplicator: Arc::new(Deduplicator::default()),
         deliveries: Arc::new(DeliveryTracker::default()),
         presence: Arc::new(PresenceNotifier::default()),
+        profile_metadata: Arc::new(ProfileMetadataRegistry::default()),
         delivery_store,
         instance_id: Uuid::new_v4(),
         notification_client: Client::new(),
@@ -416,6 +419,335 @@ fn handle_client_event(
 ) -> Result<(), ()> {
     let event: ClientEvent = serde_json::from_str(raw).map_err(|_| ())?;
     match event {
+        ClientEvent::ProfileAvatarPolicyUpdate { policy, signature } => {
+            if !principal.can_profile {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "El token no permite sincronizar perfiles",
+                );
+                return Ok(());
+            }
+            match state
+                .profile_metadata
+                .accept_policy(principal, policy.clone(), &signature)
+            {
+                Ok(update) => {
+                    let status = match update {
+                        crate::profile::MetadataUpdate::Accepted { .. } => "accepted",
+                        crate::profile::MetadataUpdate::Duplicate => "duplicate",
+                    };
+                    let event = ServerEvent::ProfileAvatarPolicyUpdate {
+                        owner_identity_id: principal.identity_id,
+                        owner_user_id: principal.user_id.clone(),
+                        policy,
+                        signature,
+                    }
+                    .json();
+                    state
+                        .connections
+                        .deliver_identity(principal.identity_id, &event);
+                    let _ =
+                        outbound.try_send(ServerEvent::ProfileAvatarPolicyResult { status }.json());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "PROFILE_AVATAR_POLICY_REJECTED",
+                        identity_ref = ?principal.identity_ref,
+                        reason = %error
+                    );
+                    if let Some((current_policy, current_signature)) = state
+                        .profile_metadata
+                        .signed_policy(principal.identity_ref.as_deref().unwrap_or_default())
+                    {
+                        let event = ServerEvent::ProfileAvatarPolicyUpdate {
+                            owner_identity_id: principal.identity_id,
+                            owner_user_id: principal.user_id.clone(),
+                            policy: current_policy,
+                            signature: current_signature,
+                        }
+                        .json();
+                        let _ = outbound.try_send(event);
+                    }
+                    send_error(
+                        outbound,
+                        "profile_policy_rejected",
+                        "La política de perfil no es válida",
+                    );
+                }
+            }
+        }
+        ClientEvent::ProfileAvatarPublish {
+            manifest,
+            signature,
+        } => {
+            if !principal.can_profile {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "El token no permite sincronizar perfiles",
+                );
+                return Ok(());
+            }
+            match state
+                .profile_metadata
+                .accept_manifest(principal, manifest.clone(), &signature)
+            {
+                Ok(update) => {
+                    let status = match update {
+                        crate::profile::MetadataUpdate::Accepted { .. } => "accepted",
+                        crate::profile::MetadataUpdate::Duplicate => "duplicate",
+                    };
+                    if let Some((policy, policy_signature)) =
+                        state.profile_metadata.signed_policy(&manifest.identity_ref)
+                    {
+                        let event = ServerEvent::ProfileAvatarUpdated {
+                            owner_identity_id: principal.identity_id,
+                            owner_user_id: principal.user_id.clone(),
+                            manifest: manifest.clone(),
+                            signature: signature.clone(),
+                            policy,
+                            policy_signature,
+                        }
+                        .json();
+                        state
+                            .connections
+                            .deliver_identity(principal.identity_id, &event);
+                        for recipient in state
+                            .profile_metadata
+                            .authorized_recipients(&manifest.identity_ref)
+                        {
+                            state.connections.deliver_identity_ref(&recipient, &event);
+                        }
+                    }
+                    let _ = outbound.try_send(
+                        ServerEvent::ProfileAvatarResult {
+                            request_id: manifest.update_id,
+                            status,
+                        }
+                        .json(),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "PROFILE_AVATAR_MANIFEST_REJECTED",
+                        identity_ref = %manifest.identity_ref,
+                        avatar_version = manifest.avatar_version,
+                        reason = %error
+                    );
+                    if let (
+                        Some((current_manifest, current_signature)),
+                        Some((current_policy, policy_signature)),
+                    ) = (
+                        state
+                            .profile_metadata
+                            .signed_manifest(&manifest.identity_ref),
+                        state.profile_metadata.signed_policy(&manifest.identity_ref),
+                    ) {
+                        let event = ServerEvent::ProfileAvatarUpdated {
+                            owner_identity_id: principal.identity_id,
+                            owner_user_id: principal.user_id.clone(),
+                            manifest: current_manifest,
+                            signature: current_signature,
+                            policy: current_policy,
+                            policy_signature,
+                        }
+                        .json();
+                        let _ = outbound.try_send(event);
+                    }
+                    send_error(
+                        outbound,
+                        "profile_manifest_rejected",
+                        "El manifiesto de perfil no es válido o está en conflicto",
+                    );
+                }
+            }
+        }
+        ClientEvent::ProfileAvatarSyncRequest {
+            request_id,
+            owner_identity_ref,
+            known_version,
+            known_manifest_hash,
+        } => {
+            if !principal.can_profile
+                || !valid_profile_identity_ref(&owner_identity_ref)
+                || (!known_manifest_hash.is_empty() && !valid_profile_hash(&known_manifest_hash))
+            {
+                send_error(
+                    outbound,
+                    "invalid_profile_sync",
+                    "La solicitud de sincronización no es válida",
+                );
+                return Ok(());
+            }
+            let Some(requester_identity_ref) = principal.identity_ref.as_ref() else {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "La identidad autenticada no tiene referencia global",
+                );
+                return Ok(());
+            };
+            if !state
+                .profile_metadata
+                .is_authorized(&owner_identity_ref, requester_identity_ref)
+            {
+                let _ = outbound.try_send(
+                    ServerEvent::ProfileAvatarSyncStatus {
+                        request_id,
+                        status: "not_authorized",
+                    }
+                    .json(),
+                );
+                return Ok(());
+            }
+            if known_version > 0
+                && state.profile_metadata.manifest_matches(
+                    &owner_identity_ref,
+                    known_version,
+                    &known_manifest_hash,
+                )
+            {
+                let _ = outbound.try_send(
+                    ServerEvent::ProfileAvatarSyncStatus {
+                        request_id,
+                        status: "current",
+                    }
+                    .json(),
+                );
+                return Ok(());
+            }
+            let request = ServerEvent::ProfileAvatarSyncRequest {
+                request_id,
+                requester_identity_ref: requester_identity_ref.clone(),
+                requester_identity_id: principal.identity_id,
+                requester_device_id: principal.device_id,
+                known_version,
+                known_manifest_hash,
+            }
+            .json();
+            if !state.profile_metadata.add_sync_request(
+                request_id,
+                PendingProfileSync {
+                    owner_identity_ref: owner_identity_ref.clone(),
+                    requester_identity_id: principal.identity_id,
+                    requester_device_id: principal.device_id,
+                    requester_identity_ref: requester_identity_ref.clone(),
+                    created_at: std::time::Instant::now(),
+                },
+            ) {
+                send_error(outbound, "duplicate_profile_sync", "La solicitud ya existe");
+                return Ok(());
+            }
+            if state
+                .connections
+                .deliver_identity_ref(&owner_identity_ref, &request)
+                == 0
+            {
+                state.profile_metadata.take_sync_request(request_id);
+                let _ = outbound.try_send(
+                    ServerEvent::ProfileAvatarSyncStatus {
+                        request_id,
+                        status: "owner_offline",
+                    }
+                    .json(),
+                );
+            }
+        }
+        ClientEvent::ProfileAvatarState {
+            request_id,
+            manifest,
+            signature,
+        } => {
+            if !principal.can_profile {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "El token no permite sincronizar perfiles",
+                );
+                return Ok(());
+            }
+            let Some(request) = state.profile_metadata.take_sync_request(request_id) else {
+                send_error(
+                    outbound,
+                    "unknown_profile_sync",
+                    "La solicitud expiró o no existe",
+                );
+                return Ok(());
+            };
+            if request.owner_identity_ref != manifest.identity_ref
+                || request.owner_identity_ref
+                    != principal.identity_ref.as_deref().unwrap_or_default()
+                || !state
+                    .profile_metadata
+                    .is_authorized(&request.owner_identity_ref, &request.requester_identity_ref)
+            {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "La respuesta de perfil no está autorizada",
+                );
+                return Ok(());
+            }
+            if let Err(error) =
+                state
+                    .profile_metadata
+                    .accept_manifest(principal, manifest.clone(), &signature)
+            {
+                tracing::warn!(
+                    event = "PROFILE_AVATAR_SYNC_RESPONSE_REJECTED",
+                    request_id = %request_id,
+                    reason = %error
+                );
+                send_error(
+                    outbound,
+                    "profile_manifest_rejected",
+                    "El manifiesto de perfil no es válido o está en conflicto",
+                );
+                return Ok(());
+            }
+            let Some((policy, policy_signature)) = state
+                .profile_metadata
+                .signed_policy(&request.owner_identity_ref)
+            else {
+                send_error(
+                    outbound,
+                    "missing_profile_policy",
+                    "No existe una política válida",
+                );
+                return Ok(());
+            };
+            let event = ServerEvent::ProfileAvatarState {
+                request_id,
+                owner_identity_id: principal.identity_id,
+                owner_user_id: principal.user_id.clone(),
+                manifest,
+                signature,
+                policy,
+                policy_signature,
+            }
+            .json();
+            if state.connections.deliver(
+                request.requester_identity_id,
+                request.requester_device_id,
+                &event,
+            ) == 0
+            {
+                send_error(
+                    outbound,
+                    "requester_offline",
+                    "El solicitante ya no está conectado",
+                );
+            } else {
+                let _ = outbound.try_send(
+                    ServerEvent::ProfileAvatarResult {
+                        request_id,
+                        status: "delivered",
+                    }
+                    .json(),
+                );
+            }
+        }
         ClientEvent::Send {
             message_id,
             conversation_id,
@@ -825,6 +1157,24 @@ fn persistence_mode_name(mode: MessagePersistenceMode) -> &'static str {
 
 fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'static str) {
     let _ = outbound.try_send(ServerEvent::Error { code, message }.json());
+}
+
+fn valid_profile_identity_ref(value: &str) -> bool {
+    value
+        .strip_prefix("jchat:identity:v1:ed25519-sha256:")
+        .is_some_and(|fingerprint| {
+            fingerprint.len() == 43
+                && fingerprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+}
+
+fn valid_profile_hash(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]

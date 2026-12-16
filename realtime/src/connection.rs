@@ -89,6 +89,22 @@ impl ConnectionManager {
             .sum()
     }
 
+    pub fn deliver_identity_ref(&self, identity_ref: &str, message: &str) -> usize {
+        self.devices
+            .iter()
+            .map(|entry| {
+                entry
+                    .value()
+                    .values()
+                    .filter(|connection| {
+                        connection.info.identity_ref.as_deref() == Some(identity_ref)
+                    })
+                    .filter(|connection| connection.sender.try_send(message.to_owned()).is_ok())
+                    .count()
+            })
+            .sum()
+    }
+
     pub fn connections_for_device(&self, identity_id: Uuid, device_id: Uuid) -> usize {
         self.devices
             .get(&(identity_id, device_id))

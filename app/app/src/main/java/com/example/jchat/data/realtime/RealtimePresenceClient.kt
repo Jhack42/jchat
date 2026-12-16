@@ -62,6 +62,46 @@ sealed interface RealtimeInboundEvent {
         val recipientIdentityId: String,
         val recipientDeviceId: String
     ) : RealtimeInboundEvent
+
+    data class ProfileAvatarPolicyUpdate(
+        val ownerIdentityId: String,
+        val ownerUserId: String?,
+        val policy: ProfileAvatarPolicy,
+        val signature: String
+    ) : RealtimeInboundEvent
+
+    data class ProfileAvatarUpdated(
+        val ownerIdentityId: String,
+        val ownerUserId: String?,
+        val manifest: ProfileAvatarManifest,
+        val signature: String,
+        val policy: ProfileAvatarPolicy,
+        val policySignature: String
+    ) : RealtimeInboundEvent
+
+    data class ProfileAvatarSyncRequest(
+        val requestId: String,
+        val requesterIdentityRef: String,
+        val requesterIdentityId: String,
+        val requesterDeviceId: String,
+        val knownVersion: Long,
+        val knownManifestHash: String
+    ) : RealtimeInboundEvent
+
+    data class ProfileAvatarSyncStatus(
+        val requestId: String,
+        val status: String
+    ) : RealtimeInboundEvent
+
+    data class ProfileAvatarState(
+        val requestId: String,
+        val ownerIdentityId: String,
+        val ownerUserId: String?,
+        val manifest: ProfileAvatarManifest,
+        val signature: String,
+        val policy: ProfileAvatarPolicy,
+        val policySignature: String
+    ) : RealtimeInboundEvent
 }
 
 enum class RealtimeConnectionState {
@@ -362,6 +402,52 @@ class RealtimePresenceClient {
             .toString()
     ) ?: false
 
+    fun publishProfileAvatarPolicy(
+        policy: ProfileAvatarPolicy,
+        signature: ByteArray
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "profile_avatar_policy_update")
+            .put("policy", ProfileAvatarProtocol.policyJson(policy))
+            .put("signature", encodeSignature(signature))
+    )
+
+    fun publishProfileAvatar(manifest: ProfileAvatarManifest, signature: ByteArray): Boolean =
+        sendProfileMetadata(
+            JSONObject()
+                .put("type", "profile_avatar_publish")
+                .put("manifest", ProfileAvatarProtocol.manifestJson(manifest))
+                .put("signature", encodeSignature(signature))
+        )
+
+    fun requestProfileAvatarSync(
+        requestId: String,
+        ownerIdentityRef: String,
+        knownVersion: Long,
+        knownManifestHash: String
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "profile_avatar_sync_request")
+            .put("request_id", requestId)
+            .put("owner_identity_ref", ownerIdentityRef)
+            .put("known_version", knownVersion)
+            .put("known_manifest_hash", knownManifestHash)
+    )
+
+    fun respondProfileAvatarSync(
+        requestId: String,
+        manifest: ProfileAvatarManifest,
+        signature: ByteArray
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "profile_avatar_state")
+            .put("request_id", requestId)
+            .put("manifest", ProfileAvatarProtocol.manifestJson(manifest))
+            .put("signature", encodeSignature(signature))
+    )
+
+    private fun sendProfileMetadata(event: JSONObject): Boolean = socket?.send(event.toString()) ?: false
+
     private suspend fun awaitSocket(
         serverUrl: String,
         accessToken: String,
@@ -481,12 +567,50 @@ class RealtimePresenceClient {
                 event.getString("recipient_identity_id"),
                 event.getString("recipient_device_id")
             )
+            "profile_avatar_policy_update" -> RealtimeInboundEvent.ProfileAvatarPolicyUpdate(
+                event.getString("owner_identity_id"),
+                event.optString("owner_user_id").takeIf(String::isNotBlank),
+                ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
+                event.getString("signature")
+            )
+            "profile_avatar_updated" -> RealtimeInboundEvent.ProfileAvatarUpdated(
+                event.getString("owner_identity_id"),
+                event.optString("owner_user_id").takeIf(String::isNotBlank),
+                ProfileAvatarProtocol.parseManifest(event.getJSONObject("manifest")),
+                event.getString("signature"),
+                ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
+                event.getString("policy_signature")
+            )
+            "profile_avatar_sync_request" -> RealtimeInboundEvent.ProfileAvatarSyncRequest(
+                event.getString("request_id"),
+                event.getString("requester_identity_ref"),
+                event.getString("requester_identity_id"),
+                event.getString("requester_device_id"),
+                event.getLong("known_version"),
+                event.getString("known_manifest_hash")
+            )
+            "profile_avatar_sync_status" -> RealtimeInboundEvent.ProfileAvatarSyncStatus(
+                event.getString("request_id"),
+                event.getString("status")
+            )
+            "profile_avatar_state" -> RealtimeInboundEvent.ProfileAvatarState(
+                event.getString("request_id"),
+                event.getString("owner_identity_id"),
+                event.optString("owner_user_id").takeIf(String::isNotBlank),
+                ProfileAvatarProtocol.parseManifest(event.getJSONObject("manifest")),
+                event.getString("signature"),
+                ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
+                event.getString("policy_signature")
+            )
             else -> null
         }
     } catch (exception: Exception) {
         Log.w(TAG, "Se ignoró un evento Realtime inválido.", exception)
         null
     }
+
+    private fun encodeSignature(signature: ByteArray): String =
+        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(signature)
 
     private fun diagnosticHeader(serverUrl: String, step: String): String = buildString {
         appendLine("captured_at_utc=${Instant.now()}")

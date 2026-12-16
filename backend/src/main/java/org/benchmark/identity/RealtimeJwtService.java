@@ -340,6 +340,7 @@ public class RealtimeJwtService {
             Long userId,
             String username,
             String identityRef,
+            byte[] deviceSigningPublicKey,
             String deviceName,
             String platform,
             String sessionId,
@@ -354,11 +355,13 @@ public class RealtimeJwtService {
         claims.put("user_id", userId.toString());
         claims.put("username", username);
         claims.put("identity_ref", identityRef);
+        claims.put("device_signing_public_key",
+                Base64.getUrlEncoder().withoutPadding().encodeToString(deviceSigningPublicKey));
         claims.put("device_name", deviceName);
         claims.put("platform", platform);
         claims.put("session_id", sessionId);
         claims.put("groups", groups);
-        claims.put("permissions", List.of("realtime:connect", "realtime:send"));
+        claims.put("permissions", List.of("realtime:connect", "realtime:send", "realtime:profile"));
         claims.put("typ", "access");
         claims.put("iat", issuedAt);
         claims.put("exp", expiresAt);

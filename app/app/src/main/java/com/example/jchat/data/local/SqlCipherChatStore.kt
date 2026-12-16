@@ -65,6 +65,23 @@ data class LocalRecoveryState(
     val updatedAt: Long
 )
 
+data class ProfileAvatarContact(
+    val identityRef: String,
+    val serverOrigin: String,
+    val remoteUserId: String,
+    val displayName: String,
+    val allowed: Boolean
+)
+
+data class StoredProfileAvatarMetadata(
+    val identityRef: String,
+    val stateType: String,
+    val version: Long,
+    val stateHash: String,
+    val payloadJson: String,
+    val signature: String
+)
+
 class SqlCipherChatStore(context: Context) : AutoCloseable {
     private val appContext = context.applicationContext
     private val keyPreferences = appContext.getSharedPreferences(KEY_PREFERENCES, Context.MODE_PRIVATE)
@@ -526,6 +543,44 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         return conversationId
     }
 
+    fun profilePhotoPath(serverOrigin: String, remoteUserId: String): String? =
+        requireDatabase().rawQuery(
+            """
+            SELECT image_path
+            FROM local_profile_photos
+            WHERE server_origin = ? AND remote_user_id = ?
+            """.trimIndent(),
+            arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+
+    fun saveProfilePhotoPath(serverOrigin: String, remoteUserId: String, imagePath: String) {
+        require(imagePath.startsWith("profile/") && !imagePath.contains("..")) {
+            "La ruta de la foto de perfil no es válida."
+        }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        ensureServer(normalizedOrigin)
+        upsert(
+            "local_profile_photos",
+            ContentValues().apply {
+                put("server_origin", normalizedOrigin)
+                put("remote_user_id", remoteUserId)
+                put("image_path", imagePath)
+            },
+            "server_origin = ? AND remote_user_id = ?",
+            arrayOf(normalizedOrigin, remoteUserId)
+        )
+    }
+
+    fun clearProfilePhotoPath(serverOrigin: String, remoteUserId: String) {
+        requireDatabase().delete(
+            "local_profile_photos",
+            "server_origin = ? AND remote_user_id = ?",
+            arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
+        )
+    }
+
     fun claimLegacyConversations(serverOrigin: String, localAccountId: String) {
         require(localAccountId.isNotBlank()) { "La cuenta local es requerida." }
         requireDatabase().execSQL(
@@ -573,6 +628,188 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             arrayOf(identityRef, serverOrigin)
         )
     }
+
+    fun saveProfileAvatarContact(
+        ownerIdentityRef: String,
+        contactIdentityRef: String,
+        serverOrigin: String,
+        remoteUserId: String,
+        displayName: String
+    ) {
+        val database = requireDatabase()
+        val values = ContentValues().apply {
+            put("owner_identity_ref", ownerIdentityRef)
+            put("contact_identity_ref", contactIdentityRef)
+            put("server_origin", serverOrigin.trimEnd('/'))
+            put("remote_user_id", remoteUserId)
+            put("display_name", displayName)
+        }
+        database.insertWithOnConflict(
+            "profile_avatar_contacts",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_IGNORE
+        )
+        database.update(
+            "profile_avatar_contacts",
+            ContentValues().apply {
+                put("remote_user_id", remoteUserId)
+                put("display_name", displayName)
+            },
+            "owner_identity_ref = ? AND contact_identity_ref = ? AND server_origin = ?",
+            arrayOf(ownerIdentityRef, contactIdentityRef, serverOrigin.trimEnd('/'))
+        )
+    }
+
+    fun profileAvatarContacts(ownerIdentityRef: String): List<ProfileAvatarContact> =
+        requireDatabase().rawQuery(
+            """
+            SELECT contact_identity_ref, server_origin, remote_user_id, display_name, allowed
+            FROM profile_avatar_contacts
+            WHERE owner_identity_ref = ?
+            ORDER BY display_name COLLATE NOCASE
+            """.trimIndent(),
+            arrayOf(ownerIdentityRef)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        ProfileAvatarContact(
+                            identityRef = cursor.getString(0),
+                            serverOrigin = cursor.getString(1),
+                            remoteUserId = cursor.getString(2),
+                            displayName = cursor.getString(3),
+                            allowed = cursor.getInt(4) != 0
+                        )
+                    )
+                }
+            }
+        }
+
+    fun setProfileAvatarContactAllowed(
+        ownerIdentityRef: String,
+        contactIdentityRef: String,
+        allowed: Boolean
+    ) {
+        val updated = requireDatabase().update(
+            "profile_avatar_contacts",
+            ContentValues().apply { put("allowed", if (allowed) 1 else 0) },
+            "owner_identity_ref = ? AND contact_identity_ref = ?",
+            arrayOf(ownerIdentityRef, contactIdentityRef)
+        )
+        check(updated > 0) { "El contacto de perfil ya no existe." }
+    }
+
+    fun profileAvatarAllowedRecipients(ownerIdentityRef: String): List<String> =
+        requireDatabase().rawQuery(
+            """
+            SELECT contact_identity_ref
+            FROM profile_avatar_contacts
+            WHERE owner_identity_ref = ? AND allowed = 1
+            ORDER BY contact_identity_ref
+            """.trimIndent(),
+            arrayOf(ownerIdentityRef)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.getString(0))
+            }
+        }
+
+    fun applyProfileAvatarPolicyRecipients(
+        ownerIdentityRef: String,
+        recipients: List<String>
+    ) {
+        val allowed = recipients.toSet()
+        profileAvatarContacts(ownerIdentityRef).forEach { contact ->
+            if (contact.allowed != (contact.identityRef in allowed)) {
+                setProfileAvatarContactAllowed(
+                    ownerIdentityRef,
+                    contact.identityRef,
+                    contact.identityRef in allowed
+                )
+            }
+        }
+    }
+
+    fun setProfileAvatarSharingEnabled(
+        localAccountId: String,
+        ownerIdentityRef: String,
+        enabled: Boolean
+    ) {
+        val values = ContentValues().apply {
+            put("local_account_id", localAccountId)
+            put("owner_identity_ref", ownerIdentityRef)
+            put("enabled", if (enabled) 1 else 0)
+            put("privacy_mode", "TLS_ONLY")
+        }
+        upsert(
+            "profile_avatar_sharing_settings",
+            values,
+            "local_account_id = ? AND owner_identity_ref = ?",
+            arrayOf(localAccountId, ownerIdentityRef)
+        )
+    }
+
+    fun profileAvatarSharingEnabled(localAccountId: String, ownerIdentityRef: String): Boolean =
+        requireDatabase().rawQuery(
+            """
+            SELECT enabled FROM profile_avatar_sharing_settings
+            WHERE local_account_id = ? AND owner_identity_ref = ? AND privacy_mode = 'TLS_ONLY'
+            """.trimIndent(),
+            arrayOf(localAccountId, ownerIdentityRef)
+        ).use { cursor -> cursor.moveToFirst() && cursor.getInt(0) != 0 }
+
+    fun saveProfileAvatarMetadata(metadata: StoredProfileAvatarMetadata) {
+        require(metadata.stateType == "POLICY" || metadata.stateType == "MANIFEST") {
+            "Tipo de metadatos de perfil no válido."
+        }
+        val values = ContentValues().apply {
+            put("identity_ref", metadata.identityRef)
+            put("state_type", metadata.stateType)
+            put("version", metadata.version)
+            put("state_hash", metadata.stateHash)
+            put("payload_json", metadata.payloadJson)
+            put("signature", metadata.signature)
+            put("updated_at", System.currentTimeMillis())
+        }
+        upsert(
+            "profile_avatar_metadata",
+            values,
+            "identity_ref = ? AND state_type = ?",
+            arrayOf(metadata.identityRef, metadata.stateType)
+        )
+    }
+
+    fun profileAvatarMetadata(identityRef: String, stateType: String): StoredProfileAvatarMetadata? =
+        requireDatabase().rawQuery(
+            """
+            SELECT version, state_hash, payload_json, signature
+            FROM profile_avatar_metadata
+            WHERE identity_ref = ? AND state_type = ?
+            """.trimIndent(),
+            arrayOf(identityRef, stateType)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            StoredProfileAvatarMetadata(
+                identityRef,
+                stateType,
+                cursor.getLong(0),
+                cursor.getString(1),
+                cursor.getString(2),
+                cursor.getString(3)
+            )
+        }
+
+    fun accountIdentityRef(serverOrigin: String, remoteUserId: String): String? =
+        requireDatabase().rawQuery(
+            """
+            SELECT identity_ref FROM accounts
+            WHERE server_origin = ? AND remote_user_id = ?
+            """.trimIndent(),
+            arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.takeIf(String::isNotBlank) else null
+        }
 
     fun saveConversation(
         conversationId: String,
@@ -854,6 +1091,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         it.peerIdentityId == peerIdentityId
     }
 
+    fun senderDisplayName(conversationId: String, identityRef: String): String? =
+        requireDatabase().rawQuery(
+            """
+            SELECT c.display_name
+            FROM conversation_members m
+            JOIN contacts c
+              ON c.identity_ref = m.identity_ref
+             AND c.server_origin = m.server_origin
+            WHERE m.conversation_id = ? AND m.identity_ref = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(conversationId, identityRef)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+
     fun conversations(localAccountId: String? = null): List<LocalConversation> {
         val query = """
             SELECT c.conversation_id, c.title, c.kind, c.last_activity_at,
@@ -863,7 +1116,11 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    c.peer_remote_user_id, c.peer_identity_id, c.peer_device_id,
                    c.persistence_mode,
                    c.e2ee_enabled, c.notifications_enabled,
-                   c.notification_sound_uri, c.vibration_enabled
+                   c.notification_sound_uri, c.vibration_enabled,
+                   (SELECT COUNT(*) FROM messages unread
+                    WHERE unread.conversation_id = c.conversation_id
+                      AND unread.sender_is_local = 0
+                      AND unread.read_at IS NULL) AS unread_count
             FROM conversations c
             ${if (localAccountId == null) "" else "WHERE c.local_account_id = ?"}
             ORDER BY c.last_activity_at DESC
@@ -889,7 +1146,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             e2eeEnabled = rows.getInt(9) == 1,
                             notificationsEnabled = rows.getInt(10) == 1,
                             notificationSoundUri = if (rows.isNull(11)) null else rows.getString(11),
-                            vibrationEnabled = rows.getInt(12) == 1
+                            vibrationEnabled = rows.getInt(12) == 1,
+                            unreadCount = rows.getInt(13)
                         )
                     )
                 }
@@ -897,7 +1155,21 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
-    fun messages(conversationId: String): List<LocalMessage> {
+    fun messages(
+        conversationId: String,
+        localAccountId: String? = null
+    ): List<LocalMessage> {
+        val accountFilter = if (localAccountId == null) {
+            ""
+        } else {
+            """
+            AND EXISTS (
+                SELECT 1 FROM conversations c
+                WHERE c.conversation_id = messages.conversation_id
+                  AND c.local_account_id = ?
+            )
+            """.trimIndent()
+        }
         val cursor = requireDatabase().rawQuery(
             """
             SELECT message_id, sender_identity_ref, sender_device_id, created_at,
@@ -907,11 +1179,13 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    delivery_diagnostic
             FROM messages
             WHERE conversation_id = ?
+            $accountFilter
             ORDER BY client_created_at, sender_identity_ref,
                      COALESCE(sender_device_id, ''), COALESCE(sender_sequence, 0),
                      message_id
             """.trimIndent(),
-            arrayOf(conversationId)
+            if (localAccountId == null) arrayOf(conversationId)
+            else arrayOf(conversationId, localAccountId)
         )
         val messages = cursor.use { rows ->
             buildList {
@@ -939,6 +1213,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             }
         }
         return messages.sortedByMessageOrder()
+    }
+
+    fun imageAttachment(messageId: String): ByteArray? {
+        val payload = requireDatabase().rawQuery(
+            "SELECT encrypted_envelope FROM messages WHERE message_id = ?",
+            arrayOf(messageId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getBlob(0) else null
+        } ?: return null
+        return ChatMessagePayload.imageBytes(payload)
     }
 
     fun pendingPackets(): List<PendingPacket> {
@@ -1114,9 +1398,84 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            10 -> {
+                database.beginTransaction()
+                try {
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            11 -> {
+                database.beginTransaction()
+                try {
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
+        createProfilePhotoReferences(database)
+        createProfileAvatarTables(database)
+    }
+
+    private fun createProfilePhotoReferences(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_profile_photos (
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                image_path TEXT NOT NULL,
+                PRIMARY KEY(server_origin, remote_user_id)
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createProfileAvatarTables(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS profile_avatar_metadata (
+                identity_ref TEXT NOT NULL,
+                state_type TEXT NOT NULL CHECK(state_type IN ('POLICY', 'MANIFEST')),
+                version INTEGER NOT NULL CHECK(version > 0),
+                state_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(identity_ref, state_type)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS profile_avatar_contacts (
+                owner_identity_ref TEXT NOT NULL,
+                contact_identity_ref TEXT NOT NULL,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                allowed INTEGER NOT NULL DEFAULT 0 CHECK(allowed IN (0, 1)),
+                PRIMARY KEY(owner_identity_ref, contact_identity_ref, server_origin)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS profile_avatar_sharing_settings (
+                local_account_id TEXT NOT NULL,
+                owner_identity_ref TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+                privacy_mode TEXT NOT NULL DEFAULT 'TLS_ONLY'
+                    CHECK(privacy_mode IN ('TLS_ONLY')),
+                PRIMARY KEY(local_account_id, owner_identity_ref)
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createIdentityKeyTables(database: SQLiteDatabase) {
@@ -1337,7 +1696,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 10
+        const val DATABASE_VERSION = 12
         const val KEY_PREFERENCES = "jchat_local_database"
         const val ENCRYPTED_KEY = "wrapped_database_key"
         const val KEY_ALIAS = "jchat_local_database_key"

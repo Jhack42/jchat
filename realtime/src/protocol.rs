@@ -1,3 +1,4 @@
+use crate::profile::{ProfileAvatarManifest, ProfileAvatarPolicy};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -25,6 +26,25 @@ pub enum ClientEvent {
         message_id: Uuid,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
+    },
+    ProfileAvatarPolicyUpdate {
+        policy: ProfileAvatarPolicy,
+        signature: String,
+    },
+    ProfileAvatarPublish {
+        manifest: ProfileAvatarManifest,
+        signature: String,
+    },
+    ProfileAvatarSyncRequest {
+        request_id: Uuid,
+        owner_identity_ref: String,
+        known_version: u64,
+        known_manifest_hash: String,
+    },
+    ProfileAvatarState {
+        request_id: Uuid,
+        manifest: ProfileAvatarManifest,
+        signature: String,
     },
 }
 
@@ -65,6 +85,48 @@ pub enum ServerEvent {
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
     },
+    ProfileAvatarPolicyUpdate {
+        owner_identity_id: Uuid,
+        owner_user_id: Option<String>,
+        policy: ProfileAvatarPolicy,
+        signature: String,
+    },
+    ProfileAvatarPolicyResult {
+        status: &'static str,
+    },
+    ProfileAvatarUpdated {
+        owner_identity_id: Uuid,
+        owner_user_id: Option<String>,
+        manifest: ProfileAvatarManifest,
+        signature: String,
+        policy: ProfileAvatarPolicy,
+        policy_signature: String,
+    },
+    ProfileAvatarResult {
+        request_id: Uuid,
+        status: &'static str,
+    },
+    ProfileAvatarSyncRequest {
+        request_id: Uuid,
+        requester_identity_ref: String,
+        requester_identity_id: Uuid,
+        requester_device_id: Uuid,
+        known_version: u64,
+        known_manifest_hash: String,
+    },
+    ProfileAvatarSyncStatus {
+        request_id: Uuid,
+        status: &'static str,
+    },
+    ProfileAvatarState {
+        request_id: Uuid,
+        owner_identity_id: Uuid,
+        owner_user_id: Option<String>,
+        manifest: ProfileAvatarManifest,
+        signature: String,
+        policy: ProfileAvatarPolicy,
+        policy_signature: String,
+    },
     Error {
         code: &'static str,
         message: &'static str,
@@ -80,6 +142,7 @@ impl ServerEvent {
 #[cfg(test)]
 mod tests {
     use super::ServerEvent;
+    use crate::profile::ProfileAvatarManifest;
     use serde_json::Value;
     use uuid::Uuid;
 
@@ -148,5 +211,47 @@ mod tests {
             recipient_device_id.to_string()
         );
         assert!(decoded.get("encrypted_payload").is_none());
+    }
+
+    #[test]
+    fn profile_avatar_events_contain_metadata_without_image_bytes() {
+        let manifest = ProfileAvatarManifest {
+            identity_ref: "jchat:identity:v1:ed25519-sha256:".to_owned() + &"A".repeat(43),
+            avatar_version: 1,
+            update_id: Uuid::from_u128(1),
+            previous_manifest_hash: String::new(),
+            status: "AVAILABLE".to_owned(),
+            image_sha256: "a".repeat(64),
+            image_size_bytes: 123,
+            mime_type: "image/jpeg".to_owned(),
+            updated_at: 1_700_000_000_000,
+            signing_device_id: Uuid::from_u128(2),
+            signing_key_id: "dk1:example".to_owned(),
+        };
+        let payload = ServerEvent::ProfileAvatarUpdated {
+            owner_identity_id: Uuid::from_u128(4),
+            owner_user_id: Some("42".to_owned()),
+            manifest,
+            signature: "signature".to_owned(),
+            policy: crate::profile::ProfileAvatarPolicy {
+                owner_identity_ref: "jchat:identity:v1:ed25519-sha256:".to_owned()
+                    + &"A".repeat(43),
+                policy_version: 1,
+                previous_policy_hash: String::new(),
+                privacy_mode: "TLS_ONLY".to_owned(),
+                recipient_identity_refs: vec![],
+                signing_device_id: Uuid::from_u128(2),
+                signing_key_id: "dk1:example".to_owned(),
+            },
+            policy_signature: "policy-signature".to_owned(),
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["type"], "profile_avatar_updated");
+        assert_eq!(decoded["manifest"]["avatar_version"], 1);
+        assert_eq!(decoded["manifest"]["image_size_bytes"], 123);
+        assert!(decoded.get("image_bytes").is_none());
+        assert!(!payload.contains("binary"));
     }
 }

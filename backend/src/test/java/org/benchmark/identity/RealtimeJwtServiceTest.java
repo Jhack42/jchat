@@ -193,6 +193,7 @@ class RealtimeJwtServiceTest {
                 42L,
                 "alice",
                 "jchat:identity:v1:ed25519-sha256:" + "A".repeat(43),
+                new byte[32],
                 "Android phone",
                 "ANDROID",
                 "auth-session-1",
@@ -207,6 +208,9 @@ class RealtimeJwtServiceTest {
         assertEquals("42", claims.get("user_id"));
         assertEquals("alice", claims.get("username"));
         assertEquals("jchat:identity:v1:ed25519-sha256:" + "A".repeat(43), claims.get("identity_ref"));
+        assertEquals(Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]),
+                claims.get("device_signing_public_key"));
+        assertTrue(((List<?>) claims.get("permissions")).contains("realtime:profile"));
         assertEquals("Android phone", claims.get("device_name"));
         assertEquals("ANDROID", claims.get("platform"));
         assertEquals("auth-session-1", claims.get("session_id"));

@@ -104,6 +104,11 @@ object IdentityKeyService {
         }
     }
 
+    fun deviceKeyId(publicKey: ByteArray): String {
+        require(publicKey.size == SEED_BYTES) { "La clave pública de dispositivo debe tener 32 bytes." }
+        return keyId(DEVICE_KEY_ID_DOMAIN, publicKey, "dk1:")
+    }
+
     private fun publicKey(seed: ByteArray): ByteArray =
         Ed25519PrivateKeyParameters(seed, 0).generatePublicKey().encoded
 

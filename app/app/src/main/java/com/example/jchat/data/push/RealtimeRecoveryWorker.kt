@@ -9,6 +9,7 @@ import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.local.SqlCipherChatStore
+import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import java.util.Base64
@@ -34,7 +35,7 @@ class RealtimeRecoveryWorker(
             val store = (appContext as JChatApplication).localChatStore
             val recovered = client.recoverOnce(serverUrl, accessToken) { event ->
                 if (event is RealtimeInboundEvent.Delivery) {
-                    receiveDelivery(store, account.id, event, client)
+                    receiveDelivery(store, account.id, serverUrl, event, client)
                 }
             }
             if (recovered) {
@@ -54,6 +55,7 @@ class RealtimeRecoveryWorker(
     private fun receiveDelivery(
         store: SqlCipherChatStore,
         accountId: String,
+        serverOrigin: String,
         event: RealtimeInboundEvent.Delivery,
         client: RealtimePresenceClient
     ) {
@@ -64,9 +66,9 @@ class RealtimeRecoveryWorker(
         } catch (_: Exception) {
             return
         }
-        val plaintext = String(payload, Charsets.UTF_8)
+        val plaintext = ChatMessagePayload.displayText(payload)
         val now = System.currentTimeMillis()
-        store.saveMessage(
+        val inserted = store.saveMessage(
             messageId = event.messageId,
             conversationId = conversation.id,
             senderIdentityRef = event.senderIdentityId,
@@ -88,6 +90,16 @@ class RealtimeRecoveryWorker(
             event.senderDeviceId
         )
         Log.i(TAG, "ANDROID_MESSAGE_ACKNOWLEDGED")
+        if (inserted) {
+            ChatNotificationPublisher.showRecovered(
+                applicationContext,
+                store,
+                serverOrigin,
+                accountId,
+                conversation.id
+            )
+            Log.i(TAG, "ANDROID_NOTIFICATION_SHOWN")
+        }
     }
 
     private companion object {

@@ -103,15 +103,21 @@ public class IdentityResource {
                                 + "AND d.status = 'ACTIVE' ORDER BY d.createdAt DESC",
                         IdentityDevice.class)
                 .setParameter("identityId", identity.id)
-                .setMaxResults(1)
                 .getResultList();
         require(!devices.isEmpty(), 409, "El destinatario no tiene un dispositivo activo");
         IdentityDevice device = devices.get(0);
+        List<Map<String, Object>> activeDevices = devices.stream()
+                .map(activeDevice -> Map.<String, Object>of(
+                        "deviceId", activeDevice.id,
+                        "deviceName", activeDevice.name == null ? "" : activeDevice.name,
+                        "signingPublicKey", IdentityCrypto.encode(activeDevice.signingPublicKey)))
+                .toList();
         return Map.of(
                 "identityId", identity.id,
                 "identityRef", IdentityCrypto.identityRef(identity.publicKey),
                 "deviceId", device.id,
-                "deviceName", device.name == null ? "" : device.name);
+                "deviceName", device.name == null ? "" : device.name,
+                "activeDevices", activeDevices);
     }
 
     @POST
@@ -487,6 +493,7 @@ public class IdentityResource {
                 user.id,
                 user.username,
                 IdentityCrypto.identityRef(identity.publicKey),
+                device.signingPublicKey,
                 device.name,
                 device.type,
                 session.id,

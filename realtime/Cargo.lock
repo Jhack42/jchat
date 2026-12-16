@@ -614,11 +614,13 @@ name = "jchat-realtime"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "dashmap",
  "futures-util",
  "jsonwebtoken",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rsa",
  "serde",
  "serde_json",

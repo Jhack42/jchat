@@ -98,7 +98,8 @@ data class RealtimeRoute(
     val identityId: String,
     val identityRef: String,
     val deviceId: String,
-    val deviceName: String
+    val deviceName: String,
+    val activeDevices: List<RemoteIdentityDevice> = emptyList()
 )
 
 data class RealtimeMessagePolicy(
@@ -430,7 +431,18 @@ object JChatApi {
                 identityId = response.getString("identityId"),
                 identityRef = response.getString("identityRef"),
                 deviceId = response.getString("deviceId"),
-                deviceName = response.optString("deviceName")
+                deviceName = response.optString("deviceName"),
+                activeDevices = response.optJSONArray("activeDevices")?.let { devices ->
+                    (0 until devices.length()).map { index ->
+                        val device = devices.getJSONObject(index)
+                        RemoteIdentityDevice(
+                            deviceId = device.getString("deviceId"),
+                            signingPublicKey = device.getString("signingPublicKey"),
+                            status = "ACTIVE",
+                            name = device.optString("deviceName")
+                        )
+                    }
+                }.orEmpty()
             )
     }
 

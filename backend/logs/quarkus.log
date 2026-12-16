@@ -1,4 +1,4 @@
-2026-12-15 11:43:39 [Test worker] DEBUG java.lang.Runtime - Runtime.exit() called with status: 0: java.lang.Throwable: Runtime.exit(0)
+2026-12-15 21:32:33 [Test worker] DEBUG java.lang.Runtime - Runtime.exit() called with status: 0: java.lang.Throwable: Runtime.exit(0)
 	at java.base/java.lang.Shutdown.logRuntimeExit(Shutdown.java:179)
 	at java.base/java.lang.Shutdown.exit(Shutdown.java:160)
 	at java.base/java.lang.Runtime.exit(Runtime.java:188)

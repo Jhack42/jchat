@@ -1,4 +1,6 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, decode_header};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -35,6 +37,8 @@ struct Claims {
     #[serde(default)]
     device_name: Option<String>,
     #[serde(default)]
+    device_signing_public_key: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     platform: Option<String>,
@@ -50,6 +54,8 @@ struct Claims {
 pub struct Principal {
     pub identity_id: Uuid,
     pub device_id: Uuid,
+    pub device_signing_public_key: Option<Vec<u8>>,
+    pub device_signing_key_id: Option<String>,
     pub user_id: Option<String>,
     pub username: Option<String>,
     pub identity_ref: Option<String>,
@@ -58,6 +64,7 @@ pub struct Principal {
     pub platform: Option<String>,
     pub jti: Option<String>,
     pub can_send: bool,
+    pub can_profile: bool,
 }
 
 impl TokenValidator {
@@ -90,6 +97,28 @@ impl TokenValidator {
         let token_data =
             decode::<Claims>(token, &self.key, &validation).map_err(|_| AuthError::InvalidToken)?;
         let claims = token_data.claims;
+        if claims
+            .device_signing_public_key
+            .as_ref()
+            .is_some_and(|encoded| encoded.len() != 43)
+        {
+            return Err(AuthError::InvalidClaims);
+        }
+        let device_signing_public_key = claims
+            .device_signing_public_key
+            .as_deref()
+            .map(|encoded| {
+                URL_SAFE_NO_PAD
+                    .decode(encoded)
+                    .map_err(|_| AuthError::InvalidClaims)
+            })
+            .transpose()?;
+        if device_signing_public_key
+            .as_ref()
+            .is_some_and(|public_key| public_key.len() != 32)
+        {
+            return Err(AuthError::InvalidClaims);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| AuthError::InvalidToken)?
@@ -128,6 +157,8 @@ impl TokenValidator {
         Ok(Principal {
             identity_id: Uuid::parse_str(&claims.sub).map_err(|_| AuthError::InvalidClaims)?,
             device_id: Uuid::parse_str(&claims.device_id).map_err(|_| AuthError::InvalidClaims)?,
+            device_signing_key_id: device_signing_public_key.as_deref().map(device_key_id),
+            device_signing_public_key,
             user_id: claims.user_id,
             username: claims.username,
             identity_ref: claims.identity_ref,
@@ -139,8 +170,31 @@ impl TokenValidator {
                 .permissions
                 .iter()
                 .any(|permission| permission == "realtime:send"),
+            can_profile: claims
+                .permissions
+                .iter()
+                .any(|permission| permission == "realtime:profile"),
         })
     }
+}
+
+impl Principal {
+    pub fn verify_device_signature(&self, message: &[u8], signature: &[u8]) -> bool {
+        self.device_signing_public_key
+            .as_ref()
+            .is_some_and(|public_key| {
+                UnparsedPublicKey::new(&ED25519, public_key)
+                    .verify(message, signature)
+                    .is_ok()
+            })
+    }
+}
+
+fn device_key_id(public_key: &[u8]) -> String {
+    let mut input = b"JCHAT:DEVICE-KEY-ID:V1\0".to_vec();
+    input.extend_from_slice(public_key);
+    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    format!("dk1:{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
 }
 
 fn valid_optional<F>(value: &Option<String>, max_length: usize, validate: F) -> bool

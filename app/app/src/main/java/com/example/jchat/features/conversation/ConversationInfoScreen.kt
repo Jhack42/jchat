@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
@@ -35,7 +36,13 @@ import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
 
 @Composable
-fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Unit) {
+fun ConversationInfoScreen(
+    id: String,
+    viewModel: AppViewModel,
+    serverOrigin: String,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
     val conversations by viewModel.conversations.collectAsState()
     val messages by viewModel.messages.collectAsState()
     val settingsError by viewModel.conversationSettingsError.collectAsState()
@@ -48,6 +55,8 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
             val sound = result.data?.pickedRingtoneUri()?.toString()
             conversation?.let {
                 viewModel.updateConversationSettings(
+                    context,
+                    serverOrigin,
                     id,
                     it.settings().copy(notificationSoundUri = sound)
                 )
@@ -174,6 +183,8 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
                     checked = conversation.notificationsEnabled
                 ) { enabled ->
                     viewModel.updateConversationSettings(
+                        context,
+                        serverOrigin,
                         id,
                         conversation.settings().copy(notificationsEnabled = enabled)
                     )
@@ -184,6 +195,8 @@ fun ConversationInfoScreen(id: String, viewModel: AppViewModel, onBack: () -> Un
                     enabled = conversation.notificationsEnabled
                 ) { enabled ->
                     viewModel.updateConversationSettings(
+                        context,
+                        serverOrigin,
                         id,
                         conversation.settings().copy(vibrationEnabled = enabled)
                     )

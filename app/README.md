@@ -26,13 +26,29 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   otra vez, conservando la cuenta y sus datos locales.
 - Búsqueda exacta de cuentas verificadas por correo en el servidor conectado.
 - Inicio de una conversación directa local desde un resultado de búsqueda.
+- Envío y recepción de imágenes JPEG en conversaciones mediante el selector
+  del sistema; las imágenes se reducen para ajustarse al límite actual de
+  mensajes Realtime y se guardan dentro del almacenamiento SQLCipher local.
 - Pantalla local de información por conversación, preferencias guardadas de
   notificaciones/sonido/vibración y visualización del modo E2EE de cada mensaje.
+- Pantalla Mi perfil con los datos guardados localmente y una foto opcional que
+  se selecciona con Android Photo Picker y se conserva solo en el dispositivo.
+  La imagen y su miniatura se guardan comprimidas bajo `files/profile/`; SQLCipher
+  almacena únicamente su ruta local. No se solicitan permisos generales de
+  almacenamiento y los bytes de la foto no se envían a Quarkus ni a Rust.
+- Sincronización opcional de metadatos de perfil: manifiestos versionados,
+  SHA-256 y firmas Ed25519; el usuario debe activar TLS_ONLY y autorizar
+  explícitamente identidades. No se transfieren fotos en esta fase y E2EE sigue
+  deshabilitado. Las políticas y manifiestos se conservan localmente en
+  SQLCipher; Rust solo los retransmite y mantiene estado temporal en memoria.
 - Tema claro/oscuro y colores dinámicos.
 - Notificaciones FCM opcionales con recuperación de mensajes pendientes mediante
   WorkManager. El token se registra en Quarkus asociado a la sesión y dispositivo
-  autorizado. La notificación contiene solo identificadores técnicos y texto
-  genérico; el mensaje se recupera después desde Rust.
+  autorizado. FCM transporta solo identificadores técnicos; Android publica una
+  notificación genérica al recibir el evento y la actualiza con los mensajes
+  entrantes recuperados desde Rust. Las notificaciones se agrupan por servidor,
+  cuenta y conversación, y se cancelan al leer el chat o desactivar sus avisos.
+  Los mensajes E2EE conservan una vista previa genérica.
 
 Para habilitar FCM, coloca `app/google-services.json` fuera del control de
 versiones y usa el proyecto Firebase correspondiente. Sin ese archivo, la app
@@ -44,8 +60,10 @@ la recuperación. JChat no promete entrega inmediata en esos casos; al abrir la
 app, el WebSocket vuelve a sincronizar los mensajes pendientes disponibles.
 La entrega en segundo plano usa mensajes FCM exclusivos de datos para que
 Firebase invoque el servicio de recepción; la notificación se crea en Android
-antes de iniciar WorkManager y no incluye texto ni contenido E2EE. Al tocarla,
-la app puede abrir el identificador de conversación incluido por el gateway.
+antes de iniciar WorkManager y no incluye texto ni contenido E2EE. Tras recuperar
+los mensajes, Android actualiza el estilo de mensajería y el resumen agrupado.
+Al tocar una notificación, la app abre la conversación correspondiente. Si la
+app está visible, no se muestran notificaciones emergentes.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
 mantiene conexiones simultáneas a todas ellas**.
@@ -144,10 +162,14 @@ PostgreSQL es manual y está documentado en
 Si una operación falla, esa pantalla permite copiar su diagnóstico HTTP y la
 respuesta del servidor; los tokens se redactan antes de copiarlos.
 
-Los ajustes de notificación por conversación se guardan localmente, pero no
-generan notificaciones hasta que se conecte la recepción de mensajes. La
-sección de enlaces se deriva del texto local; envío/recepción de fotografías,
-vídeos y archivos aún no está implementado. También siguen pendientes:
+Los ajustes de notificación por conversación se guardan localmente y controlan
+las notificaciones FCM de ese chat. Las imágenes se convierten a JPEG y se
+limitan a 190 KiB para caber en el máximo predeterminado del payload Realtime;
+si el servidor tiene un límite menor, el gateway puede rechazar el envío. El
+contenido de imagen usa el mismo transporte actual que los mensajes, que aún no
+tiene E2EE: no envíes contenido sensible esperando cifrado de extremo a extremo.
+La sección de enlaces se deriva del texto local; envío/recepción de vídeos y
+otros archivos aún no está implementado. También siguen pendientes:
 
 - incorporación de una identidad portable ya existente a otro servidor;
 - envío, recepción, ACK y sincronización de mensajes mediante Realtime;

@@ -145,11 +145,12 @@ generación solo se permite una vez; después debes reiniciar Quarkus y Rust par
 cargar el nuevo par.
 
 Los JWT nuevos incluyen claims firmados de `user_id`, `username`,
-`identity_ref`, `device_name`, `platform` y `session_id`, además de `sub`
-(identity ID), `device_id` y `jti`. `session_id` es la sesión de autenticación
-de Quarkus; `jti` es el identificador distinto del JWT realtime. No se guarda
-ni devuelve el JWT completo. Tokens emitidos antes de este cambio pueden no
-tener esos claims hasta su renovación o reconexión.
+`identity_ref`, `device_name`, `device_signing_public_key`, `platform` y
+`session_id`, además de `sub` (identity ID), `device_id` y `jti`. La clave
+pública de firma está vinculada al dispositivo ACTIVE por Quarkus; nunca se
+incluye una clave privada. `session_id` es la sesión de autenticación de
+Quarkus; `jti` es el identificador distinto del JWT realtime. No se guarda ni
+devuelve el JWT completo.
 
 Para compilar y probar:
 
@@ -178,11 +179,18 @@ así como el formato exacto de las firmas, están en
 
 El WebSocket acepta el subprotocolo `jchat.v1`. Eventos de cliente:
 
+Los identificadores y firmas de este ejemplo solo ilustran el formato y no
+representan una firma verificable.
+
 ```json
 {"type":"send","message_id":"UUID","conversation_id":"string opcional","recipient_identity_id":"UUID","recipient_device_id":"UUID","encrypted_payload":"base64url","client_created_at":1700000000000,"sender_sequence":1}
 {"type":"acknowledgment","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 {"type":"read","message_id":"UUID","sender_identity_id":"UUID","sender_device_id":"UUID"}
 {"type":"recipient_online","recipient_identity_id":"UUID","recipient_device_id":"UUID"}
+{"type":"profile_avatar_policy_update","policy":{"owner_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","policy_version":1,"previous_policy_hash":"","privacy_mode":"TLS_ONLY","recipient_identity_refs":["jchat:identity:v1:ed25519-sha256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"],"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+{"type":"profile_avatar_publish","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+{"type":"profile_avatar_sync_request","request_id":"33333333-3333-4333-8333-333333333333","owner_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","known_version":0,"known_manifest_hash":""}
+{"type":"profile_avatar_state","request_id":"33333333-3333-4333-8333-333333333333","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 ```
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el
@@ -196,3 +204,65 @@ La respuesta `acknowledgment` puede indicar `accepted_forwarded`,
 Entregas y ACKs se aceptan solo mientras la ruta del mensaje exista en memoria.
 El evento `read` se acepta únicamente para una entrega pendiente y reenvía
 `ServerEvent::Read` al remitente. El gateway no descifra ni persiste el payload.
+Los eventos `profile_avatar_*` requieren `realtime:profile`, firmas Ed25519
+válidas y una política de acceso del propietario. Son eventos de texto con
+metadatos solamente: no aceptan ni transportan bytes de imágenes.
+
+## Metadatos de fotos de perfil — Fase 1
+
+Esta fase solo sincroniza manifiestos JSON firmados: identidad propietaria,
+versión, hash SHA-256, tamaño, MIME, estado y datos de firma. No se envían bytes
+de imagen, no se escriben fotos en Rust y no se modifica PostgreSQL. El archivo
+optimizado de `files/profile/` en Android es la fuente del hash; nunca se lee ni
+se transmite el original de la galería. El transporte de estos metadatos usa
+TLS; E2EE permanece deshabilitado y no se anuncia como disponible.
+
+### Cadena de confianza
+
+- `identity_ref` es la huella de la clave pública Ed25519 de identidad. Cada
+  clave de firma de dispositivo se registra en `IdentityDevice`, ligada a la
+  identidad local y con estado `ACTIVE` o `REVOKED`.
+- El primer dispositivo se activa al validar las pruebas de posesión de las
+  claves de identidad y dispositivo. Un dispositivo posterior solo se activa
+  tras probar posesión de su clave y recibir la aprobación firmada por otro
+  dispositivo activo de esa identidad.
+- Quarkus emite un JWT Realtime de vida corta que vincula `identity_ref`,
+  `identity_id`, `device_id` y la clave pública de firma registrada. Rust valida
+  el JWT RS256 y exige que cada manifiesto esté firmado por esa clave y declare
+  la misma identidad y dispositivo. Android obtiene las claves públicas
+  activas desde el directorio autenticado de Quarkus y vuelve a comprobar la
+  firma antes de guardar un estado recibido. Una clave incluida solamente en
+  un evento no es una fuente de confianza.
+- La relación identidad-dispositivo y el estado de revocación los determina
+  Quarkus; la asociación no se deduce del correo, del nombre ni de un UUID de
+  otro servidor. Los JWT ya emitidos pueden seguir válidos hasta cinco minutos,
+  según el contrato de identidad existente.
+
+### Autorización de destinatarios
+
+- El propietario controla una lista explícita de concesiones por `identity_ref`
+  y activa/desactiva el uso de esa lista desde la privacidad del perfil. Las
+  concesiones se firman con una clave de dispositivo autorizada y se replican
+  entre dispositivos del propietario. Cada concesión autoriza a la identidad
+  completa: Rust entrega el manifiesto a todos sus dispositivos activos.
+- Guardar un contacto, iniciar una conversación, encontrar una cuenta por
+  correo o conocer su `identity_ref` no concede por sí solo permiso. La lista
+  guardada solo determina a quién aplica la opción explícita de compartir.
+- Rust mantiene políticas y estados de avatar únicamente en memoria y los
+  descarta al reiniciar. Sin una política válida o ante una política obsoleta,
+  una versión regresiva o un conflicto, falla cerrado y no distribuye el
+  manifiesto. Las actualizaciones contiguas deben encadenar el hash anterior;
+  dos contenidos distintos con la misma versión se reportan como conflicto.
+  Si el receptor se perdió versiones mientras estaba desconectado, acepta el
+  estado posterior firmado como checkpoint y no puede verificar los eslabones
+  que no recibió.
+- Al reconectar, el propietario vuelve a anunciar su política y su manifiesto;
+  los dispositivos receptores comparan versión y hash y solo solicitan estado
+  cuando lo necesitan. Si el propietario no está conectado, no hay descarga ni
+  almacenamiento diferido en el servidor; se reintenta en una conexión
+  posterior.
+
+Este contrato no proporciona confidencialidad frente al gateway para los
+metadatos, distribución de imágenes, sincronización entre servidores ni
+revocación persistente mientras el propietario está desconectado. No debe
+tratarse TLS como E2EE.

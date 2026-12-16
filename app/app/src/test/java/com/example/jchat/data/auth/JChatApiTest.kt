@@ -170,6 +170,15 @@ class JChatApiTest {
                     .put("identityRef", "jchat:identity:v1:ed25519-sha256:" + "A".repeat(43))
                     .put("deviceId", "00000000-0000-4000-8000-000000000002")
                     .put("deviceName", "Android")
+                    .put(
+                        "activeDevices",
+                        org.json.JSONArray().put(
+                            JSONObject()
+                                .put("deviceId", "00000000-0000-4000-8000-000000000002")
+                                .put("deviceName", "Android")
+                                .put("signingPublicKey", "A".repeat(43))
+                        )
+                    )
             ) {
                 requestPath.set(it.requestURI.path)
                 authorization.set(it.requestHeaders.getFirst("Authorization"))
@@ -186,6 +195,11 @@ class JChatApiTest {
                 assertEquals("Bearer session-token", authorization.get())
                 assertEquals("00000000-0000-4000-8000-000000000001", route.identityId)
                 assertEquals("00000000-0000-4000-8000-000000000002", route.deviceId)
+                assertEquals(1, route.activeDevices.size)
+                assertEquals(
+                    "00000000-0000-4000-8000-000000000002",
+                    route.activeDevices.single().deviceId
+                )
             } finally {
                 server.stop(0)
             }

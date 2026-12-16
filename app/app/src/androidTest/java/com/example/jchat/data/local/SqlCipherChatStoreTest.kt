@@ -19,6 +19,27 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SqlCipherChatStoreTest {
     @Test
+    fun persistsAndClearsLocalProfilePhotoReference() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val userId = "profile-user"
+        val imagePath = "profile/account/avatar.jpg"
+        val store = SqlCipherChatStore(context)
+
+        store.open()
+        store.saveProfilePhotoPath(serverOrigin, userId, imagePath)
+        assertEquals(imagePath, store.profilePhotoPath(serverOrigin, userId))
+        store.close()
+
+        val reopenedStore = SqlCipherChatStore(context)
+        reopenedStore.open()
+        assertEquals(imagePath, reopenedStore.profilePhotoPath(serverOrigin, userId))
+        reopenedStore.clearProfilePhotoPath(serverOrigin, userId)
+        assertNull(reopenedStore.profilePhotoPath(serverOrigin, userId))
+        reopenedStore.close()
+    }
+
+    @Test
     fun startsOrReusesADirectConversationForTheSameServerAccount() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

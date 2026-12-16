@@ -1,11 +1,15 @@
 package com.example.jchat.core.navigation
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.local.LocalMessage
+import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.local.ConversationSettings
+import com.example.jchat.data.local.StoredDeviceKey
+import com.example.jchat.data.local.StoredProfileAvatarMetadata
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
@@ -15,6 +19,12 @@ import com.example.jchat.data.auth.RealtimeMessagePolicy
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
+import com.example.jchat.data.realtime.ProfileAvatarManifest
+import com.example.jchat.data.realtime.ProfileAvatarPolicy
+import com.example.jchat.data.realtime.ProfileAvatarProtocol
+import com.example.jchat.data.media.LocalProfileImageMetadata
+import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.data.push.ChatNotificationPublisher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,9 +36,11 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.Base64
 import java.time.Instant
+import org.json.JSONObject
 
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
+    private var localProfilePhotoStore: LocalProfilePhotoStore? = null
     private var activeAccountId: String? = null
     private val _darkTheme = MutableStateFlow<Boolean?>(true)
     val darkTheme: StateFlow<Boolean?> = _darkTheme.asStateFlow()
@@ -50,13 +62,19 @@ class AppViewModel : ViewModel() {
     private var realtimeRemoteUserId: String? = null
     private var localIdentityId: String? = null
     private var localDeviceId: String? = null
+    private var localIdentityRef: String? = null
     private var activeConversationId: String? = null
     private var messagesRevision = 0L
     private val _realtimeMessagePolicy = MutableStateFlow<RealtimeMessagePolicy?>(null)
     val realtimeMessagePolicy: StateFlow<RealtimeMessagePolicy?> =
         _realtimeMessagePolicy.asStateFlow()
 
-    fun attachLocalStore(store: SqlCipherChatStore, accountId: String?) {
+    fun attachLocalStore(
+        store: SqlCipherChatStore,
+        accountId: String?,
+        profilePhotoStore: LocalProfilePhotoStore
+    ) {
+        localProfilePhotoStore = profilePhotoStore
         if (chatStore === store && activeAccountId == accountId) return
         chatStore = store
         activeAccountId = accountId
@@ -88,13 +106,15 @@ class AppViewModel : ViewModel() {
         serverOrigin: String,
         localAccountId: String,
         remoteUserId: String,
-        title: String
+        title: String,
+        email: String
     ): String {
         require(activeAccountId == localAccountId) { "La cuenta activa cambió." }
         val store = checkNotNull(chatStore) { "El almacenamiento local no está listo." }
+        ensureLocalRealtimeIdentity()
         val route = ensureRealtimeRouteForUser(serverOrigin, remoteUserId)
         val conversationId = withContext(Dispatchers.IO) {
-            store.startDirectConversation(
+            val id = store.startDirectConversation(
                 serverOrigin = serverOrigin,
                 remoteUserId = remoteUserId,
                 title = title,
@@ -102,6 +122,23 @@ class AppViewModel : ViewModel() {
                 peerIdentityId = route?.identityId,
                 peerDeviceId = route?.deviceId
             )
+            if (route?.identityRef != null && !localIdentityRef.isNullOrBlank()) {
+                store.saveContact(
+                    identityRef = route.identityRef,
+                    serverOrigin = serverOrigin,
+                    remoteUserId = remoteUserId,
+                    email = email,
+                    displayName = title
+                )
+                store.saveProfileAvatarContact(
+                    ownerIdentityRef = requireNotNull(localIdentityRef),
+                    contactIdentityRef = route.identityRef,
+                    serverOrigin = serverOrigin,
+                    remoteUserId = remoteUserId,
+                    displayName = title
+                )
+            }
+            id
         }
         val conversations = withContext(Dispatchers.IO) {
             store.conversations(localAccountId)
@@ -123,13 +160,25 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    fun updateConversationSettings(conversationId: String, settings: ConversationSettings) {
+    fun updateConversationSettings(
+        context: Context,
+        serverOrigin: String,
+        conversationId: String,
+        settings: ConversationSettings
+    ) {
         val accountId = activeAccountId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             _conversationSettingsError.value = null
             try {
                 val store = requireNotNull(chatStore)
                 store.updateConversationSettings(conversationId, settings)
+                ChatNotificationPublisher.refreshConversation(
+                    context.applicationContext,
+                    store,
+                    serverOrigin,
+                    accountId,
+                    conversationId
+                )
                 val conversations = store.conversations(accountId)
                 if (activeAccountId == accountId) _conversations.value = conversations
             } catch (exception: CancellationException) {
@@ -144,6 +193,25 @@ class AppViewModel : ViewModel() {
     fun sendMessage(conversationId: String, plaintext: String) {
         val text = plaintext.trim()
         if (text.isEmpty()) return
+        sendPayload(conversationId, text, text.toByteArray(Charsets.UTF_8))
+    }
+
+    fun sendImage(conversationId: String, jpeg: ByteArray) {
+        val payload = try {
+            ChatMessagePayload.encodeImage(jpeg)
+        } catch (exception: IllegalArgumentException) {
+            _messageSendError.value = exception.message ?: "No se pudo preparar la imagen."
+            return
+        }
+        sendPayload(conversationId, ChatMessagePayload.IMAGE_PLACEHOLDER, payload)
+    }
+
+    suspend fun loadImageAttachment(messageId: String): ByteArray? =
+        withContext(Dispatchers.IO) {
+            chatStore?.imageAttachment(messageId)
+        }
+
+    private fun sendPayload(conversationId: String, displayText: String, payload: ByteArray) {
         val accountId = activeAccountId ?: return
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -175,8 +243,8 @@ class AppViewModel : ViewModel() {
                     senderIdentityRef = "local",
                     senderDeviceId = senderDeviceId,
                     createdAt = createdAt,
-                    plaintext = text,
-                    encryptedEnvelope = text.toByteArray(Charsets.UTF_8),
+                    plaintext = displayText,
+                    encryptedEnvelope = payload,
                     deliveryState = "PENDING",
                     isMine = true,
                     deliveryDiagnostic = initialDiagnostic,
@@ -229,7 +297,7 @@ class AppViewModel : ViewModel() {
                         recipientIdentityId = route.identityId,
                         recipientDeviceId = route.deviceId,
                         encryptedPayload = Base64.getUrlEncoder().withoutPadding()
-                            .encodeToString(text.toByteArray(Charsets.UTF_8)),
+                            .encodeToString(payload),
                         clientCreatedAt = createdAt,
                         senderSequence = senderSequence
                     )
@@ -416,6 +484,50 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    fun onRealtimeConnected() {
+        flushPendingMessages()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ensureLocalRealtimeIdentity()
+                publishCurrentProfileMetadata()
+                requestKnownContactProfileMetadata()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo sincronizar el estado de perfil al reconectar.", exception)
+            }
+        }
+    }
+
+    fun onLocalProfilePhotoChanged(
+        metadata: LocalProfileImageMetadata?,
+        isInitialLoad: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ensureLocalRealtimeIdentity()
+                updateLocalProfileManifest(metadata, isInitialLoad)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo actualizar el manifiesto local de perfil.", exception)
+            }
+        }
+    }
+
+    fun onProfileSharingChanged() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ensureLocalRealtimeIdentity()
+                publishLocalProfilePolicy()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo actualizar la política de perfil.", exception)
+            }
+        }
+    }
+
     suspend fun bindRealtimeSession(identity: RemoteIdentityStatus): String {
         val serverUrl = realtimeServerUrl ?: return ""
         var token = realtimeSessionToken ?: return ""
@@ -489,14 +601,12 @@ class AppViewModel : ViewModel() {
                         )
                         return@launch
                     }
-                    val plaintext = try {
-                        String(
-                            Base64.getUrlDecoder().decode(event.encryptedPayload),
-                            Charsets.UTF_8
-                        )
+                    val payload = try {
+                        Base64.getUrlDecoder().decode(event.encryptedPayload)
                     } catch (_: Exception) {
                         return@launch
                     }
+                    val plaintext = ChatMessagePayload.displayText(payload)
                     store.saveMessage(
                         messageId = event.messageId,
                         conversationId = conversation.id,
@@ -504,7 +614,7 @@ class AppViewModel : ViewModel() {
                         senderDeviceId = event.senderDeviceId,
                         createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                         plaintext = plaintext,
-                        encryptedEnvelope = Base64.getUrlDecoder().decode(event.encryptedPayload),
+                        encryptedEnvelope = payload,
                         deliveryState = "DELIVERED",
                         isMine = false,
                         clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
@@ -550,6 +660,39 @@ class AppViewModel : ViewModel() {
                         )
                         flushPendingMessages()
                     }
+                    is RealtimeInboundEvent.ProfileAvatarPolicyUpdate -> {
+                        receiveProfileAvatarPolicy(event)
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarUpdated -> {
+                        receiveProfileAvatarState(
+                            event.ownerIdentityId,
+                            event.ownerUserId,
+                            event.manifest,
+                            event.signature,
+                            event.policy,
+                            event.policySignature
+                        )
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarSyncRequest -> {
+                        respondToProfileAvatarSync(event)
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarSyncStatus -> {
+                        Log.i(
+                            TAG,
+                            "PROFILE_AVATAR_SYNC_STATUS request_id=${event.requestId} " +
+                                "status=${event.status}"
+                        )
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarState -> {
+                        receiveProfileAvatarState(
+                            event.ownerIdentityId,
+                            event.ownerUserId,
+                            event.manifest,
+                            event.signature,
+                            event.policy,
+                            event.policySignature
+                        )
+                    }
                 }
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
@@ -557,17 +700,31 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    fun markVisibleMessagesRead(conversationId: String) {
+    fun markVisibleMessagesRead(
+        context: Context,
+        serverOrigin: String,
+        conversationId: String
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
             val store = requireNotNull(chatStore)
-            val messages = store.messages(conversationId)
+            val accountId = activeAccountId ?: return@launch
+            val messages = store.messages(conversationId, accountId)
             messages.filter { !it.isMine && it.readAt == null }.forEach { message ->
-                val deviceId = message.senderDeviceId ?: return@forEach
                 store.markMessageRead(message.id)
-                realtimeClient?.markRead(message.id, message.senderIdentityRef, deviceId)
-                Log.i(TAG, "MESSAGE_READ_SENT message_id=${message.id}")
+                val deviceId = message.senderDeviceId
+                if (deviceId != null) {
+                    realtimeClient?.markRead(message.id, message.senderIdentityRef, deviceId)
+                    Log.i(TAG, "MESSAGE_READ_SENT message_id=${message.id}")
+                }
             }
-            if (activeAccountId != null) refreshActiveConversation(store, activeAccountId!!)
+            ChatNotificationPublisher.refreshConversation(
+                context.applicationContext,
+                store,
+                serverOrigin,
+                accountId,
+                conversationId
+            )
+            refreshActiveConversation(store, accountId)
         }
     }
 
@@ -685,19 +842,519 @@ class AppViewModel : ViewModel() {
     }
 
     private suspend fun ensureLocalRealtimeIdentity() {
-        if (!localIdentityId.isNullOrBlank() && !localDeviceId.isNullOrBlank()) return
+        if (!localIdentityId.isNullOrBlank() &&
+            !localDeviceId.isNullOrBlank() &&
+            !localIdentityRef.isNullOrBlank()
+        ) return
         val serverUrl = realtimeServerUrl ?: return
         val token = realtimeSessionToken ?: return
         val identity = JChatApi.currentIdentity(serverUrl, token)
         localIdentityId = identity.identityId
         localDeviceId = identity.sessionDeviceId
+        localIdentityRef = identity.identityRef
     }
 
+    private suspend fun publishCurrentProfileMetadata() {
+        val signer = localProfileSigner() ?: return
+        val (identityRef, deviceKey) = signer
+        try {
+            publishLocalProfilePolicy(identityRef, deviceKey)
+            val store = requireNotNull(chatStore)
+            var storedManifest = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
+            if (storedManifest == null) {
+                val accountId = activeAccountId ?: return
+                val serverUrl = realtimeServerUrl ?: return
+                val remoteUserId = realtimeRemoteUserId ?: return
+                val localImage = localProfilePhotoStore?.metadata(serverUrl, remoteUserId)
+                updateLocalProfileManifest(
+                    localImage,
+                    isInitialLoad = false,
+                    allowInitialTombstone = true
+                )
+                storedManifest = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
+            }
+            storedManifest?.let { publishManifestWithCurrentSigner(it, identityRef, deviceKey) }
+        } finally {
+            deviceKey.close()
+        }
+    }
+
+    private suspend fun publishLocalProfilePolicy() {
+        val signer = localProfileSigner() ?: return
+        val (identityRef, deviceKey) = signer
+        try {
+            publishLocalProfilePolicy(identityRef, deviceKey)
+        } finally {
+            deviceKey.close()
+        }
+    }
+
+    private suspend fun publishLocalProfilePolicy(
+        identityRef: String,
+        deviceKey: StoredDeviceKey
+    ) {
+        val store = requireNotNull(chatStore)
+        val accountId = activeAccountId ?: return
+        val previous = store.profileAvatarMetadata(identityRef, PROFILE_POLICY)
+        val previousPolicy = previous?.let {
+            ProfileAvatarProtocol.parsePolicy(JSONObject(it.payloadJson))
+        }
+        val sharingEnabled = store.profileAvatarSharingEnabled(accountId, identityRef)
+        val recipients = if (!sharingEnabled) {
+            emptyList()
+        } else {
+            val desired = previousPolicy?.recipientIdentityRefs.orEmpty().toMutableSet()
+            store.profileAvatarContacts(identityRef).forEach { contact ->
+                if (contact.allowed) desired.add(contact.identityRef)
+                else desired.remove(contact.identityRef)
+            }
+            desired.sorted()
+        }
+        val changed = previousPolicy == null ||
+            previousPolicy.recipientIdentityRefs != recipients ||
+            previousPolicy.privacyMode != ProfileAvatarProtocol.TLS_ONLY
+        val policy = ProfileAvatarPolicy(
+            ownerIdentityRef = identityRef,
+            policyVersion = when {
+                previousPolicy == null -> 1
+                changed -> previousPolicy.policyVersion + 1
+                else -> previousPolicy.policyVersion
+            },
+            previousPolicyHash = when {
+                previousPolicy == null -> ""
+                changed -> previousPolicy.hash()
+                else -> previousPolicy.previousPolicyHash
+            },
+            privacyMode = ProfileAvatarProtocol.TLS_ONLY,
+            recipientIdentityRefs = recipients,
+            signingDeviceId = requireNotNull(deviceKey.deviceId),
+            signingKeyId = deviceKey.keyId
+        )
+        check(ProfileAvatarProtocol.validate(policy)) {
+            "La política local de metadatos de perfil no es válida."
+        }
+        val signature = ProfileAvatarProtocol.sign(policy, deviceKey.privateSeed)
+        val encodedSignature = encodeProfileSignature(signature)
+        store.saveProfileAvatarMetadata(
+            StoredProfileAvatarMetadata(
+                identityRef = identityRef,
+                stateType = PROFILE_POLICY,
+                version = policy.policyVersion,
+                stateHash = policy.hash(),
+                payloadJson = ProfileAvatarProtocol.policyJson(policy).toString(),
+                signature = encodedSignature
+            )
+        )
+        if (realtimeClient?.publishProfileAvatarPolicy(policy, signature) == false) {
+            Log.d(TAG, "La política de perfil quedó guardada para el próximo WebSocket.")
+        }
+    }
+
+    private suspend fun updateLocalProfileManifest(
+        image: LocalProfileImageMetadata?,
+        isInitialLoad: Boolean,
+        allowInitialTombstone: Boolean = false
+    ) {
+        val signer = localProfileSigner() ?: return
+        val (identityRef, deviceKey) = signer
+        try {
+            val store = requireNotNull(chatStore)
+            val existing = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
+            val previousManifest = existing?.let {
+                ProfileAvatarProtocol.parseManifest(JSONObject(it.payloadJson))
+            }
+            if (isInitialLoad && previousManifest != null) return
+            if (isInitialLoad && image == null) return
+            if (image == null &&
+                ((previousManifest == null && !allowInitialTombstone) ||
+                    previousManifest?.status == "REMOVED")
+            ) return
+            if (image != null &&
+                previousManifest?.status == "AVAILABLE" &&
+                previousManifest.imageSha256 == image.sha256 &&
+                previousManifest.imageSizeBytes == image.sizeBytes
+            ) return
+
+            val manifest = ProfileAvatarManifest(
+                identityRef = identityRef,
+                avatarVersion = (previousManifest?.avatarVersion ?: 0) + 1,
+                updateId = UUID.randomUUID().toString(),
+                previousManifestHash = previousManifest?.hash().orEmpty(),
+                status = if (image == null) "REMOVED" else "AVAILABLE",
+                imageSha256 = image?.sha256.orEmpty(),
+                imageSizeBytes = image?.sizeBytes ?: 0L,
+                mimeType = image?.mimeType.orEmpty(),
+                updatedAt = System.currentTimeMillis(),
+                signingDeviceId = requireNotNull(deviceKey.deviceId),
+                signingKeyId = deviceKey.keyId
+            )
+            check(ProfileAvatarProtocol.validate(manifest)) {
+                "El manifiesto local de metadatos de perfil no es válido."
+            }
+            val signature = ProfileAvatarProtocol.sign(manifest, deviceKey.privateSeed)
+            val encodedSignature = encodeProfileSignature(signature)
+            store.saveProfileAvatarMetadata(
+                StoredProfileAvatarMetadata(
+                    identityRef = identityRef,
+                    stateType = PROFILE_MANIFEST,
+                    version = manifest.avatarVersion,
+                    stateHash = manifest.hash(),
+                    payloadJson = ProfileAvatarProtocol.manifestJson(manifest).toString(),
+                    signature = encodedSignature
+                )
+            )
+            if (realtimeClient?.publishProfileAvatar(manifest, signature) == false) {
+                Log.d(TAG, "El manifiesto de perfil quedó guardado para el próximo WebSocket.")
+            }
+        } finally {
+            deviceKey.close()
+        }
+    }
+
+    private suspend fun publishManifestWithCurrentSigner(
+        stored: StoredProfileAvatarMetadata,
+        ownerIdentityRef: String,
+        deviceKey: StoredDeviceKey
+    ) {
+        val manifest = ProfileAvatarProtocol.parseManifest(JSONObject(stored.payloadJson)).copy(
+            signingDeviceId = requireNotNull(deviceKey.deviceId),
+            signingKeyId = deviceKey.keyId
+        )
+        val signature = ProfileAvatarProtocol.sign(manifest, deviceKey.privateSeed)
+        require(manifest.hash() == stored.stateHash) {
+            "El estado local del manifiesto de perfil no coincide con su huella."
+        }
+        require(ownerIdentityRef == manifest.identityRef)
+        val encodedSignature = encodeProfileSignature(signature)
+        requireNotNull(chatStore).saveProfileAvatarMetadata(
+            stored.copy(
+                payloadJson = ProfileAvatarProtocol.manifestJson(manifest).toString(),
+                signature = encodedSignature
+            )
+        )
+        if (realtimeClient?.publishProfileAvatar(manifest, signature) == false) {
+            Log.d(TAG, "El manifiesto de perfil quedó guardado para el próximo WebSocket.")
+        }
+    }
+
+    private suspend fun requestKnownContactProfileMetadata() {
+        val store = requireNotNull(chatStore)
+        val ownerIdentityRef = localIdentityRef ?: return
+        val serverUrl = realtimeServerUrl ?: return
+        val token = realtimeSessionToken ?: return
+        val client = realtimeClient ?: return
+        store.profileAvatarContacts(ownerIdentityRef).forEach { contact ->
+            try {
+                val route = JChatApi.realtimeRoute(serverUrl, token, contact.remoteUserId)
+                if (route.identityRef != contact.identityRef) {
+                    Log.w(TAG, "La referencia global del contacto cambió; se omitió su sync de perfil.")
+                    return@forEach
+                }
+                val known = store.profileAvatarMetadata(contact.identityRef, PROFILE_MANIFEST)
+                if (!client.requestProfileAvatarSync(
+                        requestId = UUID.randomUUID().toString(),
+                        ownerIdentityRef = contact.identityRef,
+                        knownVersion = known?.version ?: 0,
+                        knownManifestHash = known?.stateHash.orEmpty()
+                    )
+                ) {
+                    Log.d(TAG, "La solicitud de perfil quedó pendiente hasta conectar el WebSocket.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo solicitar el estado de perfil de un contacto.", exception)
+            }
+        }
+    }
+
+    private suspend fun localProfileSigner(): Pair<String, StoredDeviceKey>? {
+        ensureLocalRealtimeIdentity()
+        val identityRef = localIdentityRef ?: return null
+        val serverUrl = realtimeServerUrl ?: return null
+        val remoteUserId = realtimeRemoteUserId ?: return null
+        val store = requireNotNull(chatStore)
+        val deviceKey = store.activeDeviceKey(serverUrl, remoteUserId, identityRef) ?: return null
+        if (deviceKey.deviceId != localDeviceId ||
+            deviceKey.identityRef != identityRef ||
+            deviceKey.status != "ACTIVE" ||
+            IdentityKeyService.deviceKeyId(deviceKey.publicKey) != deviceKey.keyId
+        ) {
+            deviceKey.close()
+            error("La clave local de firma no corresponde al dispositivo Realtime activo.")
+        }
+        return identityRef to deviceKey
+    }
+
+    private fun encodeProfileSignature(signature: ByteArray): String =
+        Base64.getUrlEncoder().withoutPadding().encodeToString(signature)
+
+    private fun decodeProfileSignature(signature: String): ByteArray =
+        Base64.getUrlDecoder().decode(signature)
+
+    private suspend fun receiveProfileAvatarPolicy(
+        event: RealtimeInboundEvent.ProfileAvatarPolicyUpdate
+    ) {
+        val policy = event.policy
+        val ownerUserId = event.ownerUserId ?: return
+        if (!ProfileAvatarProtocol.validate(policy)) return
+        val publicKey = trustedProfileSigningKey(
+            ownerUserId = ownerUserId,
+            ownerIdentityId = event.ownerIdentityId,
+            ownerIdentityRef = policy.ownerIdentityRef,
+            signerDeviceId = policy.signingDeviceId,
+            signerKeyId = policy.signingKeyId
+        ) ?: return
+        if (!ProfileAvatarProtocol.verify(
+                policy,
+                publicKey,
+                decodeProfileSignature(event.signature)
+            )
+        ) {
+            Log.w(TAG, "Se rechazó una política de perfil con firma inválida.")
+            return
+        }
+        val current = requireNotNull(chatStore).profileAvatarMetadata(
+            policy.ownerIdentityRef,
+            PROFILE_POLICY
+        )
+        if (!acceptsProfileVersion(
+                current = current,
+                version = policy.policyVersion,
+                stateHash = policy.hash(),
+                previousHash = policy.previousPolicyHash
+            )
+        ) {
+            Log.w(TAG, "Se rechazó una política de perfil obsoleta o en conflicto.")
+            return
+        }
+        requireNotNull(chatStore).saveProfileAvatarMetadata(
+            StoredProfileAvatarMetadata(
+                identityRef = policy.ownerIdentityRef,
+                stateType = PROFILE_POLICY,
+                version = policy.policyVersion,
+                stateHash = policy.hash(),
+                payloadJson = ProfileAvatarProtocol.policyJson(policy).toString(),
+                signature = event.signature
+            )
+        )
+        if (policy.ownerIdentityRef == localIdentityRef) {
+            val store = requireNotNull(chatStore)
+            store.applyProfileAvatarPolicyRecipients(
+                policy.ownerIdentityRef,
+                policy.recipientIdentityRefs
+            )
+            activeAccountId?.let { accountId ->
+                store.setProfileAvatarSharingEnabled(
+                    accountId,
+                    policy.ownerIdentityRef,
+                    policy.recipientIdentityRefs.isNotEmpty()
+                )
+            }
+        }
+    }
+
+    private suspend fun receiveProfileAvatarState(
+        ownerIdentityId: String,
+        ownerUserId: String?,
+        manifest: ProfileAvatarManifest,
+        manifestSignature: String,
+        policy: ProfileAvatarPolicy,
+        policySignature: String
+    ) {
+        val remoteUserId = ownerUserId ?: return
+        val localRef = localIdentityRef ?: return
+        if (manifest.identityRef != policy.ownerIdentityRef ||
+            !ProfileAvatarProtocol.validate(manifest) ||
+            !ProfileAvatarProtocol.validate(policy)
+        ) return
+        val policyKey = trustedProfileSigningKey(
+            ownerUserId = remoteUserId,
+            ownerIdentityId = ownerIdentityId,
+            ownerIdentityRef = policy.ownerIdentityRef,
+            signerDeviceId = policy.signingDeviceId,
+            signerKeyId = policy.signingKeyId
+        ) ?: return
+        if (!ProfileAvatarProtocol.verify(
+                policy,
+                policyKey,
+                decodeProfileSignature(policySignature)
+            )
+        ) {
+            Log.w(TAG, "Se rechazó una política recibida con firma inválida.")
+            return
+        }
+        val manifestKey = trustedProfileSigningKey(
+            ownerUserId = remoteUserId,
+            ownerIdentityId = ownerIdentityId,
+            ownerIdentityRef = manifest.identityRef,
+            signerDeviceId = manifest.signingDeviceId,
+            signerKeyId = manifest.signingKeyId
+        ) ?: return
+        if (!ProfileAvatarProtocol.verify(
+                manifest,
+                manifestKey,
+                decodeProfileSignature(manifestSignature)
+            )
+        ) {
+            Log.w(TAG, "Se rechazó un manifiesto de perfil con firma inválida.")
+            return
+        }
+        val localIsOwner = localRef == manifest.identityRef
+        if (!localIsOwner && localRef !in policy.recipientIdentityRefs) {
+            Log.w(TAG, "Se rechazó un manifiesto no autorizado para esta identidad.")
+            return
+        }
+
+        val store = requireNotNull(chatStore)
+        val storedPolicy = store.profileAvatarMetadata(policy.ownerIdentityRef, PROFILE_POLICY)
+        val policyAccepted = acceptsProfileVersion(
+            storedPolicy,
+            policy.policyVersion,
+            policy.hash(),
+            policy.previousPolicyHash
+        )
+        if (!policyAccepted && storedPolicy?.stateHash != policy.hash()) {
+            Log.w(TAG, "Se rechazó una política de perfil obsoleta al sincronizar.")
+            return
+        }
+        if (policyAccepted) {
+            store.saveProfileAvatarMetadata(
+                StoredProfileAvatarMetadata(
+                    identityRef = policy.ownerIdentityRef,
+                    stateType = PROFILE_POLICY,
+                    version = policy.policyVersion,
+                    stateHash = policy.hash(),
+                    payloadJson = ProfileAvatarProtocol.policyJson(policy).toString(),
+                    signature = policySignature
+                )
+            )
+        }
+        val storedManifest = store.profileAvatarMetadata(manifest.identityRef, PROFILE_MANIFEST)
+        if (!acceptsProfileVersion(
+                storedManifest,
+                manifest.avatarVersion,
+                manifest.hash(),
+                manifest.previousManifestHash
+            )
+        ) {
+            Log.w(
+                TAG,
+                "Se rechazó una versión de foto regresiva o en conflicto " +
+                    "identity_ref=${manifest.identityRef} version=${manifest.avatarVersion}"
+            )
+            return
+        }
+        store.saveProfileAvatarMetadata(
+            StoredProfileAvatarMetadata(
+                identityRef = manifest.identityRef,
+                stateType = PROFILE_MANIFEST,
+                version = manifest.avatarVersion,
+                stateHash = manifest.hash(),
+                payloadJson = ProfileAvatarProtocol.manifestJson(manifest).toString(),
+                signature = manifestSignature
+            )
+        )
+    }
+
+    private suspend fun respondToProfileAvatarSync(
+        event: RealtimeInboundEvent.ProfileAvatarSyncRequest
+    ) {
+        val ownerIdentityRef = localIdentityRef ?: return
+        if (!requireNotNull(chatStore).profileAvatarSharingEnabled(
+                activeAccountId ?: return,
+                ownerIdentityRef
+            )
+        ) return
+        val policyState = requireNotNull(chatStore).profileAvatarMetadata(
+            ownerIdentityRef,
+            PROFILE_POLICY
+        ) ?: return
+        val policy = ProfileAvatarProtocol.parsePolicy(JSONObject(policyState.payloadJson))
+        if (event.requesterIdentityRef !in policy.recipientIdentityRefs) return
+        var manifestState = requireNotNull(chatStore).profileAvatarMetadata(
+            ownerIdentityRef,
+            PROFILE_MANIFEST
+        )
+        if (manifestState == null) {
+            updateLocalProfileManifest(
+                image = null,
+                isInitialLoad = false,
+                allowInitialTombstone = true
+            )
+            manifestState = requireNotNull(chatStore).profileAvatarMetadata(
+                ownerIdentityRef,
+                PROFILE_MANIFEST
+            )
+        }
+        manifestState ?: return
+        val signer = localProfileSigner() ?: return
+        val (identityRef, deviceKey) = signer
+        try {
+            if (identityRef != ownerIdentityRef) return
+            val manifest = ProfileAvatarProtocol.parseManifest(
+                JSONObject(manifestState.payloadJson)
+            ).copy(
+                signingDeviceId = requireNotNull(deviceKey.deviceId),
+                signingKeyId = deviceKey.keyId
+            )
+            val signature = ProfileAvatarProtocol.sign(manifest, deviceKey.privateSeed)
+            require(manifest.hash() == manifestState.stateHash) {
+                "El estado local del manifiesto no coincide con su huella."
+            }
+            requireNotNull(chatStore).saveProfileAvatarMetadata(
+                manifestState.copy(
+                    payloadJson = ProfileAvatarProtocol.manifestJson(manifest).toString(),
+                    signature = encodeProfileSignature(signature)
+                )
+            )
+            realtimeClient?.respondProfileAvatarSync(event.requestId, manifest, signature)
+        } finally {
+            deviceKey.close()
+        }
+    }
+
+    private suspend fun trustedProfileSigningKey(
+        ownerUserId: String,
+        ownerIdentityId: String,
+        ownerIdentityRef: String,
+        signerDeviceId: String,
+        signerKeyId: String
+    ): ByteArray? {
+        val serverUrl = realtimeServerUrl ?: return null
+        val token = realtimeSessionToken ?: return null
+        val route = JChatApi.realtimeRoute(serverUrl, token, ownerUserId)
+        if (route.identityId != ownerIdentityId || route.identityRef != ownerIdentityRef) {
+            Log.w(TAG, "La ruta autenticada no coincide con la identidad firmante.")
+            return null
+        }
+        val device = route.activeDevices.firstOrNull {
+            it.deviceId == signerDeviceId && it.status == "ACTIVE"
+        } ?: return null
+        val publicKey = Base64.getUrlDecoder().decode(device.signingPublicKey)
+        if (IdentityKeyService.deviceKeyId(publicKey) != signerKeyId) return null
+        return publicKey
+    }
+
+    private fun acceptsProfileVersion(
+        current: StoredProfileAvatarMetadata?,
+        version: Long,
+        stateHash: String,
+        previousHash: String
+    ): Boolean = ProfileAvatarProtocol.acceptsVersion(
+        currentVersion = current?.version,
+        currentHash = current?.stateHash,
+        version = version,
+        stateHash = stateHash,
+        previousHash = previousHash
+    )
+
     private fun refreshActiveConversation(store: SqlCipherChatStore, accountId: String) {
-        val conversationId = activeConversationId ?: return
         if (activeAccountId == accountId) {
-            messagesRevision += 1
-            _messages.value = store.messages(conversationId)
+            activeConversationId?.let { conversationId ->
+                messagesRevision += 1
+                _messages.value = store.messages(conversationId)
+            }
             _conversations.value = store.conversations(accountId)
         }
     }
@@ -722,5 +1379,7 @@ class AppViewModel : ViewModel() {
 
     private companion object {
         const val TAG = "JChatMessaging"
+        const val PROFILE_POLICY = "POLICY"
+        const val PROFILE_MANIFEST = "MANIFEST"
     }
 }

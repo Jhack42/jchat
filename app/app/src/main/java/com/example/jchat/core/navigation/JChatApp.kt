@@ -51,6 +51,7 @@ import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimePresenceStatus
 import com.example.jchat.data.realtime.RealtimePresenceClient
+import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.settings.ThemeModeStore
 import com.example.jchat.data.push.PushTokenRegistrar
 import com.example.jchat.features.CallsScreen
@@ -58,6 +59,7 @@ import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
 import com.example.jchat.features.ContactsScreen
 import com.example.jchat.features.DetailScreen
+import com.example.jchat.features.MyProfileScreen
 import com.example.jchat.features.SettingsScreen
 import com.example.jchat.features.auth.LinkedDevicesScreen
 import com.example.jchat.features.auth.AccountsScreen
@@ -95,6 +97,9 @@ private val destinations = listOf(
 fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val context = LocalContext.current
     val localChatStore = remember(context) { (context.applicationContext as JChatApplication).localChatStore }
+    val localProfilePhotoStore = remember(context, localChatStore) {
+        LocalProfilePhotoStore(context, localChatStore)
+    }
     val tokenStore = remember(context) { SecureTokenStore(context) }
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
@@ -120,8 +125,8 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         ActivityResultContracts.RequestPermission()
     ) {}
 
-    LaunchedEffect(appViewModel, localChatStore, activeAccountId) {
-        appViewModel.attachLocalStore(localChatStore, activeAccountId)
+    LaunchedEffect(appViewModel, localChatStore, localProfilePhotoStore, activeAccountId) {
+        appViewModel.attachLocalStore(localChatStore, activeAccountId, localProfilePhotoStore)
     }
 
     LaunchedEffect(themeModeStore) {
@@ -373,7 +378,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             serverUrl,
             sessionToken,
             appViewModel::onRealtimeEvent,
-            appViewModel::flushPendingMessages,
+            appViewModel::onRealtimeConnected,
             appViewModel::bindRealtimeSession
         )
     }
@@ -709,6 +714,7 @@ private fun AuthenticatedJChatApp(
                 ConversationScreen(
                     backStack.arguments?.getString("id").orEmpty(),
                     appViewModel,
+                    serverUrl,
                     { navController.popBackStack() },
                     {
                         navController.navigate(
@@ -723,7 +729,8 @@ private fun AuthenticatedJChatApp(
             ) { backStack ->
                 ConversationInfoScreen(
                     backStack.arguments?.getString("id").orEmpty(),
-                    appViewModel
+                    appViewModel,
+                    serverUrl
                 ) { navController.popBackStack() }
             }
             composable(
@@ -756,15 +763,38 @@ private fun AuthenticatedJChatApp(
             }
             listOf("profile", "privacy", "notifications", "appearance", "about").forEach { detail ->
                 composable(detail) {
-                    DetailScreen(
-                        detail,
-                        { navController.popBackStack() },
-                        onThemeChange,
-                        dark,
-                        darkSetting == null,
-                        dynamicColors,
-                        appViewModel::setDynamicColors
-                    )
+                    if (detail == "profile") {
+                        val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
+                        if (activeAccount != null) {
+                            MyProfileScreen(
+                                account = activeAccount,
+                                chatStore = localChatStore,
+                                onBack = { navController.popBackStack() },
+                                onLocalProfilePhotoChanged = appViewModel::onLocalProfilePhotoChanged,
+                                onProfileSharingChanged = appViewModel::onProfileSharingChanged
+                            )
+                        } else {
+                            DetailScreen(
+                                detail,
+                                { navController.popBackStack() },
+                                onThemeChange,
+                                dark,
+                                darkSetting == null,
+                                dynamicColors,
+                                appViewModel::setDynamicColors
+                            )
+                        }
+                    } else {
+                        DetailScreen(
+                            detail,
+                            { navController.popBackStack() },
+                            onThemeChange,
+                            dark,
+                            darkSetting == null,
+                            dynamicColors,
+                            appViewModel::setDynamicColors
+                        )
+                    }
                 }
             }
             composable("call/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {

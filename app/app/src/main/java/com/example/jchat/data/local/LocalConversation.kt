@@ -13,7 +13,8 @@ data class LocalConversation(
     val e2eeEnabled: Boolean = false,
     val notificationsEnabled: Boolean = true,
     val notificationSoundUri: String? = null,
-    val vibrationEnabled: Boolean = true
+    val vibrationEnabled: Boolean = true,
+    val unreadCount: Int = 0
 )
 
 enum class MessagePersistenceMode(val databaseValue: String) {
