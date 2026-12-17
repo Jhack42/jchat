@@ -2,6 +2,7 @@ package com.example.jchat.data.local
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import net.zetetic.database.sqlcipher.SQLiteDatabase
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.local.ConversationSettings
@@ -84,6 +85,46 @@ class SqlCipherChatStoreTest {
         assertNotEquals(accountAId, accountBId)
         assertEquals(listOf(legacyId), store.conversations("account-a").map { it.id })
         assertEquals(listOf(accountBId), store.conversations("account-b").map { it.id })
+        store.close()
+    }
+
+    @Test
+    fun persistsFileTransferMetadataAndChunkProgressPerAccountAndServer() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val server = "https://${UUID.randomUUID()}.invalid"
+        val transferId = UUID.randomUUID().toString()
+
+        store.open()
+        val conversationId = store.startDirectConversation(server, "remote", "Contacto", "account-a")
+        val now = System.currentTimeMillis()
+        val transfer = LocalFileTransfer(
+            transferId = transferId,
+            serverOrigin = server,
+            localAccountId = "account-a",
+            conversationId = conversationId,
+            remoteIdentityId = UUID.randomUUID().toString(),
+            remoteDeviceId = UUID.randomUUID().toString(),
+            fileName = "archivo.pdf",
+            mimeType = "application/pdf",
+            fileSize = 42,
+            totalChunks = 1,
+            chunkSize = 262144,
+            fileSha256 = "a".repeat(64),
+            direction = "SEND",
+            state = "PENDING",
+            privatePath = "$transferId.source",
+            createdAt = now,
+            updatedAt = now
+        )
+
+        store.saveFileTransfer(transfer)
+        store.saveFileTransferChunk(transferId, 0, "b".repeat(64))
+
+        assertEquals(transferId, store.fileTransfers(server, "account-a", conversationId).single().transferId)
+        assertEquals(listOf(0), store.fileTransferChunks(transferId))
+        assertTrue(store.fileTransfers(server, "account-b").isEmpty())
+        assertTrue(store.fileTransfers("https://other.invalid", "account-a").isEmpty())
         store.close()
     }
 
@@ -374,6 +415,62 @@ class SqlCipherChatStoreTest {
         assertTrue(deletedMessage.isDeletedForEveryone)
         assertTrue(store.isMessageMarkedDeleted(messageId))
         store.close()
+    }
+
+    @Test
+    fun migratesLegacyDeletionTableWithRequiredEventId() {
+        val database = SQLiteDatabase.create(null)
+        val messageId = "legacy-message-${UUID.randomUUID()}"
+        database.execSQL(
+            """
+            CREATE TABLE remote_message_deletions (
+                event_id TEXT NOT NULL,
+                message_id TEXT PRIMARY KEY NOT NULL,
+                sender_identity_id TEXT NOT NULL,
+                client_created_at INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            INSERT INTO remote_message_deletions (
+                event_id, message_id, sender_identity_id, client_created_at, deleted_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """.trimIndent(),
+            arrayOf<Any?>("legacy-event", messageId, "sender-identity", 100L, 200L)
+        )
+
+        migrateRemoteMessageDeletionEventId(database)
+
+        val columns = database.rawQuery(
+            "PRAGMA table_info(remote_message_deletions)",
+            null
+        ).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(cursor.getString(1))
+            }
+        }
+        assertFalse(columns.contains("event_id"))
+        assertTrue(
+            database.rawQuery(
+                """
+                SELECT 1 FROM remote_message_deletions
+                WHERE message_id = ? AND sender_identity_id = ?
+                  AND client_created_at = 100 AND deleted_at = 200
+                """.trimIndent(),
+                arrayOf(messageId, "sender-identity")
+            ).use { cursor -> cursor.moveToFirst() }
+        )
+        database.execSQL(
+            """
+            INSERT INTO remote_message_deletions (
+                message_id, sender_identity_id, client_created_at, deleted_at
+            ) VALUES (?, ?, ?, ?)
+            """.trimIndent(),
+            arrayOf<Any?>("new-message", "sender-identity", 300L, 400L)
+        )
+        database.close()
     }
 
     @Test

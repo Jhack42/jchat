@@ -53,9 +53,18 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   reproducen animados en el chat con Coil. SQLCipher conserva metadatos y rutas;
   no se agregan endpoints ni tablas de servidor. El selector usa esta biblioteca
   local; no incluye un catálogo de búsqueda remoto.
+- Envío de archivos arbitrarios (incluidos MP4, PDF, ZIP y APK) por fragmentos
+  binarios Realtime de 256 KiB, con hasta cuatro fragmentos en vuelo, SHA-256,
+  progreso, cancelación y reanudación. Los bytes se leen/escriben por flujo y
+  permanecen en almacenamiento privado del dispositivo; SQLCipher guarda solo
+  metadatos y progreso. No se crean colas de archivos en Rust ni se cambia la
+  política `NONE`: el destinatario debe estar conectado para transferir. Cada
+  conversación puede preferir el original, comprimir videos antes de enviar o
+  preguntar al adjuntar. La compresión usa Media3 Transformer y genera MP4
+  H.264/AAC de hasta 720p; solo se envía si el resultado es menor que el original.
 - Galería por conversación con filtros de fotos, videos, documentos y enlaces.
-  Las fotos locales y los enlaces de los mensajes se muestran; videos y
-  documentos indican que todavía no están disponibles.
+  Los archivos multimedia y documentos recibidos se muestran desde su copia
+  privada local.
 - Administración de almacenamiento por conversación: ordena imágenes locales
   por tamaño o fecha y permite eliminar mensajes con imágenes seleccionados,
   solo de este dispositivo y tras confirmación. Las copias de otros participantes
@@ -210,9 +219,19 @@ Si el despliegue configura `REALTIME_MAX_MESSAGE_BYTES`, debe permitir al menos
 14.680.064 bytes. Los GIF se limitan además a 1280 × 1280 píxeles. Imágenes,
 stickers y GIF usan el transporte actual, que aún no tiene E2EE: no envíes
 contenido sensible esperando cifrado de extremo a extremo.
+Los archivos grandes usan un protocolo separado de frames binarios; el límite
+`REALTIME_MAX_MESSAGE_BYTES` no limita el tamaño total del archivo. El gateway
+acepta hasta 3 GiB por defecto (`REALTIME_MAX_FILE_SIZE_BYTES`) y exige que el
+tamaño de fragmento configurado en Android coincida con
+`REALTIME_FILE_CHUNK_SIZE_BYTES` (256 KiB por defecto). El progreso de
+transferencia se guarda en ambos dispositivos y los fragmentos se confirman
+después de escribirse y verificarse localmente. Rust conserva solo metadatos
+temporales para retransmitirlos; no guarda archivos ni fragmentos. Si se reinicia
+Rust, los dispositivos vuelven a negociar la transferencia. La compresión de
+video es una etapa independiente y no altera el archivo original. El transporte
+no ofrece E2EE; usa TLS/WSS y el gateway puede leer los bytes.
 Los stickers animados, favoritos y administración avanzada de paquetes aún no
-están implementados. La sección de enlaces se deriva del texto local; envío y
-recepción de vídeos y otros archivos siguen pendientes:
+están implementados. La sección de enlaces se deriva del texto local:
 
 - incorporación de una identidad portable ya existente a otro servidor;
 - envío, recepción, ACK y sincronización de mensajes mediante Realtime;

@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,7 +64,9 @@ fun ConversationMediaScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val messages by viewModel.messages.collectAsState()
+    val transfers by viewModel.fileTransfers.collectAsState()
     var selectedFilter by remember(id) { mutableStateOf("Fotos") }
     val photos = messages
         .filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
@@ -73,6 +76,7 @@ fun ConversationMediaScreen(
 
     LaunchedEffect(id) {
         viewModel.loadMessages(id)
+        viewModel.loadFileTransfers(id)
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
@@ -181,16 +185,75 @@ fun ConversationMediaScreen(
                     }
                 }
             }
-            "Videos" -> EmptyState(
-                "Aún no hay videos",
-                "El envío y la recepción de videos todavía no están disponibles."
+            "Videos" -> FileTransferMediaList(
+                transfers.filter {
+                    it.direction == "RECEIVE" && it.state == "COMPLETE" &&
+                        it.mimeType.startsWith("video/")
+                },
+                emptyTitle = "Aún no hay videos",
+                emptyDescription = "Los videos recibidos aparecerán aquí.",
+                onOpen = { viewModel.openReceivedFile(context, it) }
             )
-            else -> EmptyState(
-                "Aún no hay documentos",
-                "El envío y la recepción de documentos todavía no están disponibles."
+            else -> FileTransferMediaList(
+                transfers.filter {
+                    it.direction == "RECEIVE" && it.state == "COMPLETE" &&
+                        !it.mimeType.startsWith("video/")
+                },
+                emptyTitle = "Aún no hay documentos",
+                emptyDescription = "Los documentos y otros archivos recibidos aparecerán aquí.",
+                onOpen = { viewModel.openReceivedFile(context, it) }
             )
         }
+
     }
+}
+
+@Composable
+private fun FileTransferMediaList(
+    files: List<com.example.jchat.data.local.LocalFileTransfer>,
+    emptyTitle: String,
+    emptyDescription: String,
+    onOpen: (com.example.jchat.data.local.LocalFileTransfer) -> Unit
+) {
+    if (files.isEmpty()) {
+        EmptyState(emptyTitle, emptyDescription)
+    } else {
+        androidx.compose.foundation.lazy.LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+        ) {
+            items(files, key = { it.transferId }) { file ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MaterialSymbol(
+                        if (file.mimeType.startsWith("video/")) "videocam" else "description",
+                        Modifier.padding(end = 14.dp),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(file.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${file.mimeType} · ${mediaFileSize(file.fileSize)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    androidx.compose.material3.TextButton(onClick = { onOpen(file) }) {
+                        Text("Abrir")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun mediaFileSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024 * 1024 -> "%.2f GiB".format(bytes / (1024.0 * 1024 * 1024))
+    bytes >= 1024L * 1024 -> "%.1f MiB".format(bytes / (1024.0 * 1024))
+    bytes >= 1024 -> "%.1f KiB".format(bytes / 1024.0)
+    else -> "$bytes B"
 }
 
 @Composable
@@ -199,13 +262,14 @@ fun ConversationMediaPreview(
     viewModel: AppViewModel,
     onOpenMedia: () -> Unit
 ) {
+    val transfers by viewModel.fileTransfers.collectAsState()
     val photos = remember(messages) {
         messages.filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
             .sortedByDescending { it.createdAt }
     }
     val previewPhotos = photos.take(4)
     val links = remember(messages) { conversationMessageLinks(messages) }
-    val itemCount = photos.size + links.size
+    val itemCount = photos.size + links.size + transfers.size
 
     Column {
         Row(

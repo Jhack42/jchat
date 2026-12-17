@@ -25,6 +25,12 @@ pendientes en RAM. No descifra mensajes ni usa PostgreSQL.
 - Aviso temporal `recipient_online` a los emisores que tenían un envío pendiente
   para esa ruta. El aviso contiene únicamente identidad/dispositivo del
   destinatario; no conserva contenido ni se mantiene después de reiniciar Rust.
+- Retransmisión en tiempo real de archivos fragmentados entre dispositivos
+  conectados. Rust valida el emisor, destinatario, tamaño e integridad de cada
+  fragmento, aplica backpressure con buffers binarios acotados y retransmite
+  ACKs emitidos por el dispositivo receptor tras guardar cada fragmento. Solo
+  mantiene metadatos efímeros para enrutar la transferencia; no persiste ni
+  encola archivos o fragmentos, incluso en modo `RAM`.
 - No incluye todavía NATS, Redis, persistencia duradera de entregas, federación ni
   revocación distribuida inmediata. Un destinatario desconectado no recibe una
   entrega posterior automáticamente: Rust avisa al emisor conectado cuando el
@@ -62,6 +68,22 @@ tu despliegue, usa al menos ese valor y reinicia el gateway. En modo `RAM`, el
 límite predeterminado por destinatario de 16 MiB permite mantener un mensaje
 GIF grande en cola; para más de uno, aumenta ese límite sin superar el máximo
 global configurado.
+
+Los archivos usan frames binarios independientes de ese límite de mensaje:
+`REALTIME_MAX_FILE_SIZE_BYTES` permite hasta 3 GiB por archivo por defecto,
+`REALTIME_FILE_CHUNK_SIZE_BYTES` fija fragmentos de 256 KiB y
+`REALTIME_MAX_ACTIVE_FILE_TRANSFERS` limita los metadatos de transferencias
+simultáneas (4096 por defecto). El tamaño de fragmento debe coincidir con el
+cliente Android. Cada frame contiene la marca `JCF1`, UUID de transferencia,
+índice, longitud, SHA-256 del fragmento y sus bytes. Android mantiene el progreso
+verificado localmente y envía como máximo cuatro fragmentos antes de esperar sus
+ACKs. Un destinatario desconectado no recibe una cola pendiente ni contenido;
+Realtime conserva solo una notificación efímera de presencia para avisar al
+emisor cuando regrese. El emisor conserva el archivo y vuelve a negociar al
+recibir `recipient_online` o al reconectar. Tras
+reiniciar Rust se pierde únicamente el estado de enrutamiento temporal: ambos
+dispositivos negocian de nuevo con sus copias locales. La política de mensajes
+`NONE` no cambia.
 
 La modalidad se configura con `REALTIME_MESSAGE_PERSISTENCE_MODE`:
 
@@ -229,6 +251,16 @@ tamaño declarado, los marcadores JPEG y el SHA-256 firmado antes de retransmiti
 al dispositivo solicitante. El tamaño máximo de trama para este evento es
 768 KiB; los límites habituales de mensajes permanecen vigentes para los demás
 eventos.
+
+Para archivos, los eventos de control JSON son `file_transfer_start`,
+`file_transfer_resume`, `file_transfer_accept`, `file_chunk_ack`,
+`file_transfer_complete`, `file_transfer_cancel` y `file_transfer_error`.
+Rust devuelve `file_transfer_status` al emisor y reenvía `file_transfer_offer`
+o `file_transfer_resume` al destinatario. El receptor anuncia los índices que
+ya verificó; el gateway no conserva ese bitmap. Cada `file_chunk_ack` confirma
+una escritura local verificada, no solo el relay de Rust. El receptor verifica
+el SHA-256 final antes de indicar que la transferencia terminó. La carga útil
+del archivo viaja únicamente en frames binarios y Rust no la registra ni guarda.
 
 ## Metadatos de fotos de perfil — Fase 1
 

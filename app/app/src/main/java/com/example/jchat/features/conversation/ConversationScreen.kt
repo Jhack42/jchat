@@ -78,14 +78,17 @@ import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.LocalMessage
+import com.example.jchat.data.local.LocalFileTransfer
 import com.example.jchat.data.local.LocalSticker
 import com.example.jchat.data.local.LocalGif
 import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.ChatMessagePayload
+import com.example.jchat.data.local.VideoCompressionMode
 import com.example.jchat.data.media.ImageAttachmentProcessor
 import com.example.jchat.data.media.ImageAttachmentProcessingException
 import com.example.jchat.data.media.StickerImageProcessor
 import com.example.jchat.data.media.GifImageProcessor
+import com.example.jchat.data.media.FileTransferFiles
 import com.example.jchat.data.settings.DevelopmentModeSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
@@ -112,6 +115,8 @@ fun ConversationScreen(
     val context = LocalContext.current
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
+    val fileTransfers by viewModel.fileTransfers.collectAsState()
+    val fileTransferProgress by viewModel.fileTransferProgress.collectAsState()
     val messageSendError by viewModel.messageSendError.collectAsState()
     val messageDeletionError by viewModel.messageDeletionError.collectAsState()
     val localStickers by viewModel.localStickers.collectAsState()
@@ -130,6 +135,7 @@ fun ConversationScreen(
     var messageDeleteActionError by remember(id) { mutableStateOf<String?>(null) }
     var menuExpanded by remember(id) { mutableStateOf(false) }
     var attachmentPanelOpen by remember(id) { mutableStateOf(false) }
+    var pendingVideoUri by remember(id) { mutableStateOf<Uri?>(null) }
     var stickerPanelOpen by remember(id) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -164,6 +170,20 @@ fun ConversationScreen(
                 } finally {
                     preparingImage = false
                 }
+            }
+        }
+    }
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val isVideo = FileTransferFiles.isVideo(context.contentResolver, uri)
+            val mode = conversations.firstOrNull { it.id == id }?.videoCompressionMode
+                ?: VideoCompressionMode.ORIGINAL
+            if (isVideo && mode == VideoCompressionMode.ASK) {
+                pendingVideoUri = uri
+            } else {
+                viewModel.sendFileTransfer(context, id, uri)
             }
         }
     }
@@ -214,6 +234,7 @@ fun ConversationScreen(
     }
     LaunchedEffect(id) {
         viewModel.loadMessages(id)
+        viewModel.loadFileTransfers(id)
         viewModel.loadStickers(id)
         viewModel.loadGifs(id)
     }
@@ -315,6 +336,15 @@ fun ConversationScreen(
                 vertical = 14.dp
             )
         ) {
+            items(fileTransfers, key = { "transfer-${it.transferId}" }) { transfer ->
+                FileTransferRow(
+                    transfer = transfer,
+                    acknowledgedChunks = fileTransferProgress[transfer.transferId] ?: 0,
+                    onCancel = { viewModel.cancelFileTransfer(transfer) },
+                    onResume = { viewModel.resumeFileTransfer(transfer) },
+                    onOpen = { viewModel.openReceivedFile(context, transfer) }
+                )
+            }
             items(messages, key = { it.id }) {
                 MessageRow(
                     message = it,
@@ -483,6 +513,32 @@ fun ConversationScreen(
             onOpenGallery = {
                 attachmentPanelOpen = false
                 imagePicker.launch("image/*")
+            },
+            onOpenFiles = {
+                attachmentPanelOpen = false
+                filePicker.launch(arrayOf("*/*"))
+            }
+        )
+    }
+    pendingVideoUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingVideoUri = null },
+            title = { Text("Enviar video") },
+            text = { Text("¿Enviar el video original o comprimirlo antes de enviarlo?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingVideoUri = null
+                    viewModel.sendFileTransfer(context, id, uri)
+                }) { Text("Enviar original") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        pendingVideoUri = null
+                        viewModel.sendFileTransfer(context, id, uri, compressVideo = true)
+                    }) { Text("Comprimir") }
+                    TextButton(onClick = { pendingVideoUri = null }) { Text("Cancelar") }
+                }
             }
         )
     }
@@ -843,12 +899,87 @@ private data class AttachmentOption(
     val available: Boolean = false
 )
 
+@Composable
+private fun FileTransferRow(
+    transfer: LocalFileTransfer,
+    acknowledgedChunks: Int,
+    onCancel: () -> Unit,
+    onResume: () -> Unit,
+    onOpen: () -> Unit
+) {
+    val progress = if (transfer.totalChunks <= 0) 0f
+        else (acknowledgedChunks.toFloat() / transfer.totalChunks).coerceIn(0f, 1f)
+    Surface(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MaterialSymbol(
+                    when {
+                        transfer.state == "PENDING" -> "schedule"
+                        transfer.mimeType.startsWith("video/") -> "videocam"
+                        transfer.mimeType.startsWith("image/") -> "image"
+                        else -> "description"
+                    },
+                    Modifier.padding(end = 10.dp),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(transfer.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${transfer.mimeType} · ${formatTransferSize(transfer.fileSize)} · " +
+                            "${transferStateLabel(transfer.state)} · " +
+                            "$acknowledgedChunks/${transfer.totalChunks}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (transfer.state in setOf("PENDING", "FAILED", "ERROR")) {
+                    TextButton(onClick = onResume) { Text("Reanudar") }
+                }
+                if (transfer.direction == "RECEIVE" && transfer.state == "COMPLETE") {
+                    TextButton(onClick = onOpen) { Text("Abrir") }
+                }
+                if (transfer.state !in setOf("COMPLETE", "CANCELLED", "ERROR")) {
+                    TextButton(onClick = onCancel) { Text("Cancelar") }
+                }
+            }
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { if (transfer.state == "COMPLETE") 1f else progress },
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
+        }
+    }
+}
+
+private fun formatTransferSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024 * 1024 -> "%.2f GiB".format(bytes / (1024.0 * 1024 * 1024))
+    bytes >= 1024L * 1024 -> "%.1f MiB".format(bytes / (1024.0 * 1024))
+    bytes >= 1024 -> "%.1f KiB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+private fun transferStateLabel(state: String): String = when (state) {
+    "PENDING" -> "Esperando destinatario"
+    "OFFERED" -> "Oferta enviada"
+    "RECEIVING" -> "Recibiendo"
+    "SENDING" -> "Enviando"
+    "WAITING_COMPLETION" -> "Verificando recepción"
+    "COMPLETE" -> "Completado"
+    "CANCELLED" -> "Cancelado"
+    "ERROR" -> "Error"
+    "EXPIRED" -> "Expirado"
+    else -> state.lowercase()
+}
+
 private val attachmentOptions = listOf(
     AttachmentOption("Galería", "image", 0xFF168AFF, available = true),
     AttachmentOption("Cámara", "camera_alt", 0xFFEF278A),
     AttachmentOption("Ubicación", "location_on", 0xFF00C99A),
     AttachmentOption("Contacto", "person", 0xFF00A8E8),
-    AttachmentOption("Documento", "description", 0xFF8757F5),
+    AttachmentOption("Documento", "description", 0xFF8757F5, available = true),
     AttachmentOption("Encuesta", "poll", 0xFFFFB627),
     AttachmentOption("Evento", "event", 0xFFEF278A),
     AttachmentOption("Imágenes IA", "auto_awesome", 0xFF168AFF)
@@ -858,7 +989,8 @@ private val attachmentOptions = listOf(
 @Composable
 private fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
-    onOpenGallery: () -> Unit
+    onOpenGallery: () -> Unit,
+    onOpenFiles: () -> Unit
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -888,7 +1020,10 @@ private fun AttachmentPickerSheet(
                     Column(
                         Modifier.fillMaxWidth()
                             .clickable(enabled = option.available) {
-                                if (option.available) onOpenGallery()
+                                if (option.available) {
+                                    if (option.title == "Galería") onOpenGallery()
+                                    else if (option.title == "Documento") onOpenFiles()
+                                }
                             }
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally

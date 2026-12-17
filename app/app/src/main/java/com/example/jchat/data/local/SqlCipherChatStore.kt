@@ -17,6 +17,60 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal fun migrateRemoteMessageDeletionEventId(database: SQLiteDatabase) {
+    val columns = database.rawQuery(
+        "PRAGMA table_info(remote_message_deletions)",
+        null
+    ).use { cursor ->
+        buildSet {
+            while (cursor.moveToNext()) add(cursor.getString(1))
+        }
+    }
+    if ("event_id" !in columns) return
+
+    val requiredColumns = setOf(
+        "message_id",
+        "sender_identity_id",
+        "client_created_at",
+        "deleted_at"
+    )
+    check(columns.containsAll(requiredColumns)) {
+        "La tabla local de eliminaciones no contiene las columnas esperadas."
+    }
+
+    val ownsTransaction = !database.inTransaction()
+    if (ownsTransaction) database.beginTransaction()
+    try {
+        database.execSQL("DROP TABLE IF EXISTS remote_message_deletions_rebuilt")
+        database.execSQL(
+            """
+            CREATE TABLE remote_message_deletions_rebuilt (
+                message_id TEXT PRIMARY KEY NOT NULL,
+                sender_identity_id TEXT NOT NULL,
+                client_created_at INTEGER NOT NULL,
+                deleted_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            INSERT INTO remote_message_deletions_rebuilt (
+                message_id, sender_identity_id, client_created_at, deleted_at
+            )
+            SELECT message_id, sender_identity_id, client_created_at, deleted_at
+            FROM remote_message_deletions
+            """.trimIndent()
+        )
+        database.execSQL("DROP TABLE remote_message_deletions")
+        database.execSQL(
+            "ALTER TABLE remote_message_deletions_rebuilt RENAME TO remote_message_deletions"
+        )
+        if (ownsTransaction) database.setTransactionSuccessful()
+    } finally {
+        if (ownsTransaction) database.endTransaction()
+    }
+}
+
 class StoredIdentityKey internal constructor(
     val identityRef: String,
     val keyId: String,
@@ -1437,6 +1491,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             put("notification_sound_uri", settings.notificationSoundUri)
             put("vibration_enabled", if (settings.vibrationEnabled) 1 else 0)
             put("persistence_mode", settings.persistenceMode.databaseValue)
+            put("video_compression_mode", settings.videoCompressionMode.databaseValue)
         }
         check(
             requireDatabase().update(
@@ -1446,6 +1501,148 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 arrayOf(conversationId)
             ) == 1
         ) { "La conversación local no existe." }
+    }
+
+    fun saveFileTransfer(transfer: LocalFileTransfer) {
+        requireUuid(transfer.transferId)
+        require(transfer.fileSize in 1..3L * 1024 * 1024 * 1024)
+        val values = ContentValues().apply {
+            put("transfer_id", transfer.transferId)
+            put("route_server_origin", transfer.serverOrigin.trimEnd('/'))
+            put("local_account_id", transfer.localAccountId)
+            put("conversation_id", transfer.conversationId)
+            put("remote_identity_id", transfer.remoteIdentityId)
+            put("remote_device_id", transfer.remoteDeviceId)
+            put("file_name", transfer.fileName)
+            put("mime_type", transfer.mimeType)
+            put("file_size", transfer.fileSize)
+            put("total_chunks", transfer.totalChunks)
+            put("chunk_size", transfer.chunkSize)
+            put("file_sha256", transfer.fileSha256)
+            put("direction", transfer.direction)
+            put("state", transfer.state)
+            put("private_path", transfer.privatePath)
+            put("created_at", transfer.createdAt)
+            put("updated_at", transfer.updatedAt)
+        }
+        val database = requireDatabase()
+        val existing = database.update(
+            "file_transfers",
+            values,
+            "transfer_id = ? AND route_server_origin = ? AND local_account_id = ?",
+            arrayOf(transfer.transferId, transfer.serverOrigin.trimEnd('/'), transfer.localAccountId)
+        )
+        if (existing == 0) database.insertOrThrow("file_transfers", null, values)
+    }
+
+    fun fileTransfers(
+        serverOrigin: String,
+        localAccountId: String,
+        conversationId: String? = null
+    ): List<LocalFileTransfer> {
+        val args = mutableListOf(serverOrigin.trimEnd('/'), localAccountId)
+        val conversationFilter = if (conversationId == null) "" else {
+            args += conversationId
+            " AND conversation_id = ?"
+        }
+        return requireDatabase().rawQuery(
+            """
+            SELECT transfer_id, route_server_origin, local_account_id, conversation_id,
+                   remote_identity_id, remote_device_id, file_name, mime_type, file_size,
+                   total_chunks, chunk_size, file_sha256, direction, state, private_path,
+                   created_at, updated_at
+            FROM file_transfers
+            WHERE route_server_origin = ? AND local_account_id = ?$conversationFilter
+            ORDER BY created_at DESC
+            """.trimIndent(),
+            args.toTypedArray()
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.toLocalFileTransfer())
+            }
+        }
+    }
+
+    fun fileTransfer(
+        transferId: String,
+        serverOrigin: String,
+        localAccountId: String
+    ): LocalFileTransfer? = requireDatabase().rawQuery(
+        """
+        SELECT transfer_id, route_server_origin, local_account_id, conversation_id,
+               remote_identity_id, remote_device_id, file_name, mime_type, file_size,
+               total_chunks, chunk_size, file_sha256, direction, state, private_path,
+               created_at, updated_at
+        FROM file_transfers
+        WHERE transfer_id = ? AND route_server_origin = ? AND local_account_id = ?
+        """.trimIndent(),
+        arrayOf(transferId, serverOrigin.trimEnd('/'), localAccountId)
+    ).use { if (it.moveToFirst()) it.toLocalFileTransfer() else null }
+
+    fun saveFileTransferChunk(transferId: String, index: Int, sha256: String) {
+        val values = ContentValues().apply {
+            put("transfer_id", transferId)
+            put("chunk_index", index)
+            put("chunk_sha256", sha256)
+        }
+        requireDatabase().insertWithOnConflict(
+            "file_transfer_chunks",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    fun fileTransferChunks(transferId: String): List<Int> =
+        requireDatabase().rawQuery(
+            "SELECT chunk_index FROM file_transfer_chunks WHERE transfer_id = ? ORDER BY chunk_index",
+            arrayOf(transferId)
+        ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getInt(0)) } }
+
+    fun fileTransferChunkCount(transferId: String): Int =
+        requireDatabase().rawQuery(
+            "SELECT COUNT(*) FROM file_transfer_chunks WHERE transfer_id = ?",
+            arrayOf(transferId)
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+
+    fun clearFileTransferChunks(transferId: String) {
+        requireDatabase().delete("file_transfer_chunks", "transfer_id = ?", arrayOf(transferId))
+    }
+
+    fun replaceFileTransferChunks(transferId: String, indexes: List<Int>) {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            database.delete("file_transfer_chunks", "transfer_id = ?", arrayOf(transferId))
+            indexes.distinct().forEach { index ->
+                require(index >= 0)
+                val values = ContentValues().apply {
+                    put("transfer_id", transferId)
+                    put("chunk_index", index)
+                    put("chunk_sha256", "")
+                }
+                database.insertOrThrow("file_transfer_chunks", null, values)
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun fileTransferChunkHash(transferId: String, index: Int): String? =
+        requireDatabase().rawQuery(
+            "SELECT chunk_sha256 FROM file_transfer_chunks WHERE transfer_id = ? AND chunk_index = ?",
+            arrayOf(transferId, index.toString())
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    fun deleteFileTransfer(transfer: LocalFileTransfer) {
+        val database = requireDatabase()
+        database.delete("file_transfer_chunks", "transfer_id = ?", arrayOf(transfer.transferId))
+        database.delete(
+            "file_transfers",
+            "transfer_id = ? AND route_server_origin = ? AND local_account_id = ?",
+            arrayOf(transfer.transferId, transfer.serverOrigin.trimEnd('/'), transfer.localAccountId)
+        )
     }
 
     fun saveConversationMember(conversationId: String, identityRef: String, serverOrigin: String) {
@@ -1767,7 +1964,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    c.peer_remote_user_id, c.peer_identity_id, c.peer_device_id,
                    c.persistence_mode,
                    c.e2ee_enabled, c.notifications_enabled,
-                   c.notification_sound_uri, c.vibration_enabled,
+                   c.notification_sound_uri, c.vibration_enabled, c.video_compression_mode,
                    (SELECT COUNT(*) FROM messages unread
                     WHERE unread.conversation_id = c.conversation_id
                       AND unread.sender_is_local = 0
@@ -1799,7 +1996,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             notificationsEnabled = rows.getInt(10) == 1,
                             notificationSoundUri = if (rows.isNull(11)) null else rows.getString(11),
                             vibrationEnabled = rows.getInt(12) == 1,
-                            unreadCount = rows.getInt(13)
+                            videoCompressionMode = VideoCompressionMode.fromDatabase(rows.getString(13)),
+                            unreadCount = rows.getInt(14)
                         )
                     )
                 }
@@ -2151,10 +2349,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
-            14 -> {
+            14, 15 -> {
                 database.beginTransaction()
                 try {
                     addMessageDeletionColumns(database)
+                    createFileTransferTables(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            16 -> {
+                database.beginTransaction()
+                try {
+                    addMessageDeletionColumns(database)
+                    createFileTransferTables(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -2169,6 +2379,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createProfilePhotoReferences(database)
         createProfileAvatarTables(database)
         addMessageDeletionColumns(database)
+        createFileTransferTables(database)
     }
 
     private fun addMessageDeletionColumns(database: SQLiteDatabase) {
@@ -2192,6 +2403,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             )
             """.trimIndent()
         )
+        migrateRemoteMessageDeletionEventId(database)
     }
 
     private fun createStickerTables(database: SQLiteDatabase) {
@@ -2287,6 +2499,59 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 gif_id TEXT,
                 CHECK(width * height <= 1228800)
             )
+            """.trimIndent()
+        )
+    }
+
+    private fun createFileTransferTables(database: SQLiteDatabase) {
+        val conversationColumns = database.rawQuery(
+            "PRAGMA table_info(conversations)",
+            null
+        ).use { cursor -> buildSet { while (cursor.moveToNext()) add(cursor.getString(1)) } }
+        if ("video_compression_mode" !in conversationColumns) {
+            database.execSQL(
+                "ALTER TABLE conversations ADD COLUMN video_compression_mode TEXT NOT NULL DEFAULT 'ORIGINAL'"
+            )
+        }
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS file_transfers (
+                transfer_id TEXT NOT NULL,
+                route_server_origin TEXT NOT NULL,
+                local_account_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                remote_identity_id TEXT NOT NULL,
+                remote_device_id TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                total_chunks INTEGER NOT NULL,
+                chunk_size INTEGER NOT NULL,
+                file_sha256 TEXT NOT NULL,
+                direction TEXT NOT NULL CHECK(direction IN ('SEND', 'RECEIVE')),
+                state TEXT NOT NULL,
+                private_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(transfer_id, route_server_origin, local_account_id),
+                UNIQUE(transfer_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS file_transfer_chunks (
+                transfer_id TEXT NOT NULL REFERENCES file_transfers(transfer_id) ON DELETE CASCADE,
+                chunk_index INTEGER NOT NULL,
+                chunk_sha256 TEXT NOT NULL,
+                PRIMARY KEY(transfer_id, chunk_index)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS file_transfers_conversation
+            ON file_transfers(route_server_origin, local_account_id, conversation_id, created_at)
             """.trimIndent()
         )
     }
@@ -2481,6 +2746,26 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    private fun android.database.Cursor.toLocalFileTransfer() = LocalFileTransfer(
+        transferId = getString(0),
+        serverOrigin = getString(1),
+        localAccountId = getString(2),
+        conversationId = getString(3),
+        remoteIdentityId = getString(4),
+        remoteDeviceId = getString(5),
+        fileName = getString(6),
+        mimeType = getString(7),
+        fileSize = getLong(8),
+        totalChunks = getInt(9),
+        chunkSize = getInt(10),
+        fileSha256 = getString(11),
+        direction = getString(12),
+        state = getString(13),
+        privatePath = getString(14),
+        createdAt = getLong(15),
+        updatedAt = getLong(16)
+    )
+
     private fun requireDatabase(): SQLiteDatabase =
         checkNotNull(database) { "La base local cifrada no está abierta." }
 
@@ -2564,7 +2849,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 15
+        const val DATABASE_VERSION = 17
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
@@ -2623,6 +2908,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 notifications_enabled INTEGER NOT NULL DEFAULT 1,
                 notification_sound_uri TEXT,
                 vibration_enabled INTEGER NOT NULL DEFAULT 1,
+                video_compression_mode TEXT NOT NULL DEFAULT 'ORIGINAL',
                 local_account_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),

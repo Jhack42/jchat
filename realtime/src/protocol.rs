@@ -63,6 +63,52 @@ pub enum ClientEvent {
         #[serde(default)]
         image_bytes: Option<String>,
     },
+    FileTransferStart {
+        transfer_id: Uuid,
+        conversation_id: String,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        file_name: String,
+        mime_type: String,
+        file_size: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        file_sha256: String,
+    },
+    FileTransferResume {
+        transfer_id: Uuid,
+        conversation_id: String,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        file_name: String,
+        mime_type: String,
+        file_size: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        file_sha256: String,
+    },
+    FileTransferAccept {
+        transfer_id: Uuid,
+        sender_identity_id: Uuid,
+        received_chunks: Vec<u32>,
+    },
+    FileChunkAck {
+        transfer_id: Uuid,
+        chunk_index: u32,
+        chunk_sha256: String,
+    },
+    FileTransferComplete {
+        transfer_id: Uuid,
+        file_sha256: String,
+    },
+    FileTransferCancel {
+        transfer_id: Uuid,
+    },
+    FileTransferError {
+        transfer_id: Uuid,
+        code: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +218,65 @@ pub enum ServerEvent {
     Error {
         code: &'static str,
         message: &'static str,
+    },
+    FileTransferOffer {
+        transfer_id: Uuid,
+        conversation_id: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        file_name: String,
+        mime_type: String,
+        file_size: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        file_sha256: String,
+    },
+    FileTransferResume {
+        transfer_id: Uuid,
+        conversation_id: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        file_name: String,
+        mime_type: String,
+        file_size: u64,
+        total_chunks: u32,
+        chunk_size: u32,
+        file_sha256: String,
+    },
+    FileTransferStatus {
+        transfer_id: Uuid,
+        status: &'static str,
+    },
+    FileTransferAccept {
+        transfer_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        received_chunks: Vec<u32>,
+    },
+    FileChunkAck {
+        transfer_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        chunk_index: u32,
+        chunk_sha256: String,
+    },
+    FileTransferComplete {
+        transfer_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        file_sha256: String,
+    },
+    FileTransferCancel {
+        transfer_id: Uuid,
+    },
+    FileTransferError {
+        transfer_id: Uuid,
+        code: String,
+        message: String,
     },
 }
 
@@ -343,5 +448,69 @@ mod tests {
         assert_eq!(decoded["manifest"]["image_size_bytes"], 123);
         assert!(decoded.get("image_bytes").is_none());
         assert!(!payload.contains("binary"));
+    }
+
+    #[test]
+    fn file_transfer_control_events_use_snake_case_and_exact_fields() {
+        let transfer_id = Uuid::from_u128(1);
+        let sender_identity_id = Uuid::from_u128(4);
+        let sender_device_id = Uuid::from_u128(5);
+        let recipient_identity_id = Uuid::from_u128(2);
+        let recipient_device_id = Uuid::from_u128(3);
+        let request: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "file_transfer_start",
+            "transfer_id": transfer_id,
+            "conversation_id": "conversation",
+            "recipient_identity_id": recipient_identity_id,
+            "recipient_device_id": recipient_device_id,
+            "file_name": "photo.bin",
+            "mime_type": "application/octet-stream",
+            "file_size": 5,
+            "total_chunks": 1,
+            "chunk_size": 8,
+            "file_sha256": "a".repeat(64)
+        }))
+        .unwrap();
+        assert!(matches!(request, ClientEvent::FileTransferStart { .. }));
+
+        let event = ServerEvent::FileTransferStatus {
+            transfer_id,
+            status: "offered",
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(decoded["type"], "file_transfer_status");
+        assert_eq!(decoded["transfer_id"], transfer_id.to_string());
+        assert_eq!(decoded["status"], "offered");
+
+        let offer = ServerEvent::FileTransferOffer {
+            transfer_id,
+            conversation_id: "conversation".to_owned(),
+            sender_identity_id,
+            sender_device_id,
+            recipient_identity_id,
+            recipient_device_id,
+            file_name: "photo.bin".to_owned(),
+            mime_type: "application/octet-stream".to_owned(),
+            file_size: 5,
+            total_chunks: 1,
+            chunk_size: 8,
+            file_sha256: "a".repeat(64),
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&offer).unwrap();
+        assert_eq!(decoded["type"], "file_transfer_offer");
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            recipient_identity_id.to_string()
+        );
+        assert_eq!(
+            decoded["recipient_device_id"],
+            recipient_device_id.to_string()
+        );
+        assert_eq!(
+            decoded["sender_identity_id"],
+            sender_identity_id.to_string()
+        );
     }
 }

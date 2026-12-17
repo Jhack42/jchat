@@ -14,6 +14,7 @@ data class LocalConversation(
     val notificationsEnabled: Boolean = true,
     val notificationSoundUri: String? = null,
     val vibrationEnabled: Boolean = true,
+    val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL,
     val unreadCount: Int = 0
 )
 
@@ -37,6 +38,17 @@ enum class MessageEncryptionMode(val databaseValue: String) {
         fun fromDatabase(value: String): MessageEncryptionMode =
             entries.firstOrNull { it.databaseValue == value }
                 ?: error("Modo de cifrado de mensaje no válido.")
+    }
+}
+
+enum class VideoCompressionMode(val databaseValue: String) {
+    ORIGINAL("ORIGINAL"),
+    COMPRESS("COMPRESS"),
+    ASK("ASK");
+
+    companion object {
+        fun fromDatabase(value: String): VideoCompressionMode =
+            entries.firstOrNull { it.databaseValue == value } ?: ORIGINAL
     }
 }
 
@@ -69,7 +81,8 @@ data class ConversationSettings(
     val notificationsEnabled: Boolean,
     val notificationSoundUri: String?,
     val vibrationEnabled: Boolean,
-    val persistenceMode: MessagePersistenceMode
+    val persistenceMode: MessagePersistenceMode,
+    val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL
 )
 
 data class PendingPacket(

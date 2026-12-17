@@ -27,6 +27,7 @@ pub struct ConnectionInfo {
 
 struct Connection {
     sender: mpsc::Sender<String>,
+    binary_sender: Option<mpsc::Sender<Vec<u8>>>,
     info: ConnectionInfo,
 }
 
@@ -42,12 +43,39 @@ impl ConnectionManager {
         sender: mpsc::Sender<String>,
         max_connections: usize,
     ) -> bool {
+        self.register_inner(info, sender, None, max_connections)
+    }
+
+    pub fn register_with_binary(
+        &self,
+        info: ConnectionInfo,
+        sender: mpsc::Sender<String>,
+        binary_sender: mpsc::Sender<Vec<u8>>,
+        max_connections: usize,
+    ) -> bool {
+        self.register_inner(info, sender, Some(binary_sender), max_connections)
+    }
+
+    fn register_inner(
+        &self,
+        info: ConnectionInfo,
+        sender: mpsc::Sender<String>,
+        binary_sender: Option<mpsc::Sender<Vec<u8>>>,
+        max_connections: usize,
+    ) -> bool {
         let key = (info.identity_id, info.device_id);
         let mut connections = self.devices.entry(key).or_default();
         if connections.len() >= max_connections {
             return false;
         }
-        connections.insert(info.connection_id, Connection { sender, info });
+        connections.insert(
+            info.connection_id,
+            Connection {
+                sender,
+                binary_sender,
+                info,
+            },
+        );
         true
     }
 
@@ -87,6 +115,23 @@ impl ConnectionManager {
                     .count()
             })
             .sum()
+    }
+
+    pub fn deliver_binary(&self, identity_id: Uuid, device_id: Uuid, frame: &[u8]) -> usize {
+        self.devices
+            .get(&(identity_id, device_id))
+            .map(|connections| {
+                connections
+                    .values()
+                    .find(|connection| {
+                        connection
+                            .binary_sender
+                            .as_ref()
+                            .is_some_and(|sender| sender.try_send(frame.to_vec()).is_ok())
+                    })
+                    .map_or(0, |_| 1)
+            })
+            .unwrap_or(0)
     }
 
     pub fn deliver_identity_ref(&self, identity_ref: &str, message: &str) -> usize {
@@ -209,6 +254,7 @@ pub struct DeliveryTracker {
 struct WaitingSender {
     sender: mpsc::Sender<String>,
     created_at: Instant,
+    exact_device: bool,
 }
 
 pub struct PresenceNotifier {
@@ -237,6 +283,47 @@ impl PresenceNotifier {
         message_id: Uuid,
         outbound: mpsc::Sender<String>,
     ) -> bool {
+        self.wait_with_device_scope(
+            sender_id,
+            sender_device_id,
+            recipient_id,
+            recipient_device_id,
+            message_id,
+            outbound,
+            false,
+        )
+    }
+
+    pub fn wait_for_device(
+        &self,
+        sender_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+        message_id: Uuid,
+        outbound: mpsc::Sender<String>,
+    ) -> bool {
+        self.wait_with_device_scope(
+            sender_id,
+            sender_device_id,
+            recipient_id,
+            recipient_device_id,
+            message_id,
+            outbound,
+            true,
+        )
+    }
+
+    fn wait_with_device_scope(
+        &self,
+        sender_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+        message_id: Uuid,
+        outbound: mpsc::Sender<String>,
+        exact_device: bool,
+    ) -> bool {
         let now = Instant::now();
         self.entries
             .retain(|_, waiting| now.duration_since(waiting.created_at) < self.ttl);
@@ -255,6 +342,7 @@ impl PresenceNotifier {
             WaitingSender {
                 sender: outbound,
                 created_at: now,
+                exact_device,
             },
         );
         true
@@ -277,13 +365,17 @@ impl PresenceNotifier {
         ));
     }
 
-    pub fn notify_online(&self, recipient_id: Uuid, _recipient_device_id: Uuid, event: &str) {
+    pub fn notify_online(&self, recipient_id: Uuid, recipient_device_id: Uuid, event: &str) {
+        let now = Instant::now();
+        self.entries
+            .retain(|_, waiting| now.duration_since(waiting.created_at) < self.ttl);
         let waiting = self
             .entries
             .iter()
             .filter(|entry| {
                 let key = entry.key();
                 key.0 == recipient_id
+                    && (!entry.value().exact_device || key.1 == recipient_device_id)
             })
             .map(|entry| (*entry.key(), entry.value().sender.clone()))
             .collect::<Vec<_>>();
@@ -424,6 +516,28 @@ mod tests {
     }
 
     #[test]
+    fn binary_delivery_is_nonblocking_and_uses_bounded_channels() {
+        let manager = ConnectionManager::default();
+        let identity = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let (sender, _receiver) = mpsc::channel(1);
+        let (binary_sender, mut binary_receiver) = mpsc::channel(4);
+        assert!(manager.register_with_binary(
+            info(identity, device, Uuid::new_v4()),
+            sender,
+            binary_sender,
+            1
+        ));
+
+        for _ in 0..4 {
+            assert_eq!(manager.deliver_binary(identity, device, b"frame"), 1);
+        }
+        assert_eq!(manager.deliver_binary(identity, device, b"overflow"), 0);
+        assert_eq!(binary_receiver.try_recv().unwrap(), b"frame");
+        assert_eq!(manager.deliver_binary(identity, device, b"next"), 1);
+    }
+
+    #[test]
     fn delivery_to_identity_reaches_every_active_authorized_device() {
         let manager = ConnectionManager::default();
         let identity = Uuid::new_v4();
@@ -541,5 +655,62 @@ mod tests {
             sender_device,
             message
         )));
+    }
+
+    #[test]
+    fn presence_notifier_waits_for_the_exact_recipient_device() {
+        let notifier = PresenceNotifier::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let recipient = Uuid::new_v4();
+        let recipient_device = Uuid::new_v4();
+        let other_device = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let (outbound, mut receiver) = mpsc::channel(1);
+
+        assert!(notifier.wait_for_device(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            message,
+            outbound,
+        ));
+        notifier.notify_online(recipient, other_device, "wrong_device");
+        assert!(receiver.try_recv().is_err());
+        assert!(notifier.entries.contains_key(&(
+            recipient,
+            recipient_device,
+            sender,
+            sender_device,
+            message
+        )));
+
+        notifier.notify_online(recipient, recipient_device, "recipient_online");
+        assert_eq!(receiver.try_recv().unwrap(), "recipient_online");
+    }
+
+    #[test]
+    fn presence_notifier_keeps_identity_scope_for_message_waiters() {
+        let notifier = PresenceNotifier::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let recipient = Uuid::new_v4();
+        let intended_device = Uuid::new_v4();
+        let other_device = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let (outbound, mut receiver) = mpsc::channel(1);
+
+        assert!(notifier.wait(
+            sender,
+            sender_device,
+            recipient,
+            intended_device,
+            message,
+            outbound,
+        ));
+        notifier.notify_online(recipient, other_device, "recipient_online");
+
+        assert_eq!(receiver.try_recv().unwrap(), "recipient_online");
     }
 }

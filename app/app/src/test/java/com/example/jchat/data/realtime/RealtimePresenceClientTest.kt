@@ -82,6 +82,20 @@ class RealtimePresenceClientTest {
     }
 
     @Test
+    fun parsesFileTransferOffersAndAcknowledgedChunkLists() {
+        val offer = client.parseInboundEvent(
+            """{"type":"file_transfer_offer","transfer_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","recipient_device_id":"00000000-0000-4000-8000-000000000005","file_name":"sample.pdf","mime_type":"application/pdf","file_size":42,"total_chunks":1,"chunk_size":262144,"file_sha256":"${"a".repeat(64)}"}"""
+        )
+        assertTrue(offer is RealtimeInboundEvent.FileTransferOffer)
+        assertEquals(
+            listOf(0, 3),
+            (client.parseInboundEvent(
+                """{"type":"file_transfer_accept","transfer_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000004","recipient_device_id":"00000000-0000-4000-8000-000000000005","received_chunks":[0,3]}"""
+            ) as RealtimeInboundEvent.FileTransferAccept).receivedChunks
+        )
+    }
+
+    @Test
     fun acknowledgmentStatusesKeepTheExpectedDeliveryStateSemantics() {
         val accepted = client.parseInboundEvent(
             """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"accepted"}"""

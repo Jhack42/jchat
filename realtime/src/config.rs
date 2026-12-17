@@ -10,6 +10,8 @@ use thiserror::Error;
 
 pub const MINIMUM_RSA_BITS: usize = 2048;
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 14 * 1024 * 1024;
+pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+pub const DEFAULT_FILE_CHUNK_SIZE_BYTES: u32 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessagePersistenceMode {
@@ -44,6 +46,9 @@ pub struct Settings {
     pub admin_token: Option<String>,
     pub max_connections_per_device: usize,
     pub max_message_bytes: usize,
+    pub max_file_size_bytes: u64,
+    pub file_chunk_size_bytes: u32,
+    pub max_active_file_transfers: usize,
     pub outbound_queue_capacity: usize,
     pub heartbeat_seconds: u64,
     pub heartbeat_timeout_seconds: u64,
@@ -90,6 +95,18 @@ impl Settings {
             admin_token: optional_admin_token()?,
             max_connections_per_device: number("REALTIME_MAX_CONNECTIONS_PER_DEVICE", 3)?,
             max_message_bytes: number("REALTIME_MAX_MESSAGE_BYTES", DEFAULT_MAX_MESSAGE_BYTES)?,
+            max_file_size_bytes: number(
+                "REALTIME_MAX_FILE_SIZE_BYTES",
+                DEFAULT_MAX_FILE_SIZE_BYTES,
+            )?,
+            file_chunk_size_bytes: number(
+                "REALTIME_FILE_CHUNK_SIZE_BYTES",
+                DEFAULT_FILE_CHUNK_SIZE_BYTES,
+            )?,
+            max_active_file_transfers: number(
+                "REALTIME_MAX_ACTIVE_FILE_TRANSFERS",
+                crate::file_transfer::DEFAULT_MAX_ACTIVE_FILE_TRANSFERS,
+            )?,
             outbound_queue_capacity: number("REALTIME_OUTBOUND_QUEUE_CAPACITY", 128)?,
             heartbeat_seconds: number("REALTIME_HEARTBEAT_SECONDS", 20)?,
             heartbeat_timeout_seconds: number("REALTIME_HEARTBEAT_TIMEOUT_SECONDS", 60)?,
@@ -109,6 +126,11 @@ impl Settings {
         };
         if settings.max_connections_per_device == 0
             || settings.max_message_bytes == 0
+            || settings.max_file_size_bytes == 0
+            || settings.file_chunk_size_bytes == 0
+            || settings.file_chunk_size_bytes as usize
+                > crate::file_transfer::MAX_BINARY_CHUNK_BYTES
+            || settings.max_active_file_transfers == 0
             || settings.outbound_queue_capacity == 0
             || settings.heartbeat_seconds == 0
             || settings.heartbeat_timeout_seconds <= settings.heartbeat_seconds
@@ -259,8 +281,8 @@ fn number<T: FromStr>(name: &'static str, default: T) -> Result<T, SettingsError
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_MAX_MESSAGE_BYTES, SettingsError, load_public_key, public_key_path,
-        validate_public_key,
+        DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_MESSAGE_BYTES, SettingsError, load_public_key,
+        public_key_path, validate_public_key,
     };
     use rand::rngs::OsRng;
     use rsa::{
@@ -287,6 +309,11 @@ mod tests {
 
         assert!(encoded_payload_chars <= DEFAULT_MAX_MESSAGE_BYTES);
         assert!(raw_event.len() <= DEFAULT_MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn default_file_size_limit_is_three_gibibytes() {
+        assert_eq!(DEFAULT_MAX_FILE_SIZE_BYTES, 3 * 1024 * 1024 * 1024);
     }
 
     #[test]

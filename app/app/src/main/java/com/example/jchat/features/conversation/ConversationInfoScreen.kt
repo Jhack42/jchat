@@ -40,6 +40,7 @@ import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
+import com.example.jchat.data.local.VideoCompressionMode
 
 @Composable
 fun ConversationInfoScreen(
@@ -75,6 +76,7 @@ fun ConversationInfoScreen(
 
     LaunchedEffect(id) {
         viewModel.loadMessages(id)
+        viewModel.loadFileTransfers(id)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -243,6 +245,47 @@ fun ConversationInfoScreen(
                     style = MaterialTheme.typography.bodySmall
                 )
 
+                Text("Compresión de video al enviar", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "La compresión solo se aplica a videos y nunca modifica el original. " +
+                        "Se genera un MP4 H.264 de hasta 720p con audio AAC. El archivo comprimido " +
+                        "debe quedar más pequeño que el original para enviarse.",
+                    Modifier.padding(top = 4.dp, bottom = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                PersistenceOption(
+                    title = "Original",
+                    description = "Enviar todos los archivos sin modificar.",
+                    selected = conversation.videoCompressionMode == VideoCompressionMode.ORIGINAL
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(videoCompressionMode = VideoCompressionMode.ORIGINAL)
+                    )
+                }
+                PersistenceOption(
+                    title = "Comprimir antes de enviar",
+                    description = "Videos: convertir a MP4 H.264/AAC hasta 720p; otros archivos se conservan.",
+                    selected = conversation.videoCompressionMode == VideoCompressionMode.COMPRESS
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(videoCompressionMode = VideoCompressionMode.COMPRESS)
+                    )
+                }
+                PersistenceOption(
+                    title = "Preguntar cada vez",
+                    description = "Para videos, elegir original o intentar compresión.",
+                    selected = conversation.videoCompressionMode == VideoCompressionMode.ASK
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(videoCompressionMode = VideoCompressionMode.ASK)
+                    )
+                }
+                Spacer(Modifier.height(20.dp))
+
                 Text("Notificaciones de este chat", style = MaterialTheme.typography.titleMedium)
                 PreferenceSwitch(
                     title = "Permitir notificaciones",
@@ -374,7 +417,8 @@ private fun com.example.jchat.data.local.LocalConversation.settings() = Conversa
     notificationsEnabled = notificationsEnabled,
     notificationSoundUri = notificationSoundUri,
     vibrationEnabled = vibrationEnabled,
-    persistenceMode = persistenceMode
+    persistenceMode = persistenceMode,
+    videoCompressionMode = videoCompressionMode
 )
 
 private fun Intent.pickedRingtoneUri(): Uri? =

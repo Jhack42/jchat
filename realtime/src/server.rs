@@ -6,6 +6,10 @@ use crate::{
         now_millis,
     },
     delivery_store::{MessageDeliveryStore, NoPersistenceStore, PendingMessage, RamMessageStore},
+    file_transfer::{
+        BINARY_HEADER_BYTES, BinaryChunk, FileTransferMetadata, FileTransferRegistry,
+        TransferError, is_lower_sha256, raw_sha256_hex,
+    },
     profile::{MAX_AVATAR_BYTES, PendingProfileSync, ProfileMetadataRegistry},
     protocol::{ClientEvent, ServerEvent},
 };
@@ -30,6 +34,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 const MAX_PROFILE_AVATAR_FRAME_BYTES: usize = 768 * 1024;
+const MAX_BINARY_FRAME_BYTES: usize = BINARY_HEADER_BYTES + 256 * 1024;
+const BINARY_OUTBOUND_QUEUE_CAPACITY: usize = 4;
 const MESSAGE_DELETE_WINDOW_MILLIS: u64 = 60 * 60 * 60 * 1_000;
 
 #[derive(Clone)]
@@ -42,6 +48,7 @@ struct AppState {
     presence: Arc<PresenceNotifier>,
     profile_metadata: Arc<ProfileMetadataRegistry>,
     delivery_store: Arc<dyn MessageDeliveryStore>,
+    file_transfers: Arc<FileTransferRegistry>,
     instance_id: Uuid,
     notification_client: Client,
 }
@@ -67,6 +74,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         presence: Arc::new(PresenceNotifier::default()),
         profile_metadata: Arc::new(ProfileMetadataRegistry::default()),
         delivery_store,
+        file_transfers: Arc::new(FileTransferRegistry::default()),
         instance_id: Uuid::new_v4(),
         notification_client: Client::new(),
     };
@@ -124,10 +132,10 @@ async fn websocket(
     let max_frame_size = state
         .settings
         .max_message_bytes
-        .max(MAX_PROFILE_AVATAR_FRAME_BYTES);
+        .max(MAX_PROFILE_AVATAR_FRAME_BYTES)
+        .max(MAX_BINARY_FRAME_BYTES);
     upgrade
         .max_message_size(max_frame_size)
-        .max_frame_size(max_frame_size)
         .protocols(["jchat.v1"])
         .on_upgrade(move |socket| handle_socket(socket, state_on_upgrade, principal, connection_id))
         .into_response()
@@ -165,6 +173,8 @@ async fn handle_socket(
 ) {
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut incoming) = mpsc::channel::<String>(state.settings.outbound_queue_capacity);
+    let (binary_outbound, mut binary_incoming) =
+        mpsc::channel::<Vec<u8>>(BINARY_OUTBOUND_QUEUE_CAPACITY);
     let connected_at = now_millis();
     let info = ConnectionInfo {
         connection_id,
@@ -181,9 +191,10 @@ async fn handle_socket(
         last_activity_at: connected_at,
         state: "CONNECTED",
     };
-    if !state.connections.register(
+    if !state.connections.register_with_binary(
         info,
         outbound.clone(),
+        binary_outbound,
         state.settings.max_connections_per_device,
     ) {
         let _ = sink.send(Message::Close(None)).await;
@@ -249,14 +260,18 @@ async fn handle_socket(
                     }
                     Message::Pong(_) => last_pong = Instant::now(),
                     Message::Close(_) => break,
-                    Message::Binary(_) => {
-                        send_error(&outbound, "binary_not_supported", "Use paquetes JSON de texto");
+                    Message::Binary(frame) => {
+                        handle_binary_frame(&state, &principal, frame.as_ref(), &outbound);
                     }
                 }
             }
             maybe_outbound = incoming.recv() => {
                 let Some(text) = maybe_outbound else { break };
                 if sink.send(Message::Text(text.into())).await.is_err() { break; }
+            }
+            maybe_binary = binary_incoming.recv() => {
+                let Some(frame) = maybe_binary else { break };
+                if sink.send(Message::Binary(frame.into())).await.is_err() { break; }
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() > Duration::from_secs(state.settings.heartbeat_timeout_seconds) {
@@ -917,6 +932,382 @@ fn handle_client_event(
                 );
             }
         }
+        ClientEvent::FileTransferStart {
+            transfer_id,
+            conversation_id,
+            recipient_identity_id,
+            recipient_device_id,
+            file_name,
+            mime_type,
+            file_size,
+            total_chunks,
+            chunk_size,
+            file_sha256,
+        } => handle_file_transfer_offer(
+            state,
+            principal,
+            FileTransferMetadata {
+                transfer_id,
+                conversation_id,
+                recipient_identity_id,
+                recipient_device_id,
+                file_name,
+                mime_type,
+                file_size,
+                total_chunks,
+                chunk_size,
+                file_sha256,
+            },
+            false,
+            outbound,
+        ),
+        ClientEvent::FileTransferResume {
+            transfer_id,
+            conversation_id,
+            recipient_identity_id,
+            recipient_device_id,
+            file_name,
+            mime_type,
+            file_size,
+            total_chunks,
+            chunk_size,
+            file_sha256,
+        } => handle_file_transfer_offer(
+            state,
+            principal,
+            FileTransferMetadata {
+                transfer_id,
+                conversation_id,
+                recipient_identity_id,
+                recipient_device_id,
+                file_name,
+                mime_type,
+                file_size,
+                total_chunks,
+                chunk_size,
+                file_sha256,
+            },
+            true,
+            outbound,
+        ),
+        ClientEvent::FileTransferAccept {
+            transfer_id,
+            sender_identity_id,
+            received_chunks,
+        } => {
+            if !principal.can_send {
+                send_error(outbound, "forbidden", "File transfer is not permitted");
+                return Ok(());
+            }
+            let Some(pending) = state.file_transfers.get(transfer_id) else {
+                send_transfer_error(outbound, transfer_id, "rejected_unknown_transfer");
+                return Ok(());
+            };
+            if sender_identity_id != pending.sender_identity_id
+                || pending.metadata.recipient_identity_id != principal.identity_id
+            {
+                send_transfer_error(outbound, transfer_id, "rejected_forbidden");
+                return Ok(());
+            }
+            if received_chunks.len() > pending.metadata.total_chunks as usize
+                || received_chunks
+                    .iter()
+                    .any(|index| *index >= pending.metadata.total_chunks)
+                || received_chunks
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != received_chunks.len()
+            {
+                send_transfer_error(outbound, transfer_id, "rejected_invalid");
+                return Ok(());
+            }
+            if pending
+                .accepted_receiver
+                .is_some_and(|receiver| receiver != (principal.identity_id, principal.device_id))
+            {
+                send_transfer_error(outbound, transfer_id, "rejected_forbidden");
+                return Ok(());
+            }
+            let active = match state.file_transfers.accept(
+                transfer_id,
+                principal.identity_id,
+                principal.device_id,
+            ) {
+                Ok(active) => active,
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                    return Ok(());
+                }
+            };
+            let event = ServerEvent::FileTransferAccept {
+                transfer_id,
+                recipient_identity_id: principal.identity_id,
+                recipient_device_id: principal.device_id,
+                received_chunks,
+            }
+            .json();
+            if state
+                .connections
+                .deliver(active.sender_identity_id, active.sender_device_id, &event)
+                == 0
+            {
+                send_error(outbound, "sender_offline", "The sender is not connected");
+            }
+        }
+        ClientEvent::FileChunkAck {
+            transfer_id,
+            chunk_index,
+            chunk_sha256,
+        } => {
+            if !principal.can_send || !is_lower_sha256(&chunk_sha256) {
+                send_transfer_error(outbound, transfer_id, "rejected_invalid");
+                return Ok(());
+            }
+            let active = match state.file_transfers.acknowledge_chunk(
+                transfer_id,
+                principal.identity_id,
+                principal.device_id,
+                chunk_index,
+                &chunk_sha256,
+            ) {
+                Ok(active) => active,
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                    return Ok(());
+                }
+            };
+            let event = ServerEvent::FileChunkAck {
+                transfer_id,
+                recipient_identity_id: principal.identity_id,
+                recipient_device_id: principal.device_id,
+                chunk_index,
+                chunk_sha256,
+            }
+            .json();
+            if state
+                .connections
+                .deliver(active.sender_identity_id, active.sender_device_id, &event)
+                == 0
+            {
+                send_error(outbound, "sender_offline", "The sender is not connected");
+            }
+        }
+        ClientEvent::FileTransferComplete {
+            transfer_id,
+            file_sha256,
+        } => {
+            if !principal.can_send {
+                send_transfer_error(outbound, transfer_id, "rejected_forbidden");
+                return Ok(());
+            }
+            let active = match state.file_transfers.authorize_receiver(
+                transfer_id,
+                principal.identity_id,
+                principal.device_id,
+            ) {
+                Ok(active) => active,
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                    return Ok(());
+                }
+            };
+            if file_sha256 != active.metadata.file_sha256 {
+                send_transfer_error(outbound, transfer_id, "rejected_invalid");
+                return Ok(());
+            }
+            if !active.in_flight_chunks.is_empty() {
+                send_transfer_error(outbound, transfer_id, "rejected_chunks_in_flight");
+                return Ok(());
+            }
+            let active = match state.file_transfers.remove_receiver_transfer(
+                transfer_id,
+                principal.identity_id,
+                principal.device_id,
+            ) {
+                Ok(active) => active,
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                    return Ok(());
+                }
+            };
+            state.presence.release(
+                active.sender_identity_id,
+                active.sender_device_id,
+                active.metadata.recipient_identity_id,
+                active.metadata.recipient_device_id,
+                transfer_id,
+            );
+            let event = ServerEvent::FileTransferComplete {
+                transfer_id,
+                recipient_identity_id: principal.identity_id,
+                recipient_device_id: principal.device_id,
+                file_sha256,
+            }
+            .json();
+            if state
+                .connections
+                .deliver(active.sender_identity_id, active.sender_device_id, &event)
+                == 0
+            {
+                send_error(outbound, "sender_offline", "The sender is not connected");
+            }
+        }
+        ClientEvent::FileTransferCancel { transfer_id } => {
+            if !principal.can_send {
+                send_transfer_error(outbound, transfer_id, "rejected_forbidden");
+                return Ok(());
+            }
+            let Some(active) = state.file_transfers.get(transfer_id) else {
+                send_transfer_error(outbound, transfer_id, "rejected_unknown_transfer");
+                return Ok(());
+            };
+            let is_sender = active.sender_identity_id == principal.identity_id
+                && active.sender_device_id == principal.device_id;
+            let is_receiver =
+                active.accepted_receiver == Some((principal.identity_id, principal.device_id));
+            let removed = if is_sender {
+                state.file_transfers.remove_sender_transfer(
+                    transfer_id,
+                    principal.identity_id,
+                    principal.device_id,
+                )
+            } else if is_receiver {
+                state.file_transfers.remove_receiver_transfer(
+                    transfer_id,
+                    principal.identity_id,
+                    principal.device_id,
+                )
+            } else {
+                Err(TransferError::Unauthorized)
+            };
+            match removed {
+                Ok(active) => {
+                    state.presence.release(
+                        active.sender_identity_id,
+                        active.sender_device_id,
+                        active.metadata.recipient_identity_id,
+                        active.metadata.recipient_device_id,
+                        transfer_id,
+                    );
+                    let event = ServerEvent::FileTransferCancel { transfer_id }.json();
+                    let delivered = if is_sender {
+                        match active.accepted_receiver {
+                            Some((recipient_identity_id, recipient_device_id)) => state
+                                .connections
+                                .deliver(recipient_identity_id, recipient_device_id, &event),
+                            None => state
+                                .connections
+                                .deliver_identity(active.metadata.recipient_identity_id, &event),
+                        }
+                    } else {
+                        state.connections.deliver(
+                            active.sender_identity_id,
+                            active.sender_device_id,
+                            &event,
+                        )
+                    };
+                    if delivered == 0 {
+                        send_error(
+                            outbound,
+                            if is_sender {
+                                "recipient_offline"
+                            } else {
+                                "sender_offline"
+                            },
+                            "File transfer cancellation could not be delivered",
+                        );
+                    }
+                }
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                }
+            }
+        }
+        ClientEvent::FileTransferError {
+            transfer_id,
+            code,
+            message,
+        } => {
+            if !principal.can_send
+                || code.is_empty()
+                || code.len() > 64
+                || !code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+                || message.len() > 256
+                || message.chars().any(char::is_control)
+            {
+                send_transfer_error(outbound, transfer_id, "rejected_invalid");
+                return Ok(());
+            }
+            let Some(active) = state.file_transfers.get(transfer_id) else {
+                send_transfer_error(outbound, transfer_id, "rejected_unknown_transfer");
+                return Ok(());
+            };
+            let event = ServerEvent::FileTransferError {
+                transfer_id,
+                code,
+                message,
+            }
+            .json();
+            let is_sender = active.sender_identity_id == principal.identity_id
+                && active.sender_device_id == principal.device_id;
+            let is_receiver =
+                active.accepted_receiver == Some((principal.identity_id, principal.device_id));
+            let removed = if is_sender {
+                state.file_transfers.remove_sender_transfer(
+                    transfer_id,
+                    principal.identity_id,
+                    principal.device_id,
+                )
+            } else if is_receiver {
+                state.file_transfers.remove_receiver_transfer(
+                    transfer_id,
+                    principal.identity_id,
+                    principal.device_id,
+                )
+            } else {
+                Err(TransferError::Unauthorized)
+            };
+            let active = match removed {
+                Ok(active) => active,
+                Err(error) => {
+                    send_transfer_error(outbound, transfer_id, transfer_error_code(error));
+                    return Ok(());
+                }
+            };
+            state.presence.release(
+                active.sender_identity_id,
+                active.sender_device_id,
+                active.metadata.recipient_identity_id,
+                active.metadata.recipient_device_id,
+                transfer_id,
+            );
+            if is_sender {
+                match active.accepted_receiver {
+                    Some((recipient_identity_id, recipient_device_id)) => {
+                        state.connections.deliver(
+                            recipient_identity_id,
+                            recipient_device_id,
+                            &event,
+                        );
+                    }
+                    None => {
+                        state
+                            .connections
+                            .deliver_identity(active.metadata.recipient_identity_id, &event);
+                    }
+                }
+            } else {
+                state.connections.deliver(
+                    active.sender_identity_id,
+                    active.sender_device_id,
+                    &event,
+                );
+            }
+        }
         ClientEvent::Send {
             message_id,
             conversation_id,
@@ -1231,6 +1622,242 @@ fn handle_client_event(
         }
     }
     Ok(())
+}
+
+fn handle_file_transfer_offer(
+    state: &AppState,
+    principal: &Principal,
+    metadata: FileTransferMetadata,
+    resume: bool,
+    outbound: &mpsc::Sender<String>,
+) {
+    let transfer_id = metadata.transfer_id;
+    if !principal.can_send {
+        send_transfer_status(outbound, transfer_id, "rejected_forbidden");
+        return;
+    }
+    if !metadata.validate(
+        state.settings.max_file_size_bytes,
+        state.settings.file_chunk_size_bytes,
+    ) {
+        send_transfer_status(outbound, transfer_id, "rejected_invalid");
+        return;
+    }
+    if state
+        .connections
+        .connections_for_device(metadata.recipient_identity_id, metadata.recipient_device_id)
+        == 0
+    {
+        if state.presence.wait_for_device(
+            principal.identity_id,
+            principal.device_id,
+            metadata.recipient_identity_id,
+            metadata.recipient_device_id,
+            transfer_id,
+            outbound.clone(),
+        ) {
+            send_transfer_status(outbound, transfer_id, "recipient_offline");
+        } else {
+            send_transfer_status(outbound, transfer_id, "rejected_capacity");
+        }
+        return;
+    }
+    match state.file_transfers.register(
+        metadata.clone(),
+        principal.identity_id,
+        principal.device_id,
+        state.settings.max_active_file_transfers,
+    ) {
+        Ok(()) => {}
+        Err(TransferError::Capacity) => {
+            send_transfer_status(outbound, transfer_id, "rejected_capacity");
+            return;
+        }
+        Err(TransferError::Conflict) => {
+            send_transfer_status(outbound, transfer_id, "rejected_conflict");
+            return;
+        }
+        Err(_) => {
+            send_transfer_status(outbound, transfer_id, "rejected_invalid");
+            return;
+        }
+    }
+    let event = if resume {
+        ServerEvent::FileTransferResume {
+            transfer_id,
+            conversation_id: metadata.conversation_id,
+            sender_identity_id: principal.identity_id,
+            sender_device_id: principal.device_id,
+            recipient_identity_id: metadata.recipient_identity_id,
+            recipient_device_id: metadata.recipient_device_id,
+            file_name: metadata.file_name,
+            mime_type: metadata.mime_type,
+            file_size: metadata.file_size,
+            total_chunks: metadata.total_chunks,
+            chunk_size: metadata.chunk_size,
+            file_sha256: metadata.file_sha256,
+        }
+    } else {
+        ServerEvent::FileTransferOffer {
+            transfer_id,
+            conversation_id: metadata.conversation_id,
+            sender_identity_id: principal.identity_id,
+            sender_device_id: principal.device_id,
+            recipient_identity_id: metadata.recipient_identity_id,
+            recipient_device_id: metadata.recipient_device_id,
+            file_name: metadata.file_name,
+            mime_type: metadata.mime_type,
+            file_size: metadata.file_size,
+            total_chunks: metadata.total_chunks,
+            chunk_size: metadata.chunk_size,
+            file_sha256: metadata.file_sha256,
+        }
+    }
+    .json();
+    if state.connections.deliver(
+        metadata.recipient_identity_id,
+        metadata.recipient_device_id,
+        &event,
+    ) == 0
+    {
+        send_transfer_status(outbound, transfer_id, "rejected_backpressure");
+    } else {
+        send_transfer_status(outbound, transfer_id, "offered");
+    }
+}
+
+fn handle_binary_frame(
+    state: &AppState,
+    principal: &Principal,
+    frame: &[u8],
+    outbound: &mpsc::Sender<String>,
+) {
+    let chunk = match BinaryChunk::parse(frame) {
+        Ok(chunk) => chunk,
+        Err(_) => {
+            send_error(outbound, "invalid_binary_frame", "Invalid file chunk frame");
+            return;
+        }
+    };
+    let transfer_id = chunk.transfer_id;
+    if !principal.can_send {
+        send_transfer_status(outbound, transfer_id, "rejected_forbidden");
+        return;
+    }
+    let Some(active) = state.file_transfers.get(transfer_id) else {
+        send_transfer_status(outbound, transfer_id, "rejected_unknown_transfer");
+        return;
+    };
+    if active.sender_identity_id != principal.identity_id
+        || active.sender_device_id != principal.device_id
+    {
+        send_transfer_status(outbound, transfer_id, "rejected_forbidden");
+        return;
+    }
+    if !chunk.validate(&active.metadata) {
+        send_transfer_status(outbound, transfer_id, "rejected_invalid");
+        return;
+    }
+    let Some((receiver_identity_id, receiver_device_id)) = active.accepted_receiver else {
+        send_transfer_status(outbound, transfer_id, "rejected_not_accepted");
+        return;
+    };
+    if state
+        .connections
+        .connections_for_device(receiver_identity_id, receiver_device_id)
+        == 0
+    {
+        if state.presence.wait_for_device(
+            principal.identity_id,
+            principal.device_id,
+            receiver_identity_id,
+            receiver_device_id,
+            transfer_id,
+            outbound.clone(),
+        ) {
+            send_transfer_status(outbound, transfer_id, "recipient_offline");
+        } else {
+            send_transfer_status(outbound, transfer_id, "rejected_capacity");
+        }
+        return;
+    }
+    let newly_reserved = match state.file_transfers.reserve_chunk(
+        transfer_id,
+        principal.identity_id,
+        principal.device_id,
+        chunk.chunk_index,
+        &raw_sha256_hex(chunk.sha256),
+    ) {
+        Ok(newly_reserved) => newly_reserved,
+        Err(error) => {
+            send_transfer_status(outbound, transfer_id, transfer_error_code(error));
+            return;
+        }
+    };
+    if state
+        .connections
+        .deliver_binary(receiver_identity_id, receiver_device_id, frame)
+        == 0
+    {
+        if newly_reserved {
+            state.file_transfers.release_chunk(
+                transfer_id,
+                principal.identity_id,
+                principal.device_id,
+                chunk.chunk_index,
+            );
+        }
+        send_transfer_status(outbound, transfer_id, "rejected_backpressure");
+    }
+}
+
+fn transfer_error_code(error: TransferError) -> &'static str {
+    match error {
+        TransferError::InvalidMetadata | TransferError::InvalidChunk => "rejected_invalid",
+        TransferError::Capacity => "rejected_capacity",
+        TransferError::Conflict => "rejected_conflict",
+        TransferError::Unknown => "rejected_unknown_transfer",
+        TransferError::Unauthorized => "rejected_forbidden",
+        TransferError::WindowFull => "rejected_window_full",
+    }
+}
+
+fn send_transfer_status(outbound: &mpsc::Sender<String>, transfer_id: Uuid, status: &'static str) {
+    let _ = outbound.try_send(
+        ServerEvent::FileTransferStatus {
+            transfer_id,
+            status,
+        }
+        .json(),
+    );
+}
+
+fn send_transfer_error(outbound: &mpsc::Sender<String>, transfer_id: Uuid, code: &'static str) {
+    let _ = outbound.try_send(
+        ServerEvent::FileTransferError {
+            transfer_id,
+            code: code.to_owned(),
+            message: transfer_status_message(code).to_owned(),
+        }
+        .json(),
+    );
+}
+
+fn transfer_status_message(code: &str) -> &'static str {
+    match code {
+        "rejected_capacity" => "Too many active file transfers",
+        "rejected_conflict" => "Transfer ID conflicts with existing metadata",
+        "rejected_unknown_transfer" => "Unknown or expired file transfer",
+        "rejected_forbidden" => "File transfer action is not authorized",
+        "rejected_not_accepted" => "The recipient has not accepted this transfer",
+        "rejected_backpressure" => "Recipient outbound channel is full",
+        "rejected_window_full" => "Four file chunks are already in flight",
+        "rejected_incomplete" => "Not all file chunks have been acknowledged",
+        "rejected_chunks_in_flight" => "File chunks are still awaiting acknowledgment",
+        "recipient_offline" => "Recipient is not connected",
+        "rejected_invalid" => "Invalid file transfer data",
+        _ => "File transfer failed",
+    }
 }
 
 fn is_within_message_delete_window(client_created_at: u64, now: u64) -> bool {

@@ -24,6 +24,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
@@ -92,6 +93,49 @@ sealed interface RealtimeInboundEvent {
         val recipientIdentityId: String,
         val recipientDeviceId: String
     ) : RealtimeInboundEvent
+
+    data class FileTransferOffer(
+        val transferId: String,
+        val conversationId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val fileName: String,
+        val mimeType: String,
+        val fileSize: Long,
+        val totalChunks: Int,
+        val chunkSize: Int,
+        val fileSha256: String,
+        val resume: Boolean
+    ) : RealtimeInboundEvent
+    data class FileTransferStatus(val transferId: String, val status: String) : RealtimeInboundEvent
+    data class FileTransferAccept(
+        val transferId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val receivedChunks: List<Int>
+    ) : RealtimeInboundEvent
+    data class FileChunkAck(
+        val transferId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val chunkIndex: Int,
+        val chunkSha256: String
+    ) : RealtimeInboundEvent
+    data class FileTransferComplete(
+        val transferId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val fileSha256: String
+    ) : RealtimeInboundEvent
+    data class FileTransferCancelled(val transferId: String) : RealtimeInboundEvent
+    data class FileTransferError(
+        val transferId: String,
+        val code: String,
+        val message: String
+    ) : RealtimeInboundEvent
+    data class BinaryFrame(val bytes: ByteArray) : RealtimeInboundEvent
 
     data class ProfileAvatarPolicyUpdate(
         val ownerIdentityId: String,
@@ -314,6 +358,12 @@ class RealtimePresenceClient {
         clientCreatedAt,
         senderSequence
     )
+
+    fun sendFileTransferControl(event: JSONObject): Boolean =
+        socket?.send(event.toString()) ?: false
+
+    fun sendFileTransferFrame(frame: ByteArray): Boolean =
+        socket?.send(frame.toByteString()) ?: false
 
     suspend fun sendAndAwaitAcknowledgment(
         messageId: String,
@@ -566,6 +616,10 @@ class RealtimePresenceClient {
                 event?.let(onInboundEvent)
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                onInboundEvent(RealtimeInboundEvent.BinaryFrame(bytes.toByteArray()))
+            }
+
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 val diagnostic = closeDiagnostic(serverUrl, url, code, reason)
                 mutableStatus.value = RealtimePresenceStatus(
@@ -665,6 +719,54 @@ class RealtimePresenceClient {
             "recipient_online" -> RealtimeInboundEvent.RecipientOnline(
                 event.getString("recipient_identity_id"),
                 event.getString("recipient_device_id")
+            )
+            "file_transfer_offer", "file_transfer_resume" -> RealtimeInboundEvent.FileTransferOffer(
+                transferId = event.getString("transfer_id"),
+                conversationId = event.getString("conversation_id"),
+                senderIdentityId = event.getString("sender_identity_id"),
+                senderDeviceId = event.getString("sender_device_id"),
+                recipientIdentityId = event.getString("recipient_identity_id"),
+                recipientDeviceId = event.getString("recipient_device_id"),
+                fileName = event.getString("file_name"),
+                mimeType = event.getString("mime_type"),
+                fileSize = event.getLong("file_size"),
+                totalChunks = event.getInt("total_chunks"),
+                chunkSize = event.getInt("chunk_size"),
+                fileSha256 = event.getString("file_sha256"),
+                resume = event.getString("type") == "file_transfer_resume"
+            )
+            "file_transfer_status" -> RealtimeInboundEvent.FileTransferStatus(
+                event.getString("transfer_id"),
+                event.getString("status")
+            )
+            "file_transfer_accept" -> RealtimeInboundEvent.FileTransferAccept(
+                event.getString("transfer_id"),
+                event.getString("recipient_identity_id"),
+                event.getString("recipient_device_id"),
+                event.getJSONArray("received_chunks").let { chunks ->
+                    (0 until chunks.length()).map(chunks::getInt)
+                }
+            )
+            "file_chunk_ack" -> RealtimeInboundEvent.FileChunkAck(
+                event.getString("transfer_id"),
+                event.getString("recipient_identity_id"),
+                event.getString("recipient_device_id"),
+                event.getInt("chunk_index"),
+                event.getString("chunk_sha256")
+            )
+            "file_transfer_complete" -> RealtimeInboundEvent.FileTransferComplete(
+                event.getString("transfer_id"),
+                event.getString("recipient_identity_id"),
+                event.getString("recipient_device_id"),
+                event.getString("file_sha256")
+            )
+            "file_transfer_cancel" -> RealtimeInboundEvent.FileTransferCancelled(
+                event.getString("transfer_id")
+            )
+            "file_transfer_error" -> RealtimeInboundEvent.FileTransferError(
+                event.getString("transfer_id"),
+                event.getString("code"),
+                event.getString("message")
             )
             "profile_avatar_policy_update" -> RealtimeInboundEvent.ProfileAvatarPolicyUpdate(
                 event.getString("owner_identity_id"),

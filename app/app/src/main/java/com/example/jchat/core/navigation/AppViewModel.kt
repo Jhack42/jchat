@@ -1,10 +1,15 @@
 package com.example.jchat.core.navigation
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
 import com.example.jchat.data.local.LocalConversation
+import com.example.jchat.data.local.LocalFileTransfer
+import com.example.jchat.data.local.VideoCompressionMode
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.StoredImageAttachment
 import com.example.jchat.data.local.ChatMessagePayload
@@ -26,14 +31,17 @@ import com.example.jchat.data.auth.RealtimeMessagePolicy
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
+import com.example.jchat.data.realtime.FileTransferProtocol
 import com.example.jchat.data.realtime.ProfileAvatarManifest
 import com.example.jchat.data.realtime.ProfileAvatarPolicy
 import com.example.jchat.data.realtime.ProfileAvatarProtocol
 import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.media.PrivateMediaFileManager
+import com.example.jchat.data.media.FileTransferFiles
 import com.example.jchat.data.media.GifImageProcessor
 import com.example.jchat.data.media.StickerImageProcessor
+import com.example.jchat.data.media.VideoCompressionProcessor
 import com.example.jchat.data.push.ChatNotificationPublisher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,11 +52,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.IOException
 
 data class MessageDeletionDiagnostic(
@@ -70,6 +81,7 @@ class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
     private var localProfilePhotoStore: LocalProfilePhotoStore? = null
     private var mediaFileManager: PrivateMediaFileManager? = null
+    private var fileTransferFiles: FileTransferFiles? = null
     private var activeAccountId: String? = null
     private val _darkTheme = MutableStateFlow<Boolean?>(true)
     val darkTheme: StateFlow<Boolean?> = _darkTheme.asStateFlow()
@@ -79,6 +91,15 @@ class AppViewModel : ViewModel() {
     val conversations: StateFlow<List<LocalConversation>> = _conversations.asStateFlow()
     private val _messages = MutableStateFlow<List<LocalMessage>>(emptyList())
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
+    private val _fileTransfers = MutableStateFlow<List<LocalFileTransfer>>(emptyList())
+    val fileTransfers: StateFlow<List<LocalFileTransfer>> = _fileTransfers.asStateFlow()
+    private val _fileTransferProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val fileTransferProgress: StateFlow<Map<String, Int>> = _fileTransferProgress.asStateFlow()
+    private val onlineRecipients = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
+    private val acknowledgedFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
+    private val nextFileChunkIndex = ConcurrentHashMap<String, Int>()
+    private val fileTransferSendMutex = Mutex()
     private val _messageSendError = MutableStateFlow<String?>(null)
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _messageDeletionError = MutableStateFlow<String?>(null)
@@ -123,13 +144,21 @@ class AppViewModel : ViewModel() {
         store: SqlCipherChatStore,
         accountId: String?,
         profilePhotoStore: LocalProfilePhotoStore,
-        mediaFiles: PrivateMediaFileManager
+        mediaFiles: PrivateMediaFileManager,
+        context: Context
     ) {
         localProfilePhotoStore = profilePhotoStore
         mediaFileManager = mediaFiles
+        fileTransferFiles = FileTransferFiles(context.applicationContext.filesDir)
         if (chatStore === store && activeAccountId == accountId) return
         if (activeAccountId != accountId) {
             _messages.value = emptyList()
+            _fileTransfers.value = emptyList()
+            _fileTransferProgress.value = emptyMap()
+            onlineRecipients.clear()
+            inFlightFileChunks.clear()
+            acknowledgedFileChunks.clear()
+            nextFileChunkIndex.clear()
             _messageDeletionDiagnostics.value = emptyList()
             pendingMessageDeletions.clear()
             earlyMessageDeletionConfirmations.clear()
@@ -147,6 +176,12 @@ class AppViewModel : ViewModel() {
         if (activeAccountId == accountId) return
         activeAccountId = accountId
         _messages.value = emptyList()
+        _fileTransfers.value = emptyList()
+        _fileTransferProgress.value = emptyMap()
+        onlineRecipients.clear()
+        inFlightFileChunks.clear()
+        acknowledgedFileChunks.clear()
+        nextFileChunkIndex.clear()
         _localStickers.value = emptyList()
         _localGifs.value = emptyList()
         activeStickerConversationId = null
@@ -277,6 +312,584 @@ class AppViewModel : ViewModel() {
         withContext(Dispatchers.IO) {
             chatStore?.imageAttachment(messageId)
         }
+
+    fun loadFileTransfers(conversationId: String) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val store = requireNotNull(chatStore)
+                val server = store.conversationServerOrigin(conversationId, accountId)
+                val all = store.fileTransfers(server, accountId)
+                val now = System.currentTimeMillis()
+                val cutoff = now - FILE_TRANSFER_RETENTION_MILLIS
+                val idleCutoff = now - FILE_TRANSFER_IDLE_TIMEOUT_MILLIS
+                all.filter {
+                    it.state in setOf("CANCELLED", "ERROR", "EXPIRED") && it.updatedAt < cutoff
+                }.forEach { expired ->
+                    runCatching { fileTransferFiles?.delete(expired) }
+                    store.deleteFileTransfer(expired)
+                }
+                all.filter {
+                    it.state !in setOf("COMPLETE", "CANCELLED", "ERROR", "EXPIRED") &&
+                        it.updatedAt < idleCutoff
+                }.forEach { stale ->
+                    fileTransferFiles?.cleanupExpiredTransfer(stale)
+                    store.clearFileTransferChunks(stale.transferId)
+                    store.saveFileTransfer(stale.copy(state = "EXPIRED", updatedAt = now))
+                }
+                val scopedTransfers = store.fileTransfers(server, accountId)
+                fileTransferFiles?.cleanupOrphans(
+                    server,
+                    accountId,
+                    scopedTransfers.map { it.privatePath }.toSet(),
+                    cutoff
+                )
+                val transfers = store.fileTransfers(server, accountId, conversationId)
+                if (activeAccountId == accountId) {
+                    _fileTransfers.value = transfers
+                    _fileTransferProgress.value = transfers.associate {
+                        it.transferId to store.fileTransferChunkCount(it.transferId)
+                    }
+                }
+            }.onFailure { Log.w(TAG, "No se pudieron cargar las transferencias.", it) }
+        }
+    }
+
+    fun sendFileTransfer(
+        context: Context,
+        conversationId: String,
+        uri: Uri,
+        compressVideo: Boolean = false
+    ) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _messageSendError.value = null
+            var copiedPath: String? = null
+            var copiedServer: String? = null
+            var transferFiles: FileTransferFiles? = null
+            try {
+                val store = requireNotNull(chatStore)
+                val conversation = store.conversations(accountId)
+                    .firstOrNull { it.id == conversationId }
+                    ?: error("No se encontró la conversación.")
+                val recipientIdentity = requireNotNull(conversation.peerIdentityId) {
+                    "Solo se admiten transferencias a chats directos configurados."
+                }
+                val recipientDevice = requireNotNull(conversation.peerDeviceId) {
+                    "No se encontró el dispositivo del destinatario."
+                }
+                val server = store.conversationServerOrigin(conversationId, accountId)
+                val transferId = UUID.randomUUID().toString()
+                val files = requireNotNull(fileTransferFiles)
+                transferFiles = files
+                val shouldCompress = compressVideo ||
+                    conversation.videoCompressionMode == VideoCompressionMode.COMPRESS
+                val prepared = if (shouldCompress && FileTransferFiles.isVideo(context.contentResolver, uri)) {
+                    val originalName = files.displayName(context.contentResolver, uri)
+                    val originalSize = requireNotNull(
+                        files.sourceSize(context.contentResolver, uri)
+                    ) { "No se pudo determinar el tamaño del video seleccionado." }
+                    require(originalSize in 1..FileTransferFiles.MAX_FILE_SIZE) {
+                        "El video supera el límite de 3 GiB o está vacío."
+                    }
+                    val output = files.createCompressionOutput(server, accountId, transferId)
+                    val compressed = VideoCompressionProcessor.compress(
+                        context.applicationContext,
+                        uri,
+                        output
+                    )
+                    try {
+                        require(compressed.length() < originalSize) {
+                            "El video comprimido no quedó más pequeño que el original."
+                        }
+                        val mp4Name = originalName.substringBeforeLast('.', originalName) + ".mp4"
+                        files.prepareOutgoingFile(
+                            compressed,
+                            server,
+                            accountId,
+                            transferId,
+                            mp4Name,
+                            "video/mp4"
+                        )
+                    } finally {
+                        files.deleteCompressionOutput(server, accountId, transferId)
+                    }
+                } else {
+                    files.prepareOutgoing(context.contentResolver, uri, server, accountId, transferId)
+                }
+                copiedPath = prepared.path
+                copiedServer = server
+                val chunks = ((prepared.size + FileTransferFiles.CHUNK_SIZE - 1) /
+                    FileTransferFiles.CHUNK_SIZE).toInt()
+                val now = System.currentTimeMillis()
+                val transfer = LocalFileTransfer(
+                    transferId = transferId,
+                    serverOrigin = server,
+                    localAccountId = accountId,
+                    conversationId = conversationId,
+                    remoteIdentityId = recipientIdentity,
+                    remoteDeviceId = recipientDevice,
+                    fileName = prepared.name,
+                    mimeType = prepared.mimeType,
+                    fileSize = prepared.size,
+                    totalChunks = chunks,
+                    chunkSize = FileTransferFiles.CHUNK_SIZE,
+                    fileSha256 = prepared.sha256,
+                    direction = "SEND",
+                    state = "PENDING",
+                    privatePath = prepared.path,
+                    createdAt = now,
+                    updatedAt = now
+                )
+                store.saveFileTransfer(transfer)
+                copiedPath = null
+                refreshFileTransfers(conversationId, server, accountId, store)
+                sendFileTransferStart(transfer, resume = false)
+            } catch (cancelled: CancellationException) {
+                val path = copiedPath
+                val origin = copiedServer
+                if (path != null && origin != null) {
+                    runCatching { transferFiles?.deleteSource(origin, accountId, path) }
+                }
+                throw cancelled
+            } catch (exception: Exception) {
+                val path = copiedPath
+                val origin = copiedServer
+                if (path != null && origin != null) {
+                    runCatching { transferFiles?.deleteSource(origin, accountId, path) }
+                }
+                _messageSendError.value = exception.message ?: "No se pudo preparar el archivo."
+                Log.w(TAG, "No se pudo iniciar la transferencia.", exception)
+            }
+        }
+    }
+
+    fun cancelFileTransfer(transfer: LocalFileTransfer) {
+        val event = JSONObject().put("type", "file_transfer_cancel")
+            .put("transfer_id", transfer.transferId)
+        realtimeClient?.sendFileTransferControl(event)
+        updateFileTransfer(transfer, "CANCELLED")
+    }
+
+    fun resumeFileTransfer(transfer: LocalFileTransfer) {
+        sendFileTransferStart(transfer, resume = transfer.state != "PENDING")
+    }
+
+    fun openReceivedFile(context: Context, transfer: LocalFileTransfer) {
+        try {
+            require(transfer.direction == "RECEIVE" && transfer.state == "COMPLETE")
+            val file = requireNotNull(fileTransferFiles).fileFor(transfer)
+            require(file.isFile) { "El archivo recibido ya no está disponible." }
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, transfer.mimeType)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            context.startActivity(Intent.createChooser(intent, transfer.fileName))
+        } catch (exception: Exception) {
+            _messageSendError.value = exception.message ?: "No se pudo abrir el archivo."
+        }
+    }
+
+    private fun sendFileTransferStart(transfer: LocalFileTransfer, resume: Boolean) {
+        val sent = realtimeClient?.sendFileTransferControl(
+            JSONObject()
+                .put("type", if (resume) "file_transfer_resume" else "file_transfer_start")
+                .put("transfer_id", transfer.transferId)
+                .put("conversation_id", transfer.conversationId)
+                .put("recipient_identity_id", transfer.remoteIdentityId)
+                .put("recipient_device_id", transfer.remoteDeviceId)
+                .put("file_name", transfer.fileName)
+                .put("mime_type", transfer.mimeType)
+                .put("file_size", transfer.fileSize)
+                .put("total_chunks", transfer.totalChunks)
+                .put("chunk_size", transfer.chunkSize)
+                .put("file_sha256", transfer.fileSha256)
+        ) ?: false
+        if (sent) updateFileTransfer(transfer, "OFFERED")
+    }
+
+    private fun updateFileTransfer(transfer: LocalFileTransfer, state: String) {
+        val updated = transfer.copy(state = state, updatedAt = System.currentTimeMillis())
+        requireNotNull(chatStore).saveFileTransfer(updated)
+        _fileTransfers.update { current ->
+            current.map { if (it.transferId == transfer.transferId) updated else it }
+        }
+        if (state in setOf("COMPLETE", "CANCELLED", "ERROR", "EXPIRED")) {
+            inFlightFileChunks.remove(transfer.transferId)
+            acknowledgedFileChunks.remove(transfer.transferId)
+            nextFileChunkIndex.remove(transfer.transferId)
+        }
+    }
+
+    private fun refreshFileTransfers(
+        conversationId: String,
+        server: String,
+        accountId: String,
+        store: SqlCipherChatStore
+    ) {
+        val transfers = store.fileTransfers(server, accountId, conversationId)
+        _fileTransfers.value = transfers
+        _fileTransferProgress.value = transfers.associate {
+            it.transferId to store.fileTransferChunkCount(it.transferId)
+        }
+    }
+
+    private fun localFileTransfer(
+        transferId: String,
+        serverOrigin: String,
+        accountId: String
+    ): LocalFileTransfer? = chatStore?.fileTransfer(transferId, serverOrigin, accountId)
+
+    private suspend fun handleFileTransferEvent(
+        store: SqlCipherChatStore,
+        accountId: String,
+        event: RealtimeInboundEvent
+    ) {
+        when (event) {
+            is RealtimeInboundEvent.RecipientOnline -> {
+                onlineRecipients += "${event.recipientIdentityId}:${event.recipientDeviceId}"
+                val transfers = store.fileTransfers(
+                    realtimeServerUrl ?: return,
+                    accountId
+                ).filter {
+                    it.direction == "SEND" &&
+                        it.remoteIdentityId == event.recipientIdentityId &&
+                        it.remoteDeviceId == event.recipientDeviceId &&
+                        it.state in setOf("PENDING", "OFFERED", "SENDING", "WAITING_COMPLETION")
+                }
+                transfers.forEach { transfer ->
+                    sendFileTransferStart(transfer, resume = transfer.state != "PENDING")
+                }
+            }
+            is RealtimeInboundEvent.FileTransferOffer -> try {
+                receiveFileOffer(store, accountId, event)
+            } catch (exception: Exception) {
+                sendFileTransferError(
+                    event.transferId,
+                    "invalid_offer",
+                    exception.message ?: "La oferta de transferencia no es válida."
+                )
+            }
+            is RealtimeInboundEvent.FileTransferAccept -> {
+                val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
+                if (transfer.direction != "SEND" ||
+                    transfer.remoteIdentityId != event.recipientIdentityId ||
+                    transfer.remoteDeviceId != event.recipientDeviceId
+                ) return
+                val durable = event.receivedChunks.distinct()
+                require(durable.all { it in 0 until transfer.totalChunks })
+                store.replaceFileTransferChunks(transfer.transferId, durable)
+                acknowledgedFileChunks[transfer.transferId] =
+                    ConcurrentHashMap.newKeySet<Int>().also { it.addAll(durable) }
+                nextFileChunkIndex[transfer.transferId] = 0
+                inFlightFileChunks[transfer.transferId] = ConcurrentHashMap.newKeySet()
+                updateFileTransfer(transfer, "SENDING")
+                sendMoreFileChunks(store, transfer)
+            }
+            is RealtimeInboundEvent.FileChunkAck -> {
+                val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
+                if (transfer.direction != "SEND" ||
+                    event.recipientIdentityId != transfer.remoteIdentityId ||
+                    event.recipientDeviceId != transfer.remoteDeviceId ||
+                    event.chunkIndex !in 0 until transfer.totalChunks
+                ) return
+                val chunk = requireNotNull(fileTransferFiles).readChunk(transfer, event.chunkIndex)
+                val hash = chunk.sha256Hex()
+                if (hash != event.chunkSha256) {
+                    sendFileTransferError(transfer.transferId, "chunk_hash_mismatch", "El hash ACK no coincide.")
+                    return
+                }
+                store.saveFileTransferChunk(transfer.transferId, event.chunkIndex, hash)
+                val acknowledged = acknowledgedFileChunks.getOrPut(transfer.transferId) {
+                    ConcurrentHashMap.newKeySet()
+                }
+                acknowledged.add(event.chunkIndex)
+                inFlightFileChunks[transfer.transferId]?.remove(event.chunkIndex)
+                _fileTransferProgress.update { it + (transfer.transferId to acknowledged.size) }
+                sendMoreFileChunks(store, transfer)
+            }
+            is RealtimeInboundEvent.FileTransferComplete -> {
+                val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
+                val identitiesMatch = if (transfer.direction == "SEND") {
+                    event.recipientIdentityId == transfer.remoteIdentityId &&
+                        event.recipientDeviceId == transfer.remoteDeviceId
+                } else {
+                    event.recipientIdentityId == localIdentityId &&
+                        event.recipientDeviceId == localDeviceId
+                }
+                if (!identitiesMatch) return
+                if (event.fileSha256 != transfer.fileSha256) {
+                    sendFileTransferError(transfer.transferId, "file_hash_mismatch", "El hash del archivo no coincide.")
+                    updateFileTransfer(transfer, "ERROR")
+                } else if (transfer.direction == "RECEIVE") {
+                    if (
+                        store.fileTransferChunkCount(transfer.transferId) != transfer.totalChunks ||
+                        fileTransferFiles?.verify(transfer) != true
+                    ) {
+                        sendFileTransferError(
+                            transfer.transferId,
+                            "file_hash_mismatch",
+                            "El archivo recibido no pasó la verificación SHA-256."
+                        )
+                        updateFileTransfer(transfer, "ERROR")
+                        return
+                    }
+                    updateFileTransfer(transfer, "COMPLETE")
+                } else {
+                    updateFileTransfer(transfer, "COMPLETE")
+                }
+                refreshFileTransfers(transfer.conversationId, transfer.serverOrigin, accountId, store)
+            }
+            is RealtimeInboundEvent.FileTransferStatus -> {
+                findCurrentTransfer(store, accountId, event.transferId)?.let { transfer ->
+                    if (event.status == "recipient_offline") {
+                        inFlightFileChunks.remove(transfer.transferId)
+                        nextFileChunkIndex.remove(transfer.transferId)
+                    }
+                    updateFileTransfer(
+                        transfer,
+                        when (event.status) {
+                            "recipient_offline" -> "PENDING"
+                            "expired" -> "EXPIRED"
+                            else -> event.status.uppercase()
+                        }
+                    )
+                }
+            }
+            is RealtimeInboundEvent.FileTransferCancelled -> {
+                findCurrentTransfer(store, accountId, event.transferId)?.let {
+                    updateFileTransfer(it, "CANCELLED")
+                }
+            }
+            is RealtimeInboundEvent.FileTransferError -> {
+                findCurrentTransfer(store, accountId, event.transferId)?.let {
+                    updateFileTransfer(it, "ERROR")
+                }
+                _messageSendError.value = event.message
+            }
+            is RealtimeInboundEvent.BinaryFrame -> receiveFileChunk(store, accountId, event.bytes)
+            else -> Unit
+        }
+    }
+
+    private fun findCurrentTransfer(
+        store: SqlCipherChatStore,
+        accountId: String,
+        transferId: String
+    ): LocalFileTransfer? {
+        val server = realtimeServerUrl ?: return null
+        return store.fileTransfers(server, accountId).firstOrNull { it.transferId == transferId }
+    }
+
+    private fun receiveFileOffer(
+        store: SqlCipherChatStore,
+        accountId: String,
+        event: RealtimeInboundEvent.FileTransferOffer
+    ) {
+        val server = realtimeServerUrl ?: return
+        require(event.recipientIdentityId == localIdentityId)
+        require(event.recipientDeviceId == localDeviceId)
+        require(event.fileSize in 1..FileTransferFiles.MAX_FILE_SIZE)
+        require(event.chunkSize in 1..FileTransferProtocol.MAX_CHUNK_SIZE)
+        require(event.fileSha256.matches(Regex("[0-9a-f]{64}")))
+        require(event.totalChunks.toLong() ==
+            ((event.fileSize + event.chunkSize - 1) / event.chunkSize))
+        val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
+            ?: error("No hay una conversación local con el emisor.")
+        require(conversation.id == event.conversationId)
+        require(conversation.peerDeviceId == event.senderDeviceId)
+        var transfer = store.fileTransfer(event.transferId, server, accountId)
+        if (transfer == null) {
+            val files = requireNotNull(fileTransferFiles)
+            val path = files.createReceiverFile(server, accountId, event.transferId, event.fileSize)
+            val now = System.currentTimeMillis()
+            transfer = LocalFileTransfer(
+                transferId = event.transferId,
+                serverOrigin = server,
+                localAccountId = accountId,
+                conversationId = event.conversationId,
+                remoteIdentityId = event.senderIdentityId,
+                remoteDeviceId = event.senderDeviceId,
+                fileName = event.fileName.take(240),
+                mimeType = event.mimeType.take(200),
+                fileSize = event.fileSize,
+                totalChunks = event.totalChunks,
+                chunkSize = event.chunkSize,
+                fileSha256 = event.fileSha256,
+                direction = "RECEIVE",
+                state = "RECEIVING",
+                privatePath = path,
+                createdAt = now,
+                updatedAt = now
+            )
+        } else {
+            require(
+                transfer.direction == "RECEIVE" &&
+                    transfer.fileSize == event.fileSize &&
+                    transfer.fileSha256 == event.fileSha256 &&
+                    transfer.conversationId == event.conversationId
+            ) { "Los metadatos de reanudación no coinciden." }
+            if (
+                transfer.state != "COMPLETE" &&
+                !requireNotNull(fileTransferFiles).fileFor(transfer).isFile
+            ) {
+                val files = requireNotNull(fileTransferFiles)
+                val path = files.createReceiverFile(server, accountId, event.transferId, event.fileSize)
+                store.clearFileTransferChunks(transfer.transferId)
+                transfer = transfer.copy(
+                    privatePath = path,
+                    state = "RECEIVING",
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+        }
+        val currentTransfer = requireNotNull(transfer)
+        store.saveFileTransfer(currentTransfer)
+        val accepted = JSONObject().put("type", "file_transfer_accept")
+            .put("transfer_id", currentTransfer.transferId)
+            .put("sender_identity_id", event.senderIdentityId)
+            .put("received_chunks", JSONArray(store.fileTransferChunks(currentTransfer.transferId)))
+        check(realtimeClient?.sendFileTransferControl(accepted) == true) {
+            "No se pudo aceptar la transferencia."
+        }
+        val durableChunks = store.fileTransferChunks(currentTransfer.transferId)
+        if (durableChunks.size == currentTransfer.totalChunks) {
+            if (requireNotNull(fileTransferFiles).verify(currentTransfer)) {
+                updateFileTransfer(currentTransfer, "COMPLETE")
+                realtimeClient?.sendFileTransferControl(
+                    JSONObject().put("type", "file_transfer_complete")
+                        .put("transfer_id", currentTransfer.transferId)
+                        .put("file_sha256", currentTransfer.fileSha256)
+                )
+            } else {
+                updateFileTransfer(currentTransfer, "ERROR")
+                sendFileTransferError(
+                    currentTransfer.transferId,
+                    "file_hash_mismatch",
+                    "El archivo guardado no coincide con su SHA-256."
+                )
+            }
+        }
+        refreshFileTransfers(currentTransfer.conversationId, server, accountId, store)
+    }
+
+    private fun receiveFileChunk(store: SqlCipherChatStore, accountId: String, frame: ByteArray) {
+        try {
+            val chunk = FileTransferProtocol.decodeChunk(frame)
+            val transfer = findCurrentTransfer(store, accountId, chunk.transferId) ?: return
+            require(transfer.direction == "RECEIVE")
+            require(chunk.chunkIndex in 0 until transfer.totalChunks)
+            val savedHash = store.fileTransferChunkHash(transfer.transferId, chunk.chunkIndex)
+            require(savedHash == null || savedHash == chunk.sha256) { "El bloque duplicado no coincide." }
+            if (savedHash == null) {
+                requireNotNull(fileTransferFiles).writeChunk(transfer, chunk.chunkIndex, chunk.payload)
+                store.saveFileTransferChunk(transfer.transferId, chunk.chunkIndex, chunk.sha256)
+            }
+            val ack = JSONObject().put("type", "file_chunk_ack")
+                .put("transfer_id", transfer.transferId)
+                .put("chunk_index", chunk.chunkIndex)
+                .put("chunk_sha256", chunk.sha256)
+            check(realtimeClient?.sendFileTransferControl(ack) == true)
+            val receivedCount = store.fileTransferChunkCount(transfer.transferId)
+            _fileTransferProgress.update { it + (transfer.transferId to receivedCount) }
+            if (receivedCount == transfer.totalChunks) {
+                requireNotNull(fileTransferFiles).verify(transfer).also {
+                    require(it) { "La verificación SHA-256 del archivo falló." }
+                }
+                updateFileTransfer(transfer, "COMPLETE")
+                realtimeClient?.sendFileTransferControl(
+                    JSONObject().put("type", "file_transfer_complete")
+                        .put("transfer_id", transfer.transferId)
+                        .put("file_sha256", transfer.fileSha256)
+                )
+                refreshFileTransfers(transfer.conversationId, transfer.serverOrigin, accountId, store)
+            }
+        } catch (exception: Exception) {
+            Log.w(TAG, "Se rechazó un bloque de archivo.", exception)
+            FileTransferProtocol.transferIdOrNull(frame)?.let { transferId ->
+                sendFileTransferError(transferId, "invalid_chunk", exception.message ?: "Bloque no válido.")
+                findCurrentTransfer(store, accountId, transferId)?.let {
+                    if (it.direction == "RECEIVE") updateFileTransfer(it, "ERROR")
+                }
+            }
+        }
+    }
+
+    private suspend fun sendMoreFileChunks(store: SqlCipherChatStore, transfer: LocalFileTransfer) {
+        fileTransferSendMutex.withLock {
+            val acked = acknowledgedFileChunks.getOrPut(transfer.transferId) {
+                ConcurrentHashMap.newKeySet<Int>().also {
+                    it.addAll(store.fileTransferChunks(transfer.transferId))
+                }
+            }
+
+            val inFlight = inFlightFileChunks.getOrPut(transfer.transferId) { ConcurrentHashMap.newKeySet() }
+            var nextIndex = nextFileChunkIndex[transfer.transferId] ?: 0
+            while (
+                nextIndex < transfer.totalChunks &&
+                inFlight.size < FileTransferFiles.MAX_IN_FLIGHT
+            ) {
+                if (nextIndex in acked || nextIndex in inFlight) {
+                    nextIndex++
+                    continue
+                }
+                val index = nextIndex
+                val data = requireNotNull(fileTransferFiles).readChunk(transfer, index)
+                val frame = FileTransferProtocol.encodeChunk(transfer.transferId, index, data)
+                inFlight += index
+                if (realtimeClient?.sendFileTransferFrame(frame) == true) {
+                    nextIndex++
+                } else {
+                    inFlight -= index
+                    updateFileTransfer(transfer, "PENDING")
+                    break
+                }
+            }
+            nextFileChunkIndex[transfer.transferId] = nextIndex
+            _fileTransferProgress.update {
+                it + (transfer.transferId to acked.size)
+            }
+            if (acked.size == transfer.totalChunks && inFlight.isEmpty()) {
+                updateFileTransfer(transfer, "WAITING_COMPLETION")
+            }
+        }
+    }
+
+    private fun resumePendingFileTransfers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val store = requireNotNull(chatStore)
+                val accountId = activeAccountId ?: return@launch
+                val server = realtimeServerUrl ?: return@launch
+                store.fileTransfers(server, accountId)
+                    .filter {
+                        it.direction == "SEND" &&
+                            it.state in setOf("PENDING", "OFFERED", "SENDING", "WAITING_COMPLETION")
+                    }
+                    .forEach { transfer ->
+                        sendFileTransferStart(transfer, resume = transfer.state != "PENDING")
+                    }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudieron reanudar las transferencias pendientes.", exception)
+            }
+        }
+    }
+
+    private fun sendFileTransferError(transferId: String, code: String, message: String) {
+        realtimeClient?.sendFileTransferControl(
+            JSONObject().put("type", "file_transfer_error")
+                .put("transfer_id", transferId).put("code", code).put("message", message)
+        )
+    }
+
+    private fun ByteArray.sha256Hex(): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(this)
+            .joinToString("") { "%02x".format(it) }
 
     suspend fun loadImageStorageItems(conversationId: String): List<StoredImageAttachment> {
         val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
@@ -1465,7 +2078,12 @@ class AppViewModel : ViewModel() {
     }
 
     fun onRealtimeConnected() {
+        inFlightFileChunks.clear()
+        acknowledgedFileChunks.clear()
+        nextFileChunkIndex.clear()
+        onlineRecipients.clear()
         flushPendingMessages()
+        resumePendingFileTransfers()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureLocalRealtimeIdentity()
@@ -1566,6 +2184,19 @@ class AppViewModel : ViewModel() {
             try {
                 val store = requireNotNull(chatStore)
                 val accountId = activeAccountId ?: return@launch
+                if (
+                    event is RealtimeInboundEvent.RecipientOnline ||
+                    event is RealtimeInboundEvent.FileTransferOffer ||
+                    event is RealtimeInboundEvent.FileTransferAccept ||
+                    event is RealtimeInboundEvent.FileChunkAck ||
+                    event is RealtimeInboundEvent.FileTransferComplete ||
+                    event is RealtimeInboundEvent.FileTransferStatus ||
+                    event is RealtimeInboundEvent.FileTransferCancelled ||
+                    event is RealtimeInboundEvent.FileTransferError ||
+                    event is RealtimeInboundEvent.BinaryFrame
+                ) {
+                    handleFileTransferEvent(store, accountId, event)
+                }
                 when (event) {
                     is RealtimeInboundEvent.Error -> {
                         if (event.code.contains("message_deletion")) {
@@ -1896,6 +2527,7 @@ class AppViewModel : ViewModel() {
                             imageBytes = event.imageBytes
                         )
                     }
+                    else -> Unit
                 }
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
@@ -2824,5 +3456,7 @@ class AppViewModel : ViewModel() {
         const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"
+        const val FILE_TRANSFER_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1_000
+        const val FILE_TRANSFER_IDLE_TIMEOUT_MILLIS = 24L * 60 * 60 * 1_000
     }
 }

@@ -150,7 +150,8 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             localChatStore,
             activeAccountId,
             localProfilePhotoStore,
-            mediaFileManager
+            mediaFileManager,
+            context
         )
     }
 
