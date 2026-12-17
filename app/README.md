@@ -62,7 +62,15 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   conversación puede preferir el original, comprimir videos antes de enviar o
   preguntar al adjuntar. La compresión usa Media3 Transformer y genera MP4
   H.264/AAC de hasta 720p; solo se envía si el resultado es menor que el original.
-- Galería por conversación con filtros de fotos, videos, documentos y enlaces.
+- Audio MP3 mediante el mismo motor fragmentado, con selección SAF, validación
+  de pista `audio/mpeg`, metadatos y SHA-256 en streaming. Cada conversación
+  permite enviar el original, empaquetarlo en ZIP sin recodificarlo o preguntar
+  cada vez; ZIP no reduce sustancialmente un MP3. Media3 ExoPlayer ofrece
+  reproducción local, controles multimedia y exportación. Los archivos se guardan
+  en almacenamiento privado por servidor, cuenta y conversación; SQLCipher guarda
+  metadatos, rutas y progreso, no los bytes del audio. La galería permite revisar
+  audios enviados y recibidos y eliminar copias solo de este dispositivo.
+- Galería por conversación con filtros de fotos, videos, audio, documentos y enlaces.
   Al adjuntar, permite seleccionar hasta diez fotos y videos, revisar la selección
   y escribir un comentario antes del envío. Los adjuntos se envían individualmente
   y el comentario como mensaje de texto junto a ellos. Los archivos multimedia y
@@ -232,6 +240,9 @@ temporales para retransmitirlos; no guarda archivos ni fragmentos. Si se reinici
 Rust, los dispositivos vuelven a negociar la transferencia. La compresión de
 video es una etapa independiente y no altera el archivo original. El transporte
 no ofrece E2EE; usa TLS/WSS y el gateway puede leer los bytes.
+Los MP3 y sus ZIP usan exactamente este protocolo y el mismo límite de 3 GiB; no
+hay endpoints de subida ni almacenamiento de archivos en Quarkus, PostgreSQL o
+Realtime. En particular, el MP3 no se protege mediante E2EE.
 Los stickers animados, favoritos y administración avanzada de paquetes aún no
 están implementados. La sección de enlaces se deriva del texto local:
 

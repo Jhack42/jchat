@@ -23,7 +23,9 @@ class FileTransferFiles(private val filesDir: File) {
         transferId: String,
         maxBytes: Long = MAX_FILE_SIZE,
         displayNameOverride: String? = null,
-        mimeTypeOverride: String? = null
+        mimeTypeOverride: String? = null,
+        conversationId: String? = null,
+        pathSuffix: String = "source"
     ): PreparedFile {
         requireUuid(transferId)
         val name = displayNameOverride?.let(::safeDisplayName)
@@ -34,7 +36,10 @@ class FileTransferFiles(private val filesDir: File) {
         val input = resolver.openInputStream(uri)
             ?: error("No se pudo abrir el archivo seleccionado.")
         return input.use {
-            copyOutgoing(it, serverOrigin, accountId, transferId, name, mime, maxBytes)
+            copyOutgoing(
+                it, serverOrigin, accountId, transferId, name, mime, maxBytes,
+                conversationId, pathSuffix
+            )
         }
     }
 
@@ -45,7 +50,9 @@ class FileTransferFiles(private val filesDir: File) {
         transferId: String,
         displayName: String,
         mimeType: String,
-        maxBytes: Long = MAX_FILE_SIZE
+        maxBytes: Long = MAX_FILE_SIZE,
+        conversationId: String? = null,
+        pathSuffix: String = "source"
     ): PreparedFile {
         require(source.isFile) { "El video comprimido ya no está disponible." }
         return FileInputStream(source).use {
@@ -56,7 +63,9 @@ class FileTransferFiles(private val filesDir: File) {
                 transferId,
                 safeDisplayName(displayName),
                 mimeType,
-                maxBytes
+                maxBytes,
+                conversationId,
+                pathSuffix
             )
         }
     }
@@ -84,10 +93,11 @@ class FileTransferFiles(private val filesDir: File) {
     fun createCompressionOutput(
         serverOrigin: String,
         accountId: String,
-        transferId: String
+        transferId: String,
+        conversationId: String? = null
     ): File {
         requireUuid(transferId)
-        val output = resolve(serverOrigin, accountId, "$transferId.compressed")
+        val output = resolve(serverOrigin, accountId, "$transferId.compressed", conversationId)
         val parent = output.parentFile
             ?: error("No se pudo resolver el directorio del video comprimido.")
         check(parent.exists() || parent.mkdirs()) {
@@ -96,9 +106,37 @@ class FileTransferFiles(private val filesDir: File) {
         return output
     }
 
-    fun deleteCompressionOutput(serverOrigin: String, accountId: String, transferId: String) {
+    fun createAudioOutput(
+        serverOrigin: String,
+        accountId: String,
+        transferId: String,
+        conversationId: String
+    ): File {
         requireUuid(transferId)
-        resolve(serverOrigin, accountId, "$transferId.compressed").delete()
+        val output = resolve(serverOrigin, accountId, "$transferId.audio", conversationId)
+        val parent = output.parentFile ?: error("No se pudo resolver el directorio del audio.")
+        check(parent.exists() || parent.mkdirs()) { "No se pudo crear el directorio del audio." }
+        if (output.exists()) {
+            check(output.delete()) { "No se pudo limpiar una extracción de audio anterior." }
+        }
+        return output
+    }
+
+    fun fileForPath(
+        serverOrigin: String,
+        accountId: String,
+        relativePath: String,
+        conversationId: String
+    ): File = resolve(serverOrigin, accountId, relativePath, conversationId)
+
+    fun deleteCompressionOutput(
+        serverOrigin: String,
+        accountId: String,
+        transferId: String,
+        conversationId: String? = null
+    ) {
+        requireUuid(transferId)
+        resolve(serverOrigin, accountId, "$transferId.compressed", conversationId).delete()
     }
 
     private fun copyOutgoing(
@@ -108,11 +146,14 @@ class FileTransferFiles(private val filesDir: File) {
         transferId: String,
         name: String,
         mimeType: String,
-        maxBytes: Long
+        maxBytes: Long,
+        conversationId: String?,
+        pathSuffix: String
     ): PreparedFile {
         requireUuid(transferId)
-        val target = resolve(serverOrigin, accountId, "$transferId.source")
-        val temporary = resolve(serverOrigin, accountId, "$transferId.source.tmp")
+        require(pathSuffix in setOf("source", "audio"))
+        val target = resolve(serverOrigin, accountId, "$transferId.$pathSuffix", conversationId)
+        val temporary = resolve(serverOrigin, accountId, "$transferId.$pathSuffix.tmp", conversationId)
         target.parentFile?.let { check(it.exists() || it.mkdirs()) }
         val digest = MessageDigest.getInstance("SHA-256")
         var size = 0L
@@ -143,18 +184,19 @@ class FileTransferFiles(private val filesDir: File) {
             temporary.delete()
             error("No se pudo completar la copia privada del archivo.")
         }
-        return PreparedFile(name, mimeType, size, digest.digest().hex(), target.name)
+        return PreparedFile(name, mimeType, size, digest.digest().hex(), relativePath(target, serverOrigin, accountId, conversationId))
     }
 
     fun createReceiverFile(
         serverOrigin: String,
         accountId: String,
         transferId: String,
-        fileSize: Long
+        fileSize: Long,
+        conversationId: String? = null
     ): String {
         requireUuid(transferId)
         require(fileSize in 1..MAX_FILE_SIZE)
-        val target = resolve(serverOrigin, accountId, "$transferId.part")
+        val target = resolve(serverOrigin, accountId, "$transferId.part", conversationId)
         target.parentFile?.let { check(it.exists() || it.mkdirs()) }
         RandomAccessFile(target, "rw").use { file ->
             file.setLength(fileSize)
@@ -172,7 +214,15 @@ class FileTransferFiles(private val filesDir: File) {
         val offset = chunkIndex.toLong() * transfer.chunkSize
         val expected = minOf(transfer.chunkSize.toLong(), transfer.fileSize - offset).toInt()
         require(bytes.size == expected) { "El tamaño del bloque no es válido." }
-        RandomAccessFile(resolve(transfer.serverOrigin, transfer.localAccountId, transfer.privatePath), "rw")
+        RandomAccessFile(
+            resolve(
+                transfer.serverOrigin,
+                transfer.localAccountId,
+                transfer.privatePath,
+                transfer.conversationId
+            ),
+            "rw"
+        )
             .use { file ->
                 file.seek(offset)
                 file.write(bytes)
@@ -181,17 +231,46 @@ class FileTransferFiles(private val filesDir: File) {
     }
 
     fun input(transfer: LocalFileTransfer): InputStream =
-        FileInputStream(resolve(transfer.serverOrigin, transfer.localAccountId, transfer.privatePath))
+        FileInputStream(
+            resolve(
+                transfer.serverOrigin,
+                transfer.localAccountId,
+                transfer.privatePath,
+                transfer.conversationId
+            )
+        )
 
     fun fileFor(transfer: LocalFileTransfer): File =
-        resolve(transfer.serverOrigin, transfer.localAccountId, transfer.privatePath)
+        resolve(
+            transfer.serverOrigin,
+            transfer.localAccountId,
+            transfer.privatePath,
+            transfer.conversationId
+        )
+
+    fun audioFileFor(transfer: LocalFileTransfer): File? =
+        transfer.audioFilePath?.let {
+            resolve(transfer.serverOrigin, transfer.localAccountId, it, transfer.conversationId)
+        } ?: if (transfer.mimeType == "audio/mpeg" && transfer.state == "COMPLETE") {
+            fileFor(transfer)
+        } else {
+            null
+        }
 
     fun readChunk(transfer: LocalFileTransfer, index: Int): ByteArray {
         require(index in 0 until transfer.totalChunks)
         val offset = index.toLong() * transfer.chunkSize
         val size = minOf(transfer.chunkSize.toLong(), transfer.fileSize - offset).toInt()
         val result = ByteArray(size)
-        RandomAccessFile(resolve(transfer.serverOrigin, transfer.localAccountId, transfer.privatePath), "r")
+        RandomAccessFile(
+            resolve(
+                transfer.serverOrigin,
+                transfer.localAccountId,
+                transfer.privatePath,
+                transfer.conversationId
+            ),
+            "r"
+        )
             .use { file ->
                 file.seek(offset)
                 file.readFully(result)
@@ -215,21 +294,35 @@ class FileTransferFiles(private val filesDir: File) {
     }
 
     fun delete(transfer: LocalFileTransfer) {
-        resolve(transfer.serverOrigin, transfer.localAccountId, transfer.privatePath).delete()
+        fileFor(transfer).delete()
+        transfer.audioFilePath?.let {
+            resolve(
+                transfer.serverOrigin,
+                transfer.localAccountId,
+                it,
+                transfer.conversationId
+            ).delete()
+        }
     }
 
-    fun deleteSource(serverOrigin: String, accountId: String, relativePath: String) {
-        require(relativePath.matches(Regex("[0-9a-fA-F-]{36}\\.source")))
-        resolve(serverOrigin, accountId, relativePath).delete()
+    fun deleteSource(
+        serverOrigin: String,
+        accountId: String,
+        relativePath: String,
+        conversationId: String? = null
+    ) {
+        require(relativePath.matches(Regex("[0-9a-fA-F-]{36}\\.(?:source|audio)")))
+        resolve(serverOrigin, accountId, relativePath, conversationId).delete()
     }
 
     fun cleanupOrphans(
         serverOrigin: String,
         accountId: String,
         retainedPaths: Set<String>,
-        olderThanMillis: Long
+        olderThanMillis: Long,
+        conversationId: String? = null
     ) {
-        val directory = scopeDirectory(serverOrigin, accountId)
+        val directory = scopeDirectory(serverOrigin, accountId, conversationId)
         directory.listFiles()?.forEach { file ->
             if (
                 file.name.matches(FILE_PATH_PATTERN) &&
@@ -246,19 +339,49 @@ class FileTransferFiles(private val filesDir: File) {
         delete(transfer)
     }
 
-    private fun resolve(serverOrigin: String, accountId: String, name: String): File {
+    private fun resolve(
+        serverOrigin: String,
+        accountId: String,
+        name: String,
+        conversationId: String? = null
+    ): File {
         require(serverOrigin.isNotBlank() && accountId.isNotBlank())
         require(name.matches(FILE_PATH_PATTERN))
-        val root = scopeDirectory(serverOrigin, accountId)
+        val root = scopeDirectory(serverOrigin, accountId, conversationId)
         val target = File(root, name).canonicalFile
         require(target.parentFile == root)
+        if (conversationId != null && !target.exists()) {
+            val legacyRoot = scopeDirectory(serverOrigin, accountId)
+            val legacyTarget = File(legacyRoot, name).canonicalFile
+            if (legacyTarget.parentFile == legacyRoot && legacyTarget.exists()) return legacyTarget
+        }
         return target
     }
 
-    private fun scopeDirectory(serverOrigin: String, accountId: String): File {
+    private fun scopeDirectory(
+        serverOrigin: String,
+        accountId: String,
+        conversationId: String? = null
+    ): File {
         require(serverOrigin.isNotBlank() && accountId.isNotBlank())
         val scope = sha256("${serverOrigin.trimEnd('/')}\n$accountId")
-        return File(File(filesDir, "file-transfers"), scope).canonicalFile
+        val accountDirectory = File(File(filesDir, "file-transfers"), scope).canonicalFile
+        val directory = conversationId?.let {
+            File(accountDirectory, sha256(it)).canonicalFile
+        } ?: accountDirectory
+        require(directory.parentFile == accountDirectory || directory == accountDirectory)
+        return directory
+    }
+
+    private fun relativePath(
+        file: File,
+        serverOrigin: String,
+        accountId: String,
+        conversationId: String?
+    ): String {
+        val root = scopeDirectory(serverOrigin, accountId, conversationId)
+        require(file.parentFile == root)
+        return file.name
     }
 
     private fun safeDisplayName(value: String): String =
@@ -282,7 +405,7 @@ class FileTransferFiles(private val filesDir: File) {
         const val BUFFER_SIZE = 64 * 1024
         private val VIDEO_EXTENSIONS = setOf("3gp", "avi", "m4v", "mkv", "mov", "mp4", "webm")
         private val FILE_PATH_PATTERN =
-            Regex("[0-9a-fA-F-]{36}\\.(?:source|source\\.tmp|part|received|compressed)")
+            Regex("[0-9a-fA-F-]{36}\\.(?:source|source\\.tmp|part|received|compressed|audio|audio\\.tmp)")
 
         fun isVideo(resolver: ContentResolver, uri: Uri): Boolean {
             if (resolver.getType(uri)?.startsWith("video/") == true) return true

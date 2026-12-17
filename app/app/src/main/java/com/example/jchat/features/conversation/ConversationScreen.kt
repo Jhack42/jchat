@@ -83,6 +83,7 @@ import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.LocalFileTransfer
+import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.LocalSticker
 import com.example.jchat.data.local.LocalGif
 import com.example.jchat.data.local.MessageEncryptionMode
@@ -145,6 +146,7 @@ fun ConversationScreen(
     var menuExpanded by remember(id) { mutableStateOf(false) }
     var attachmentPanelOpen by remember(id) { mutableStateOf(false) }
     var pendingVideoUri by remember(id) { mutableStateOf<Uri?>(null) }
+    var pendingAudioUri by remember(id) { mutableStateOf<Uri?>(null) }
     var selectedMediaUris by remember(id) { mutableStateOf<List<Uri>>(emptyList()) }
     var mediaCaption by remember(id) { mutableStateOf("") }
     var mediaSendError by remember(id) { mutableStateOf<String?>(null) }
@@ -162,6 +164,42 @@ fun ConversationScreen(
             viewModel.sendFileTransfer(context, id, uri)
         }
     }
+    val handleDocumentSelected: (Uri, Boolean) -> Unit = { uri, requireMp3 ->
+        scope.launch {
+            try {
+                val metadata = withContext(Dispatchers.IO) {
+                    viewModel.inspectMp3(context, uri)
+                }
+                if (metadata != null) {
+                    val mode = conversations.firstOrNull { it.id == id }?.audioTransferMode
+                        ?: AudioTransferMode.ORIGINAL
+                    if (mode == AudioTransferMode.ASK) {
+                        pendingAudioUri = uri
+                    } else {
+                        viewModel.sendMp3Transfer(
+                            context,
+                            id,
+                            uri,
+                            zipAudio = mode == AudioTransferMode.ZIP
+                        )
+                    }
+                } else if (requireMp3) {
+                    error("Selecciona un archivo MP3 válido (audio/mpeg).")
+                } else if (withContext(Dispatchers.IO) {
+                        FileTransferFiles.isVideo(context.contentResolver, uri)
+                    }
+                ) {
+                    onVideoSelected(uri)
+                } else {
+                    viewModel.sendFileTransfer(context, id, uri)
+                }
+            } catch (exception: Exception) {
+                viewModel.reportFileSendError(
+                    exception.message ?: "No se pudo validar el archivo seleccionado."
+                )
+            }
+        }
+    }
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->
@@ -177,13 +215,12 @@ fun ConversationScreen(
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            if (FileTransferFiles.isVideo(context.contentResolver, uri)) {
-                onVideoSelected(uri)
-            } else {
-                viewModel.sendFileTransfer(context, id, uri)
-            }
-        }
+        if (uri != null) handleDocumentSelected(uri, false)
+    }
+    val audioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) handleDocumentSelected(uri, true)
     }
     val sendSelectedMedia: () -> Unit = {
         if (!sendingSelectedMedia) {
@@ -390,14 +427,32 @@ fun ConversationScreen(
                 when (entry) {
                     is ConversationTimelineEntry.Transfer -> {
                         val transfer = entry.transfer
-                        FileTransferRow(
-                            transfer = transfer,
-                            acknowledgedChunks = fileTransferProgress[transfer.transferId] ?: 0,
-                            viewModel = viewModel,
-                            onCancel = { viewModel.cancelFileTransfer(transfer) },
-                            onResume = { viewModel.resumeFileTransfer(transfer) },
-                            onOpen = { viewModel.openReceivedFile(context, transfer) }
-                        )
+                        if (transfer.isMp3Audio) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = if (transfer.direction == "SEND") {
+                                    Arrangement.End
+                                } else {
+                                    Arrangement.Start
+                                }
+                            ) {
+                                AudioTransferCard(
+                                    transfer = transfer,
+                                    acknowledgedChunks =
+                                        fileTransferProgress[transfer.transferId] ?: 0,
+                                    viewModel = viewModel
+                                )
+                            }
+                        } else {
+                            FileTransferRow(
+                                transfer = transfer,
+                                acknowledgedChunks = fileTransferProgress[transfer.transferId] ?: 0,
+                                viewModel = viewModel,
+                                onCancel = { viewModel.cancelFileTransfer(transfer) },
+                                onResume = { viewModel.resumeFileTransfer(transfer) },
+                                onOpen = { viewModel.openReceivedFile(context, transfer) }
+                            )
+                        }
                     }
                     is ConversationTimelineEntry.Message -> {
                         val message = entry.message
@@ -570,6 +625,10 @@ fun ConversationScreen(
             onOpenFiles = {
                 attachmentPanelOpen = false
                 filePicker.launch(arrayOf("*/*"))
+            },
+            onOpenAudio = {
+                attachmentPanelOpen = false
+                audioPicker.launch(arrayOf("audio/mpeg", "audio/*"))
             }
         )
     }
@@ -591,6 +650,33 @@ fun ConversationScreen(
                         viewModel.sendFileTransfer(context, id, uri, compressVideo = true)
                     }) { Text("Comprimir") }
                     TextButton(onClick = { pendingVideoUri = null }) { Text("Cancelar") }
+                }
+            }
+        )
+    }
+    pendingAudioUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingAudioUri = null },
+            title = { Text("Enviar MP3") },
+            text = {
+                Text(
+                    "Puedes enviar el MP3 original o incluirlo en un ZIP. ZIP conserva el audio " +
+                        "sin recodificar y normalmente no reduce mucho su tamaño."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingAudioUri = null
+                    viewModel.sendMp3Transfer(context, id, uri, zipAudio = false)
+                }) { Text("Enviar original") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        pendingAudioUri = null
+                        viewModel.sendMp3Transfer(context, id, uri, zipAudio = true)
+                    }) { Text("Empaquetar ZIP") }
+                    TextButton(onClick = { pendingAudioUri = null }) { Text("Cancelar") }
                 }
             }
         )
@@ -1044,14 +1130,14 @@ private fun FileTransferRow(
     }
 }
 
-private fun formatTransferSize(bytes: Long): String = when {
+internal fun formatTransferSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> "%.2f GiB".format(bytes / (1024.0 * 1024 * 1024))
     bytes >= 1024L * 1024 -> "%.1f MiB".format(bytes / (1024.0 * 1024))
     bytes >= 1024 -> "%.1f KiB".format(bytes / 1024.0)
     else -> "$bytes B"
 }
 
-private fun transferStateLabel(state: String): String = when (state) {
+internal fun transferStateLabel(state: String): String = when (state) {
     "PENDING" -> "Esperando destinatario"
     "OFFERED" -> "Oferta enviada"
     "RECEIVING" -> "Recibiendo"
@@ -1066,6 +1152,7 @@ private fun transferStateLabel(state: String): String = when (state) {
 
 private val attachmentOptions = listOf(
     AttachmentOption("Galería", "image", 0xFF168AFF, available = true),
+    AttachmentOption("Audio", "headphones", 0xFF00A8E8, available = true),
     AttachmentOption("Cámara", "camera_alt", 0xFFEF278A),
     AttachmentOption("Ubicación", "location_on", 0xFF00C99A),
     AttachmentOption("Contacto", "person", 0xFF00A8E8),
@@ -1240,7 +1327,8 @@ private fun MediaSendComposerSheet(
 private fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
     onOpenGallery: () -> Unit,
-    onOpenFiles: () -> Unit
+    onOpenFiles: () -> Unit,
+    onOpenAudio: () -> Unit
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1272,6 +1360,7 @@ private fun AttachmentPickerSheet(
                             .clickable(enabled = option.available) {
                                 if (option.available) {
                                     if (option.title == "Galería") onOpenGallery()
+                                    else if (option.title == "Audio") onOpenAudio()
                                     else if (option.title == "Documento") onOpenFiles()
                                 }
                             }

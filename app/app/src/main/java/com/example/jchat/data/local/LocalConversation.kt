@@ -15,6 +15,7 @@ data class LocalConversation(
     val notificationSoundUri: String? = null,
     val vibrationEnabled: Boolean = true,
     val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL,
+    val audioTransferMode: AudioTransferMode = AudioTransferMode.ORIGINAL,
     val unreadCount: Int = 0
 )
 
@@ -52,6 +53,17 @@ enum class VideoCompressionMode(val databaseValue: String) {
     }
 }
 
+enum class AudioTransferMode(val databaseValue: String) {
+    ORIGINAL("ORIGINAL"),
+    ZIP("ZIP"),
+    ASK("ASK");
+
+    companion object {
+        fun fromDatabase(value: String): AudioTransferMode =
+            entries.firstOrNull { it.databaseValue == value } ?: ORIGINAL
+    }
+}
+
 data class LocalMessage(
     val id: String,
     val senderIdentityRef: String,
@@ -82,7 +94,8 @@ data class ConversationSettings(
     val notificationSoundUri: String?,
     val vibrationEnabled: Boolean,
     val persistenceMode: MessagePersistenceMode,
-    val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL
+    val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL,
+    val audioTransferMode: AudioTransferMode = AudioTransferMode.ORIGINAL
 )
 
 data class PendingPacket(

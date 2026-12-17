@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import android.util.Log
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.local.LocalFileTransfer
+import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.VideoCompressionMode
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.StoredImageAttachment
@@ -44,6 +45,8 @@ import com.example.jchat.data.media.FileTransferFiles
 import com.example.jchat.data.media.GifImageProcessor
 import com.example.jchat.data.media.StickerImageProcessor
 import com.example.jchat.data.media.VideoCompressionProcessor
+import com.example.jchat.data.media.Mp3AudioMetadata
+import com.example.jchat.data.media.Mp3TransferProcessor
 import com.example.jchat.data.push.ChatNotificationPublisher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -346,6 +349,15 @@ class AppViewModel : ViewModel() {
                     scopedTransfers.map { it.privatePath }.toSet(),
                     cutoff
                 )
+                scopedTransfers.groupBy { it.conversationId }.forEach { (scope, scoped) ->
+                    fileTransferFiles?.cleanupOrphans(
+                        server,
+                        accountId,
+                        scoped.flatMap { listOfNotNull(it.privatePath, it.audioFilePath) }.toSet(),
+                        cutoff,
+                        scope
+                    )
+                }
                 val transfers = store.fileTransfers(server, accountId, conversationId)
                 if (activeAccountId == accountId) {
                     _fileTransfers.value = transfers
@@ -361,12 +373,15 @@ class AppViewModel : ViewModel() {
         context: Context,
         conversationId: String,
         uri: Uri,
-        compressVideo: Boolean = false
+        compressVideo: Boolean = false,
+        zipAudio: Boolean = false,
+        expectMp3: Boolean = false
     ): Job? {
         val accountId = activeAccountId ?: return null
         return viewModelScope.launch(Dispatchers.IO) {
             _messageSendError.value = null
             var copiedPath: String? = null
+            var copiedAudioPath: String? = null
             var copiedServer: String? = null
             var transferFiles: FileTransferFiles? = null
             try {
@@ -384,42 +399,129 @@ class AppViewModel : ViewModel() {
                 val transferId = UUID.randomUUID().toString()
                 val files = requireNotNull(fileTransferFiles)
                 transferFiles = files
+                val displayName = files.displayName(context.contentResolver, uri)
+                val detectedAudio = if (expectMp3) {
+                    requireNotNull(
+                        Mp3TransferProcessor.inspect(
+                            context,
+                            uri,
+                            displayName,
+                            context.contentResolver.getType(uri)
+                        )
+                    ) { "El archivo seleccionado no contiene audio MP3 válido." }
+                } else null
+                require(!zipAudio || detectedAudio != null)
                 val shouldCompress = compressVideo ||
                     conversation.videoCompressionMode == VideoCompressionMode.COMPRESS
-                val prepared = if (shouldCompress && FileTransferFiles.isVideo(context.contentResolver, uri)) {
-                    val originalName = files.displayName(context.contentResolver, uri)
-                    val originalSize = requireNotNull(
-                        files.sourceSize(context.contentResolver, uri)
-                    ) { "No se pudo determinar el tamaño del video seleccionado." }
-                    require(originalSize in 1..FileTransferFiles.MAX_FILE_SIZE) {
-                        "El video supera el límite de 3 GiB o está vacío."
-                    }
-                    val output = files.createCompressionOutput(server, accountId, transferId)
-                    val compressed = VideoCompressionProcessor.compress(
-                        context.applicationContext,
-                        uri,
-                        output
-                    )
-                    try {
-                        require(compressed.length() < originalSize) {
-                            "El video comprimido no quedó más pequeño que el original."
-                        }
-                        val mp4Name = originalName.substringBeforeLast('.', originalName) + ".mp4"
-                        files.prepareOutgoingFile(
-                            compressed,
+                val originalName = displayName
+                var originalAudio: FileTransferFiles.PreparedFile? = null
+                var copiedAudioMetadata: Mp3AudioMetadata? = null
+                val prepared = when {
+                    detectedAudio != null -> {
+                        val raw = files.prepareOutgoing(
+                            context.contentResolver,
+                            uri,
                             server,
                             accountId,
                             transferId,
-                            mp4Name,
-                            "video/mp4"
+                            displayNameOverride = displayName,
+                            mimeTypeOverride = "audio/mpeg",
+                            conversationId = conversationId,
+                            pathSuffix = if (zipAudio) "audio" else "source"
                         )
-                    } finally {
-                        files.deleteCompressionOutput(server, accountId, transferId)
+                        copiedAudioPath = raw.path
+                        originalAudio = raw
+                        copiedAudioMetadata = Mp3TransferProcessor.inspect(
+                            files.fileForPath(server, accountId, raw.path, conversationId)
+                        ).copy(fileSize = raw.size, sha256 = raw.sha256)
+                        copiedServer = server
+                        if (zipAudio) {
+                            val output = files.createCompressionOutput(
+                                server,
+                                accountId,
+                                transferId,
+                                conversationId
+                            )
+                            try {
+                                val archive = Mp3TransferProcessor.zipMp3(
+                                    files.fileForPath(server, accountId, raw.path, conversationId),
+                                    output,
+                                    raw.name
+                                )
+                                files.prepareOutgoingFile(
+                                    archive,
+                                    server,
+                                    accountId,
+                                    transferId,
+                                    raw.name.substringBeforeLast('.', raw.name)
+                                        .take(232) + ".mp3.zip",
+                                    "application/zip",
+                                    conversationId = conversationId
+                                )
+                            } finally {
+                                files.deleteCompressionOutput(
+                                    server,
+                                    accountId,
+                                    transferId,
+                                    conversationId
+                                )
+                            }
+                        } else {
+                            raw
+                        }
                     }
-                } else {
-                    files.prepareOutgoing(context.contentResolver, uri, server, accountId, transferId)
+                    shouldCompress && FileTransferFiles.isVideo(context.contentResolver, uri) -> {
+                        val originalSize = requireNotNull(
+                            files.sourceSize(context.contentResolver, uri)
+                        ) { "No se pudo determinar el tamaño del video seleccionado." }
+                        require(originalSize in 1..FileTransferFiles.MAX_FILE_SIZE) {
+                            "El video supera el límite de 3 GiB o está vacío."
+                        }
+                        val output = files.createCompressionOutput(
+                            server,
+                            accountId,
+                            transferId,
+                            conversationId
+                        )
+                        val compressed = VideoCompressionProcessor.compress(
+                            context.applicationContext,
+                            uri,
+                            output
+                        )
+                        try {
+                            require(compressed.length() < originalSize) {
+                                "El video comprimido no quedó más pequeño que el original."
+                            }
+                            val mp4Name = originalName.substringBeforeLast('.', originalName) + ".mp4"
+                            files.prepareOutgoingFile(
+                                compressed,
+                                server,
+                                accountId,
+                                transferId,
+                                mp4Name,
+                                "video/mp4",
+                                conversationId = conversationId
+                            )
+                        } finally {
+                            files.deleteCompressionOutput(
+                                server,
+                                accountId,
+                                transferId,
+                                conversationId
+                            )
+                        }
+                    }
+                    else -> files.prepareOutgoing(
+                        context.contentResolver,
+                        uri,
+                        server,
+                        accountId,
+                        transferId,
+                        conversationId = conversationId
+                    )
                 }
                 copiedPath = prepared.path
+                copiedAudioPath = originalAudio?.path?.takeIf { it != prepared.path }
                 copiedServer = server
                 val chunks = ((prepared.size + FileTransferFiles.CHUNK_SIZE - 1) /
                     FileTransferFiles.CHUNK_SIZE).toInt()
@@ -441,24 +543,45 @@ class AppViewModel : ViewModel() {
                     state = "PENDING",
                     privatePath = prepared.path,
                     createdAt = now,
-                    updatedAt = now
+                    updatedAt = now,
+                    audioFilePath = originalAudio?.path,
+                    audioFileSize = originalAudio?.size,
+                    audioDurationMs = copiedAudioMetadata?.durationMs,
+                    audioBitrate = copiedAudioMetadata?.bitrate,
+                    audioSampleRate = copiedAudioMetadata?.sampleRate,
+                    audioChannelCount = copiedAudioMetadata?.channelCount,
+                    audioFileSha256 = originalAudio?.sha256,
+                    audioIsZip = detectedAudio != null && zipAudio
                 )
                 store.saveFileTransfer(transfer)
                 copiedPath = null
+                copiedAudioPath = null
                 refreshFileTransfers(conversationId, server, accountId, store)
                 sendFileTransferStart(transfer, resume = false)
             } catch (cancelled: CancellationException) {
                 val path = copiedPath
                 val origin = copiedServer
                 if (path != null && origin != null) {
-                    runCatching { transferFiles?.deleteSource(origin, accountId, path) }
+                    runCatching { transferFiles?.deleteSource(origin, accountId, path, conversationId) }
+                }
+                val audioPath = copiedAudioPath
+                if (audioPath != null && origin != null) {
+                    runCatching {
+                        transferFiles?.deleteSource(origin, accountId, audioPath, conversationId)
+                    }
                 }
                 throw cancelled
             } catch (exception: Exception) {
                 val path = copiedPath
                 val origin = copiedServer
                 if (path != null && origin != null) {
-                    runCatching { transferFiles?.deleteSource(origin, accountId, path) }
+                    runCatching { transferFiles?.deleteSource(origin, accountId, path, conversationId) }
+                }
+                val audioPath = copiedAudioPath
+                if (audioPath != null && origin != null) {
+                    runCatching {
+                        transferFiles?.deleteSource(origin, accountId, audioPath, conversationId)
+                    }
                 }
                 _messageSendError.value = exception.message ?: "No se pudo preparar el archivo."
                 Log.w(TAG, "No se pudo iniciar la transferencia.", exception)
@@ -466,11 +589,52 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    fun inspectMp3(context: Context, uri: Uri): Mp3AudioMetadata? {
+        val files = requireNotNull(fileTransferFiles)
+        val name = files.displayName(context.contentResolver, uri)
+        return Mp3TransferProcessor.inspect(
+            context,
+            uri,
+            name,
+            context.contentResolver.getType(uri)
+        )
+    }
+
+    fun sendMp3Transfer(
+        context: Context,
+        conversationId: String,
+        uri: Uri,
+        zipAudio: Boolean
+    ): Job? = sendFileTransfer(
+        context = context,
+        conversationId = conversationId,
+        uri = uri,
+        zipAudio = zipAudio,
+        expectMp3 = true
+    )
+
+    fun reportFileSendError(message: String) {
+        _messageSendError.value = message
+    }
+
     fun cancelFileTransfer(transfer: LocalFileTransfer) {
         val event = JSONObject().put("type", "file_transfer_cancel")
             .put("transfer_id", transfer.transferId)
         realtimeClient?.sendFileTransferControl(event)
-        updateFileTransfer(transfer, "CANCELLED")
+        updateFileTransfer(transfer.copy(audioFilePath = null), "CANCELLED")
+        viewModelScope.launch(Dispatchers.IO) {
+            fileTransferSendMutex.withLock {
+                try {
+                    requireNotNull(fileTransferFiles).delete(transfer)
+                    requireNotNull(chatStore).clearFileTransferChunks(transfer.transferId)
+                    _fileTransferProgress.update { it - transfer.transferId }
+                } catch (exception: Exception) {
+                    _messageSendError.value =
+                        exception.message ?: "No se pudo limpiar la transferencia cancelada."
+                    Log.w(TAG, "No se pudo limpiar la transferencia cancelada.", exception)
+                }
+            }
+        }
     }
 
     fun resumeFileTransfer(transfer: LocalFileTransfer) {
@@ -494,6 +658,71 @@ class AppViewModel : ViewModel() {
             _messageSendError.value = exception.message ?: "No se pudo abrir el archivo."
         }
     }
+
+    fun audioFileFor(transfer: LocalFileTransfer): java.io.File? = try {
+        requireNotNull(fileTransferFiles).audioFileFor(transfer)?.takeIf { it.isFile }
+    } catch (exception: Exception) {
+        Log.w(TAG, "No se pudo localizar el MP3 local.", exception)
+        null
+    }
+
+    fun audioTransferDiskBytes(transfer: LocalFileTransfer): Long {
+        return try {
+            val transferFile = requireNotNull(fileTransferFiles).fileFor(transfer)
+                .takeIf { it.isFile }
+            val audioFile = fileTransferFiles?.audioFileFor(transfer)?.takeIf { it.isFile }
+            when {
+                transferFile == null && audioFile == null -> 0L
+                transferFile == null -> audioFile!!.length()
+                audioFile == null || transferFile.canonicalFile == audioFile.canonicalFile ->
+                    transferFile.length()
+                else -> transferFile.length() + audioFile.length()
+            }
+        } catch (exception: Exception) {
+            Log.w(TAG, "No se pudo calcular el almacenamiento local del MP3.", exception)
+            0L
+        }
+    }
+
+    fun exportAudio(context: Context, transfer: LocalFileTransfer, destination: Uri): Job =
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val source = requireNotNull(audioFileFor(transfer)) {
+                    "El MP3 local ya no está disponible."
+                }
+                val output = requireNotNull(context.contentResolver.openOutputStream(destination, "w")) {
+                    "No se pudo abrir el destino para guardar el audio."
+                }
+                source.inputStream().use { input ->
+                    output.use { input.copyTo(it, FileTransferFiles.BUFFER_SIZE) }
+                }
+            } catch (exception: Exception) {
+                _messageSendError.value = exception.message ?: "No se pudo guardar el audio."
+                Log.w(TAG, "No se pudo exportar el MP3.", exception)
+            }
+        }
+
+    fun deleteLocalFileTransfer(context: Context, transfer: LocalFileTransfer): Job =
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                require(transfer.state in setOf("COMPLETE", "CANCELLED", "ERROR", "EXPIRED")) {
+                    "No se puede eliminar una transferencia activa."
+                }
+                (context.applicationContext as? com.example.jchat.JChatApplication)?.audioPlaybackManager
+                    ?.stopIfCurrent(transfer.transferId)
+                requireNotNull(fileTransferFiles).delete(transfer)
+                val store = requireNotNull(chatStore)
+                store.deleteFileTransfer(transfer)
+                _fileTransfers.update { current ->
+                    current.filterNot { it.transferId == transfer.transferId }
+                }
+                _fileTransferProgress.update { it - transfer.transferId }
+            } catch (exception: Exception) {
+                _messageSendError.value =
+                    exception.message ?: "No se pudo eliminar la copia local del archivo."
+                Log.w(TAG, "No se pudo eliminar la copia local de la transferencia.", exception)
+            }
+        }
 
     suspend fun loadFileTransferThumbnail(transfer: LocalFileTransfer): Bitmap? =
         withContext(Dispatchers.IO) {
@@ -613,7 +842,8 @@ class AppViewModel : ViewModel() {
                 val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
                 if (transfer.direction != "SEND" ||
                     transfer.remoteIdentityId != event.recipientIdentityId ||
-                    transfer.remoteDeviceId != event.recipientDeviceId
+                    transfer.remoteDeviceId != event.recipientDeviceId ||
+                    transfer.state !in setOf("SENDING", "WAITING_COMPLETION")
                 ) return
                 val durable = event.receivedChunks.distinct()
                 require(durable.all { it in 0 until transfer.totalChunks })
@@ -673,7 +903,7 @@ class AppViewModel : ViewModel() {
                         updateFileTransfer(transfer, "ERROR")
                         return
                     }
-                    updateFileTransfer(transfer, "COMPLETE")
+                    if (!completeIncomingTransfer(store, transfer)) return
                 } else {
                     updateFileTransfer(transfer, "COMPLETE")
                 }
@@ -697,7 +927,8 @@ class AppViewModel : ViewModel() {
             }
             is RealtimeInboundEvent.FileTransferCancelled -> {
                 findCurrentTransfer(store, accountId, event.transferId)?.let {
-                    updateFileTransfer(it, "CANCELLED")
+                    updateFileTransfer(it.copy(audioFilePath = null), "CANCELLED")
+                    cleanupCancelledTransfer(it)
                 }
             }
             is RealtimeInboundEvent.FileTransferError -> {
@@ -738,7 +969,13 @@ class AppViewModel : ViewModel() {
         var transfer = store.fileTransfer(event.transferId, server, accountId)
         if (transfer == null) {
             val files = requireNotNull(fileTransferFiles)
-            val path = files.createReceiverFile(server, accountId, event.transferId, event.fileSize)
+            val path = files.createReceiverFile(
+                server,
+                accountId,
+                event.transferId,
+                event.fileSize,
+                conversation.id
+            )
             val now = System.currentTimeMillis()
             transfer = LocalFileTransfer(
                 transferId = event.transferId,
@@ -757,7 +994,10 @@ class AppViewModel : ViewModel() {
                 state = "RECEIVING",
                 privatePath = path,
                 createdAt = now,
-                updatedAt = now
+                updatedAt = now,
+                audioFilePath = path.takeIf { event.mimeType == "audio/mpeg" },
+                audioIsZip = event.mimeType == "application/zip" &&
+                    event.fileName.endsWith(".mp3.zip", ignoreCase = true)
             )
         } else {
             require(
@@ -773,7 +1013,13 @@ class AppViewModel : ViewModel() {
                 !requireNotNull(fileTransferFiles).fileFor(transfer).isFile
             ) {
                 val files = requireNotNull(fileTransferFiles)
-                val path = files.createReceiverFile(server, accountId, event.transferId, event.fileSize)
+                val path = files.createReceiverFile(
+                    server,
+                    accountId,
+                    event.transferId,
+                    event.fileSize,
+                    conversation.id
+                )
                 store.clearFileTransferChunks(transfer.transferId)
                 transfer = transfer.copy(
                     privatePath = path,
@@ -794,12 +1040,13 @@ class AppViewModel : ViewModel() {
         val durableChunks = store.fileTransferChunks(currentTransfer.transferId)
         if (durableChunks.size == currentTransfer.totalChunks) {
             if (requireNotNull(fileTransferFiles).verify(currentTransfer)) {
-                updateFileTransfer(currentTransfer, "COMPLETE")
-                realtimeClient?.sendFileTransferControl(
-                    JSONObject().put("type", "file_transfer_complete")
-                        .put("transfer_id", currentTransfer.transferId)
-                        .put("file_sha256", currentTransfer.fileSha256)
-                )
+                if (completeIncomingTransfer(store, currentTransfer)) {
+                    realtimeClient?.sendFileTransferControl(
+                        JSONObject().put("type", "file_transfer_complete")
+                            .put("transfer_id", currentTransfer.transferId)
+                            .put("file_sha256", currentTransfer.fileSha256)
+                    )
+                }
             } else {
                 updateFileTransfer(currentTransfer, "ERROR")
                 sendFileTransferError(
@@ -810,6 +1057,83 @@ class AppViewModel : ViewModel() {
             }
         }
         refreshFileTransfers(currentTransfer.conversationId, server, accountId, store)
+    }
+
+    private fun completeReceivedAudio(
+        store: SqlCipherChatStore,
+        transfer: LocalFileTransfer
+    ): LocalFileTransfer {
+        if (!transfer.mimeType.equals("audio/mpeg", true) && !transfer.audioIsZip) return transfer
+        if (transfer.audioDurationMs != null && transfer.audioFilePath != null) return transfer
+
+        val files = requireNotNull(fileTransferFiles)
+        val audioMetadata: Mp3AudioMetadata
+        val audioPath: String
+        if (transfer.audioIsZip) {
+            val output = files.createAudioOutput(
+                transfer.serverOrigin,
+                transfer.localAccountId,
+                transfer.transferId,
+                transfer.conversationId
+            )
+            audioMetadata = Mp3TransferProcessor.extractMp3(files.fileFor(transfer), output)
+            audioPath = output.name
+        } else {
+            val source = files.fileFor(transfer)
+            audioMetadata = Mp3TransferProcessor.inspect(source).copy(
+                fileSize = transfer.fileSize,
+                sha256 = transfer.fileSha256
+            )
+            audioPath = transfer.privatePath
+        }
+        val completed = transfer.copy(
+            audioFilePath = audioPath,
+            audioFileSize = audioMetadata.fileSize,
+            audioDurationMs = audioMetadata.durationMs,
+            audioBitrate = audioMetadata.bitrate,
+            audioSampleRate = audioMetadata.sampleRate,
+            audioChannelCount = audioMetadata.channelCount,
+            audioFileSha256 = audioMetadata.sha256
+        )
+        store.saveFileTransfer(completed)
+        return completed
+    }
+
+    private fun completeIncomingTransfer(
+        store: SqlCipherChatStore,
+        transfer: LocalFileTransfer
+    ): Boolean = try {
+        updateFileTransfer(completeReceivedAudio(store, transfer), "COMPLETE")
+        true
+    } catch (exception: Exception) {
+        val reason = exception.message ?: "El archivo de audio recibido no es válido."
+        updateFileTransfer(transfer.copy(audioFilePath = null), "ERROR")
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { fileTransferFiles?.delete(transfer) }
+                .onFailure { Log.w(TAG, "No se pudo limpiar el MP3 no válido.", it) }
+            runCatching { store.clearFileTransferChunks(transfer.transferId) }
+                .onFailure { Log.w(TAG, "No se pudieron limpiar los fragmentos MP3 inválidos.", it) }
+        }
+        _messageSendError.value = reason
+        sendFileTransferError(transfer.transferId, "invalid_audio", reason)
+        Log.w(TAG, "No se pudo validar o extraer el MP3 recibido.", exception)
+        false
+    }
+
+    private fun cleanupCancelledTransfer(transfer: LocalFileTransfer) {
+        viewModelScope.launch(Dispatchers.IO) {
+            fileTransferSendMutex.withLock {
+                try {
+                    requireNotNull(fileTransferFiles).delete(transfer)
+                    requireNotNull(chatStore).clearFileTransferChunks(transfer.transferId)
+                    _fileTransferProgress.update { it - transfer.transferId }
+                } catch (exception: Exception) {
+                    _messageSendError.value =
+                        exception.message ?: "No se pudo limpiar la transferencia cancelada."
+                    Log.w(TAG, "No se pudo limpiar la transferencia cancelada.", exception)
+                }
+            }
+        }
     }
 
     private fun receiveFileChunk(store: SqlCipherChatStore, accountId: String, frame: ByteArray) {
@@ -835,12 +1159,13 @@ class AppViewModel : ViewModel() {
                 requireNotNull(fileTransferFiles).verify(transfer).also {
                     require(it) { "La verificación SHA-256 del archivo falló." }
                 }
-                updateFileTransfer(transfer, "COMPLETE")
-                realtimeClient?.sendFileTransferControl(
-                    JSONObject().put("type", "file_transfer_complete")
-                        .put("transfer_id", transfer.transferId)
-                        .put("file_sha256", transfer.fileSha256)
-                )
+                if (completeIncomingTransfer(store, transfer)) {
+                    realtimeClient?.sendFileTransferControl(
+                        JSONObject().put("type", "file_transfer_complete")
+                            .put("transfer_id", transfer.transferId)
+                            .put("file_sha256", transfer.fileSha256)
+                    )
+                }
                 refreshFileTransfers(transfer.conversationId, transfer.serverOrigin, accountId, store)
             }
         } catch (exception: Exception) {

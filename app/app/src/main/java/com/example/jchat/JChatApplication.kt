@@ -6,6 +6,7 @@ import android.os.Bundle
 import coil3.ImageLoader
 import coil3.gif.AnimatedImageDecoder
 import com.example.jchat.data.local.SqlCipherChatStore
+import com.example.jchat.data.media.AudioPlaybackManager
 
 class JChatApplication : Application() {
     private var startedActivities = 0
@@ -16,6 +17,9 @@ class JChatApplication : Application() {
         ImageLoader.Builder(this)
             .components { add(AnimatedImageDecoder.Factory()) }
             .build()
+    }
+    val audioPlaybackManager: AudioPlaybackManager by lazy {
+        AudioPlaybackManager(this)
     }
 
     @Volatile

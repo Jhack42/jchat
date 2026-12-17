@@ -17,5 +17,16 @@ data class LocalFileTransfer(
     val state: String,
     val privatePath: String,
     val createdAt: Long,
-    val updatedAt: Long
-)
+    val updatedAt: Long,
+    val audioFilePath: String? = null,
+    val audioFileSize: Long? = null,
+    val audioDurationMs: Long? = null,
+    val audioBitrate: Int? = null,
+    val audioSampleRate: Int? = null,
+    val audioChannelCount: Int? = null,
+    val audioFileSha256: String? = null,
+    val audioIsZip: Boolean = false
+) {
+    val isMp3Audio: Boolean
+        get() = mimeType.equals("audio/mpeg", true) || audioIsZip
+}

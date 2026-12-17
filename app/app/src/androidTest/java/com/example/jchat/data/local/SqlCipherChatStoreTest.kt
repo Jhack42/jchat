@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.media.PrivateMediaFileManager
+import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.MessagePersistenceMode
@@ -126,6 +127,72 @@ class SqlCipherChatStoreTest {
         assertTrue(store.fileTransfers(server, "account-b").isEmpty())
         assertTrue(store.fileTransfers("https://other.invalid", "account-a").isEmpty())
         store.close()
+    }
+
+    @Test
+    fun persistsAudioMetadataAndZipPreferencePerConversation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val server = "https://${UUID.randomUUID()}.invalid"
+        val transferId = UUID.randomUUID().toString()
+
+        store.open()
+        val conversationId = store.startDirectConversation(server, "remote", "Contacto", "audio-account")
+        val now = System.currentTimeMillis()
+        store.updateConversationSettings(
+            conversationId,
+            ConversationSettings(
+                e2eeEnabled = false,
+                notificationsEnabled = true,
+                notificationSoundUri = null,
+                vibrationEnabled = true,
+                persistenceMode = MessagePersistenceMode.NONE,
+                audioTransferMode = AudioTransferMode.ZIP
+            )
+        )
+        store.saveFileTransfer(
+            LocalFileTransfer(
+                transferId = transferId,
+                serverOrigin = server,
+                localAccountId = "audio-account",
+                conversationId = conversationId,
+                remoteIdentityId = UUID.randomUUID().toString(),
+                remoteDeviceId = UUID.randomUUID().toString(),
+                fileName = "song.mp3",
+                mimeType = "audio/mpeg",
+                fileSize = 42,
+                totalChunks = 1,
+                chunkSize = 262144,
+                fileSha256 = "a".repeat(64),
+                direction = "SEND",
+                state = "COMPLETE",
+                privatePath = "$transferId.source",
+                createdAt = now,
+                updatedAt = now,
+                audioFilePath = "$transferId.source",
+                audioFileSize = 42,
+                audioDurationMs = 12_345,
+                audioBitrate = 128_000,
+                audioSampleRate = 44_100,
+                audioChannelCount = 2,
+                audioFileSha256 = "a".repeat(64)
+            )
+        )
+        store.close()
+
+        val reopened = SqlCipherChatStore(context)
+        reopened.open()
+        val savedConversation = reopened.conversations("audio-account")
+            .single { it.id == conversationId }
+        val savedTransfer = reopened.fileTransfers(server, "audio-account", conversationId).single()
+
+        assertEquals(AudioTransferMode.ZIP, savedConversation.audioTransferMode)
+        assertEquals(12_345L, savedTransfer.audioDurationMs)
+        assertEquals(128_000, savedTransfer.audioBitrate)
+        assertEquals(44_100, savedTransfer.audioSampleRate)
+        assertEquals(2, savedTransfer.audioChannelCount)
+        assertEquals("$transferId.source", savedTransfer.audioFilePath)
+        reopened.close()
     }
 
     @Test

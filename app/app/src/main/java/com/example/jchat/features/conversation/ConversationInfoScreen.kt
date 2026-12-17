@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
 import com.example.jchat.data.local.VideoCompressionMode
@@ -286,6 +287,46 @@ fun ConversationInfoScreen(
                 }
                 Spacer(Modifier.height(20.dp))
 
+                Text("Envío de MP3", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "ZIP conserva el MP3 original sin recodificar y normalmente no reduce mucho " +
+                        "su tamaño. El archivo original del dispositivo no se modifica.",
+                    Modifier.padding(top = 4.dp, bottom = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                PersistenceOption(
+                    title = "Enviar MP3 original",
+                    description = "Usa el archivo MP3 sin empaquetarlo.",
+                    selected = conversation.audioTransferMode == AudioTransferMode.ORIGINAL
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(audioTransferMode = AudioTransferMode.ORIGINAL)
+                    )
+                }
+                PersistenceOption(
+                    title = "Empaquetar como ZIP",
+                    description = "Incluye el MP3 original dentro de un ZIP; no recodifica el audio.",
+                    selected = conversation.audioTransferMode == AudioTransferMode.ZIP
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(audioTransferMode = AudioTransferMode.ZIP)
+                    )
+                }
+                PersistenceOption(
+                    title = "Preguntar cada vez",
+                    description = "Elegir entre enviar el MP3 original o empaquetarlo como ZIP.",
+                    selected = conversation.audioTransferMode == AudioTransferMode.ASK
+                ) {
+                    viewModel.updateConversationSettings(
+                        context, serverOrigin, id,
+                        conversation.settings().copy(audioTransferMode = AudioTransferMode.ASK)
+                    )
+                }
+                Spacer(Modifier.height(20.dp))
+
                 Text("Notificaciones de este chat", style = MaterialTheme.typography.titleMedium)
                 PreferenceSwitch(
                     title = "Permitir notificaciones",
@@ -418,7 +459,8 @@ private fun com.example.jchat.data.local.LocalConversation.settings() = Conversa
     notificationSoundUri = notificationSoundUri,
     vibrationEnabled = vibrationEnabled,
     persistenceMode = persistenceMode,
-    videoCompressionMode = videoCompressionMode
+    videoCompressionMode = videoCompressionMode,
+    audioTransferMode = audioTransferMode
 )
 
 private fun Intent.pickedRingtoneUri(): Uri? =

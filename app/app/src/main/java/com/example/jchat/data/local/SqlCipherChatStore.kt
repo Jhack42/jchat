@@ -1492,6 +1492,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             put("vibration_enabled", if (settings.vibrationEnabled) 1 else 0)
             put("persistence_mode", settings.persistenceMode.databaseValue)
             put("video_compression_mode", settings.videoCompressionMode.databaseValue)
+            put("audio_transfer_mode", settings.audioTransferMode.databaseValue)
         }
         check(
             requireDatabase().update(
@@ -1522,6 +1523,14 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             put("direction", transfer.direction)
             put("state", transfer.state)
             put("private_path", transfer.privatePath)
+            put("audio_path", transfer.audioFilePath)
+            put("audio_file_size", transfer.audioFileSize)
+            put("audio_duration_ms", transfer.audioDurationMs)
+            put("audio_bitrate", transfer.audioBitrate)
+            put("audio_sample_rate", transfer.audioSampleRate)
+            put("audio_channel_count", transfer.audioChannelCount)
+            put("audio_file_sha256", transfer.audioFileSha256)
+            put("audio_is_zip", if (transfer.audioIsZip) 1 else 0)
             put("created_at", transfer.createdAt)
             put("updated_at", transfer.updatedAt)
         }
@@ -1550,7 +1559,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             SELECT transfer_id, route_server_origin, local_account_id, conversation_id,
                    remote_identity_id, remote_device_id, file_name, mime_type, file_size,
                    total_chunks, chunk_size, file_sha256, direction, state, private_path,
-                   created_at, updated_at
+                   created_at, updated_at, audio_path, audio_file_size, audio_duration_ms,
+                   audio_bitrate, audio_sample_rate, audio_channel_count, audio_file_sha256,
+                   audio_is_zip
             FROM file_transfers
             WHERE route_server_origin = ? AND local_account_id = ?$conversationFilter
             ORDER BY created_at DESC
@@ -1572,7 +1583,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         SELECT transfer_id, route_server_origin, local_account_id, conversation_id,
                remote_identity_id, remote_device_id, file_name, mime_type, file_size,
                total_chunks, chunk_size, file_sha256, direction, state, private_path,
-               created_at, updated_at
+               created_at, updated_at, audio_path, audio_file_size, audio_duration_ms,
+               audio_bitrate, audio_sample_rate, audio_channel_count, audio_file_sha256,
+               audio_is_zip
         FROM file_transfers
         WHERE transfer_id = ? AND route_server_origin = ? AND local_account_id = ?
         """.trimIndent(),
@@ -1965,6 +1978,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                    c.persistence_mode,
                    c.e2ee_enabled, c.notifications_enabled,
                    c.notification_sound_uri, c.vibration_enabled, c.video_compression_mode,
+                   c.audio_transfer_mode,
                    (SELECT COUNT(*) FROM messages unread
                     WHERE unread.conversation_id = c.conversation_id
                       AND unread.sender_is_local = 0
@@ -1997,7 +2011,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             notificationSoundUri = if (rows.isNull(11)) null else rows.getString(11),
                             vibrationEnabled = rows.getInt(12) == 1,
                             videoCompressionMode = VideoCompressionMode.fromDatabase(rows.getString(13)),
-                            unreadCount = rows.getInt(14)
+                            audioTransferMode = AudioTransferMode.fromDatabase(rows.getString(14)),
+                            unreadCount = rows.getInt(15)
                         )
                     )
                 }
@@ -2371,6 +2386,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            17 -> {
+                database.beginTransaction()
+                try {
+                    createFileTransferTables(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -2513,6 +2538,11 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 "ALTER TABLE conversations ADD COLUMN video_compression_mode TEXT NOT NULL DEFAULT 'ORIGINAL'"
             )
         }
+        if ("audio_transfer_mode" !in conversationColumns) {
+            database.execSQL(
+                "ALTER TABLE conversations ADD COLUMN audio_transfer_mode TEXT NOT NULL DEFAULT 'ORIGINAL'"
+            )
+        }
         database.execSQL(
             """
             CREATE TABLE IF NOT EXISTS file_transfers (
@@ -2531,6 +2561,14 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 direction TEXT NOT NULL CHECK(direction IN ('SEND', 'RECEIVE')),
                 state TEXT NOT NULL,
                 private_path TEXT NOT NULL,
+                audio_path TEXT,
+                audio_file_size INTEGER,
+                audio_duration_ms INTEGER,
+                audio_bitrate INTEGER,
+                audio_sample_rate INTEGER,
+                audio_channel_count INTEGER,
+                audio_file_sha256 TEXT,
+                audio_is_zip INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(transfer_id, route_server_origin, local_account_id),
@@ -2538,6 +2576,24 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             )
             """.trimIndent()
         )
+        val transferColumns = database.rawQuery(
+            "PRAGMA table_info(file_transfers)",
+            null
+        ).use { cursor -> buildSet { while (cursor.moveToNext()) add(cursor.getString(1)) } }
+        listOf(
+            "audio_path" to "TEXT",
+            "audio_file_size" to "INTEGER",
+            "audio_duration_ms" to "INTEGER",
+            "audio_bitrate" to "INTEGER",
+            "audio_sample_rate" to "INTEGER",
+            "audio_channel_count" to "INTEGER",
+            "audio_file_sha256" to "TEXT",
+            "audio_is_zip" to "INTEGER NOT NULL DEFAULT 0"
+        ).forEach { (name, type) ->
+            if (name !in transferColumns) {
+                database.execSQL("ALTER TABLE file_transfers ADD COLUMN $name $type")
+            }
+        }
         database.execSQL(
             """
             CREATE TABLE IF NOT EXISTS file_transfer_chunks (
@@ -2763,7 +2819,15 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         state = getString(13),
         privatePath = getString(14),
         createdAt = getLong(15),
-        updatedAt = getLong(16)
+        updatedAt = getLong(16),
+        audioFilePath = if (isNull(17)) null else getString(17),
+        audioFileSize = if (isNull(18)) null else getLong(18),
+        audioDurationMs = if (isNull(19)) null else getLong(19),
+        audioBitrate = if (isNull(20)) null else getInt(20),
+        audioSampleRate = if (isNull(21)) null else getInt(21),
+        audioChannelCount = if (isNull(22)) null else getInt(22),
+        audioFileSha256 = if (isNull(23)) null else getString(23),
+        audioIsZip = getInt(24) == 1
     )
 
     private fun requireDatabase(): SQLiteDatabase =
@@ -2849,7 +2913,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 17
+        const val DATABASE_VERSION = 18
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
@@ -2909,6 +2973,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 notification_sound_uri TEXT,
                 vibration_enabled INTEGER NOT NULL DEFAULT 1,
                 video_compression_mode TEXT NOT NULL DEFAULT 'ORIGINAL',
+                audio_transfer_mode TEXT NOT NULL DEFAULT 'ORIGINAL',
                 local_account_id TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),

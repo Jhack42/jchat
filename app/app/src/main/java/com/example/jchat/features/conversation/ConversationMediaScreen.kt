@@ -23,8 +23,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -54,6 +57,7 @@ import kotlinx.coroutines.withContext
 private val mediaFilters = listOf(
     "Fotos" to "image",
     "Videos" to "videocam",
+    "Audio" to "audio_file",
     "Documentos" to "description",
     "Enlaces" to "link"
 )
@@ -68,11 +72,19 @@ fun ConversationMediaScreen(
     val messages by viewModel.messages.collectAsState()
     val transfers by viewModel.fileTransfers.collectAsState()
     var selectedFilter by remember(id) { mutableStateOf("Fotos") }
+    var selectedAudioIds by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmAudioDeletion by remember(id) { mutableStateOf(false) }
     val photos = messages
         .filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
         .sortedByDescending { it.createdAt }
     val links = remember(messages) { conversationMessageLinks(messages) }
     val now = remember(messages) { System.currentTimeMillis() }
+    val audioFiles = remember(transfers) {
+        transfers.filter { it.isMp3Audio }.sortedByDescending { it.createdAt }
+    }
+    val audioStorageBytes = remember(audioFiles) {
+        audioFiles.sumOf(viewModel::audioTransferDiskBytes)
+    }
 
     LaunchedEffect(id) {
         viewModel.loadMessages(id)
@@ -194,10 +206,25 @@ fun ConversationMediaScreen(
                 emptyDescription = "Los videos recibidos aparecerán aquí.",
                 onOpen = { viewModel.openReceivedFile(context, it) }
             )
+            "Audio" -> AudioGalleryList(
+                files = audioFiles,
+                storageBytes = audioStorageBytes,
+                selectedIds = selectedAudioIds,
+                viewModel = viewModel,
+                onSelectionChange = { transferId, selected ->
+                    selectedAudioIds = if (selected) {
+                        selectedAudioIds + transferId
+                    } else {
+                        selectedAudioIds - transferId
+                    }
+                },
+                onOpenConversation = onBack,
+                onDeleteSelected = { confirmAudioDeletion = true }
+            )
             else -> FileTransferMediaList(
                 transfers.filter {
                     it.direction == "RECEIVE" && it.state == "COMPLETE" &&
-                        !it.mimeType.startsWith("video/")
+                        !it.mimeType.startsWith("video/") && !it.isMp3Audio
                 },
                 emptyTitle = "Aún no hay documentos",
                 emptyDescription = "Los documentos y otros archivos recibidos aparecerán aquí.",
@@ -205,6 +232,96 @@ fun ConversationMediaScreen(
             )
         }
 
+    }
+    if (confirmAudioDeletion) {
+        val selected = audioFiles.filter { it.transferId in selectedAudioIds }
+        AlertDialog(
+            onDismissRequest = { confirmAudioDeletion = false },
+            title = { Text("Eliminar copias locales") },
+            text = {
+                Text(
+                    "Se eliminarán ${selected.size} archivo(s) de este dispositivo. " +
+                        "No se borrarán las copias de otros participantes."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    selected.forEach { viewModel.deleteLocalFileTransfer(context, it) }
+                    selectedAudioIds = emptySet()
+                    confirmAudioDeletion = false
+                }) { Text("Eliminar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAudioDeletion = false }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun AudioGalleryList(
+    files: List<com.example.jchat.data.local.LocalFileTransfer>,
+    storageBytes: Long,
+    selectedIds: Set<String>,
+    viewModel: AppViewModel,
+    onSelectionChange: (String, Boolean) -> Unit,
+    onOpenConversation: () -> Unit,
+    onDeleteSelected: () -> Unit
+) {
+    if (files.isEmpty()) {
+        EmptyState(
+            "Aún no hay audios",
+            "Los archivos MP3 enviados y recibidos aparecerán aquí."
+        )
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Almacenamiento: ${mediaFileSize(storageBytes)}",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(
+                enabled = selectedIds.isNotEmpty(),
+                onClick = onDeleteSelected
+            ) {
+                Text("Eliminar (${selectedIds.size})")
+            }
+        }
+        androidx.compose.foundation.lazy.LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(files, key = { it.transferId }) { file ->
+                val selectable = file.state in setOf(
+                    "COMPLETE", "CANCELLED", "ERROR", "EXPIRED"
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = file.transferId in selectedIds,
+                        enabled = selectable,
+                        onCheckedChange = { onSelectionChange(file.transferId, it) }
+                    )
+                    Column(Modifier.weight(1f)) {
+                        AudioTransferCard(
+                            transfer = file,
+                            acknowledgedChunks = file.totalChunks
+                                .takeIf { file.state == "COMPLETE" }
+                                ?: 0,
+                            viewModel = viewModel,
+                            modifier = Modifier.fillMaxWidth(),
+                            onOpenConversation = onOpenConversation
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
