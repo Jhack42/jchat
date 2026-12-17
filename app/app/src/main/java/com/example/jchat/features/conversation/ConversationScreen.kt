@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -34,6 +36,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material3.FilledIconButton
@@ -85,7 +89,6 @@ import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.local.VideoCompressionMode
 import com.example.jchat.data.media.ImageAttachmentProcessor
-import com.example.jchat.data.media.ImageAttachmentProcessingException
 import com.example.jchat.data.media.StickerImageProcessor
 import com.example.jchat.data.media.GifImageProcessor
 import com.example.jchat.data.media.FileTransferFiles
@@ -117,6 +120,15 @@ fun ConversationScreen(
     val conversations by viewModel.conversations.collectAsState()
     val fileTransfers by viewModel.fileTransfers.collectAsState()
     val fileTransferProgress by viewModel.fileTransferProgress.collectAsState()
+    val conversationTimeline = remember(messages, fileTransfers) {
+        buildList<ConversationTimelineEntry> {
+            fileTransfers.forEach { add(ConversationTimelineEntry.Transfer(it)) }
+            messages.forEach { add(ConversationTimelineEntry.Message(it)) }
+        }.sortedWith(
+            compareBy<ConversationTimelineEntry> { it.timestamp }
+                .thenBy { it.priority }
+        )
+    }
     val messageSendError by viewModel.messageSendError.collectAsState()
     val messageDeletionError by viewModel.messageDeletionError.collectAsState()
     val localStickers by viewModel.localStickers.collectAsState()
@@ -125,65 +137,101 @@ fun ConversationScreen(
     val gifLibraryError by viewModel.gifLibraryError.collectAsState()
     val title = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
     var draft by remember(id) { mutableStateOf("") }
-    var imagePreparationError by remember(id) { mutableStateOf<String?>(null) }
     var stickerPreparationError by remember(id) { mutableStateOf<String?>(null) }
     var gifPreparationError by remember(id) { mutableStateOf<String?>(null) }
-    var imagePreparationDiagnostic by remember(id) { mutableStateOf<String?>(null) }
-    var diagnosticCopied by remember(id) { mutableStateOf(false) }
     var preparingImage by remember(id) { mutableStateOf(false) }
     var messageToDelete by remember(id) { mutableStateOf<LocalMessage?>(null) }
     var messageDeleteActionError by remember(id) { mutableStateOf<String?>(null) }
     var menuExpanded by remember(id) { mutableStateOf(false) }
     var attachmentPanelOpen by remember(id) { mutableStateOf(false) }
     var pendingVideoUri by remember(id) { mutableStateOf<Uri?>(null) }
+    var selectedMediaUris by remember(id) { mutableStateOf<List<Uri>>(emptyList()) }
+    var mediaCaption by remember(id) { mutableStateOf("") }
+    var mediaSendError by remember(id) { mutableStateOf<String?>(null) }
+    var sendingSelectedMedia by remember(id) { mutableStateOf(false) }
+    var compressSelectedVideos by remember(id) { mutableStateOf(false) }
     var stickerPanelOpen by remember(id) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val clipboardManager = LocalClipboardManager.current
-    LaunchedEffect(diagnosticCopied) {
-        if (diagnosticCopied) {
-            delay(1_500)
-            diagnosticCopied = false
+    val onVideoSelected: (Uri) -> Unit = { uri ->
+        val mode = conversations.firstOrNull { it.id == id }?.videoCompressionMode
+            ?: VideoCompressionMode.ORIGINAL
+        if (mode == VideoCompressionMode.ASK) {
+            pendingVideoUri = uri
+        } else {
+            viewModel.sendFileTransfer(context, id, uri)
         }
     }
-    val imagePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                preparingImage = true
-                imagePreparationError = null
-                imagePreparationDiagnostic = null
-                diagnosticCopied = false
-                try {
-                    val jpeg = withContext(Dispatchers.IO) {
-                        ImageAttachmentProcessor.compressJpeg(context.contentResolver, uri)
-                    }
-                    viewModel.sendImage(id, jpeg)
-                } catch (exception: Exception) {
-                    imagePreparationError = "No se pudo preparar la imagen."
-                    imagePreparationDiagnostic = buildImageAttachmentDiagnostic(
-                        context,
-                        uri,
-                        exception
-                    )
-                } finally {
-                    preparingImage = false
-                }
-            }
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            selectedMediaUris = uris
+            mediaCaption = ""
+            mediaSendError = null
+            compressSelectedVideos =
+                conversations.firstOrNull { it.id == id }?.videoCompressionMode ==
+                    VideoCompressionMode.COMPRESS
         }
     }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val isVideo = FileTransferFiles.isVideo(context.contentResolver, uri)
-            val mode = conversations.firstOrNull { it.id == id }?.videoCompressionMode
-                ?: VideoCompressionMode.ORIGINAL
-            if (isVideo && mode == VideoCompressionMode.ASK) {
-                pendingVideoUri = uri
+            if (FileTransferFiles.isVideo(context.contentResolver, uri)) {
+                onVideoSelected(uri)
             } else {
                 viewModel.sendFileTransfer(context, id, uri)
+            }
+        }
+    }
+    val sendSelectedMedia: () -> Unit = {
+        if (!sendingSelectedMedia) {
+            scope.launch {
+                sendingSelectedMedia = true
+                mediaSendError = null
+                try {
+                    val selected = selectedMediaUris.toList()
+                    selected.forEach { uri ->
+                        val isVideo = withContext(Dispatchers.IO) {
+                            FileTransferFiles.isVideo(context.contentResolver, uri)
+                        }
+                        val job = if (isVideo) {
+                            val mode = conversations.firstOrNull { it.id == id }?.videoCompressionMode
+                                ?: VideoCompressionMode.ORIGINAL
+                            viewModel.sendFileTransfer(
+                                context,
+                                id,
+                                uri,
+                                compressVideo = mode == VideoCompressionMode.ASK &&
+                                    compressSelectedVideos
+                            )
+                        } else {
+                            val jpeg = withContext(Dispatchers.IO) {
+                                ImageAttachmentProcessor.compressJpeg(context.contentResolver, uri)
+                            }
+                            viewModel.sendImage(id, jpeg)
+                        }
+                        requireNotNull(job) { "No se pudo iniciar el envío del adjunto." }.join()
+                        viewModel.messageSendError.value?.let { error(it) }
+                        selectedMediaUris = selectedMediaUris.filterNot { it == uri }
+                    }
+                    val caption = mediaCaption.trim()
+                    if (caption.isNotEmpty()) {
+                        requireNotNull(viewModel.sendMessage(id, caption)) {
+                            "No se pudo enviar el comentario."
+                        }.join()
+                        viewModel.messageSendError.value?.let { error(it) }
+                        mediaCaption = ""
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    mediaSendError =
+                        exception.message ?: "No se pudieron enviar los adjuntos seleccionados."
+                } finally {
+                    sendingSelectedMedia = false
+                }
             }
         }
     }
@@ -238,8 +286,10 @@ fun ConversationScreen(
         viewModel.loadStickers(id)
         viewModel.loadGifs(id)
     }
-    LaunchedEffect(messages.size, id) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(conversationTimeline.size, id) {
+        if (conversationTimeline.isNotEmpty()) {
+            listState.animateScrollToItem(conversationTimeline.lastIndex)
+        }
         viewModel.markVisibleMessagesRead(context, serverOrigin, id)
     }
 
@@ -336,74 +386,49 @@ fun ConversationScreen(
                 vertical = 14.dp
             )
         ) {
-            items(fileTransfers, key = { "transfer-${it.transferId}" }) { transfer ->
-                FileTransferRow(
-                    transfer = transfer,
-                    acknowledgedChunks = fileTransferProgress[transfer.transferId] ?: 0,
-                    onCancel = { viewModel.cancelFileTransfer(transfer) },
-                    onResume = { viewModel.resumeFileTransfer(transfer) },
-                    onOpen = { viewModel.openReceivedFile(context, transfer) }
-                )
-            }
-            items(messages, key = { it.id }) {
-                MessageRow(
-                    message = it,
-                    viewModel = viewModel,
-                    showCopyButton = showDevelopmentTools && developmentSettings.showMessageCopy,
-                    showEncryptionStatus = showDevelopmentTools && developmentSettings.showEncryptionStatus,
-                    onLongPress = {
-                        if (conversations.firstOrNull { conversation -> conversation.id == id }
-                                ?.group == false
-                        ) {
-                            messageDeleteActionError = null
-                            messageToDelete = it
-                        }
-                    }
-                )
-            }
-        }
-        imagePreparationError?.let { error ->
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    error,
-                    Modifier.weight(1f),
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
-                )
-                if (showDevelopmentTools && developmentSettings.showMessageCopy) {
-                    TextButton(
-                        onClick = {
-                            imagePreparationDiagnostic?.let {
-                                clipboardManager.setText(AnnotatedString(it))
-                                diagnosticCopied = true
-                            }
-                        },
-                        enabled = imagePreparationDiagnostic != null
-                    ) {
-                        MaterialSymbol(
-                            if (diagnosticCopied) "check" else "content_copy",
-                            size = 18.sp
+            items(conversationTimeline, key = { it.key }) { entry ->
+                when (entry) {
+                    is ConversationTimelineEntry.Transfer -> {
+                        val transfer = entry.transfer
+                        FileTransferRow(
+                            transfer = transfer,
+                            acknowledgedChunks = fileTransferProgress[transfer.transferId] ?: 0,
+                            viewModel = viewModel,
+                            onCancel = { viewModel.cancelFileTransfer(transfer) },
+                            onResume = { viewModel.resumeFileTransfer(transfer) },
+                            onOpen = { viewModel.openReceivedFile(context, transfer) }
                         )
-                        Text(
-                            if (diagnosticCopied) "Copiado" else "Copiar diagnóstico",
-                            Modifier.padding(start = 6.dp)
+                    }
+                    is ConversationTimelineEntry.Message -> {
+                        val message = entry.message
+                        MessageRow(
+                            message = message,
+                            viewModel = viewModel,
+                            showCopyButton = showDevelopmentTools &&
+                                developmentSettings.showMessageCopy,
+                            showEncryptionStatus = showDevelopmentTools &&
+                                developmentSettings.showEncryptionStatus,
+                            onLongPress = {
+                                if (conversations.firstOrNull { conversation ->
+                                        conversation.id == id
+                                    }?.group == false
+                                ) {
+                                    messageDeleteActionError = null
+                                    messageToDelete = message
+                                }
+                            }
                         )
                     }
                 }
             }
         }
-        if (imagePreparationError == null) {
-            messageSendError?.let { error ->
-                Text(
-                    error,
-                    Modifier.padding(horizontal = 16.dp),
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
+        messageSendError?.let { error ->
+            Text(
+                error,
+                Modifier.padding(horizontal = 16.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
         (messageDeleteActionError ?: messageDeletionError)?.let { error ->
             Text(
@@ -507,12 +532,40 @@ fun ConversationScreen(
             }
         }
     }
+    val selectedVideoCompressionMode = conversations.firstOrNull { it.id == id }?.videoCompressionMode
+        ?: VideoCompressionMode.ORIGINAL
+    if (selectedMediaUris.isNotEmpty() || mediaCaption.isNotEmpty() || sendingSelectedMedia) {
+        MediaSendComposerSheet(
+            context = context,
+            mediaUris = selectedMediaUris,
+            caption = mediaCaption,
+            error = mediaSendError,
+            sending = sendingSelectedMedia,
+            videoCompressionMode = selectedVideoCompressionMode,
+            compressVideos = compressSelectedVideos,
+            onCaptionChange = { mediaCaption = it },
+            onCompressVideosChange = { compressSelectedVideos = it },
+            onRemoveMedia = { uri ->
+                selectedMediaUris = selectedMediaUris.filterNot { it == uri }
+            },
+            onDismiss = {
+                if (!sendingSelectedMedia) {
+                    selectedMediaUris = emptyList()
+                    mediaCaption = ""
+                    mediaSendError = null
+                }
+            },
+            onSend = sendSelectedMedia
+        )
+    }
     if (attachmentPanelOpen) {
         AttachmentPickerSheet(
             onDismiss = { attachmentPanelOpen = false },
             onOpenGallery = {
                 attachmentPanelOpen = false
-                imagePicker.launch("image/*")
+                mediaPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                )
             },
             onOpenFiles = {
                 attachmentPanelOpen = false
@@ -654,39 +707,6 @@ private fun DeleteMessageDialog(
         },
         confirmButton = {}
     )
-}
-
-private fun buildImageAttachmentDiagnostic(
-    context: Context,
-    uri: Uri,
-    exception: Exception
-): String {
-    val processingException = exception as? ImageAttachmentProcessingException
-    var rootCause: Throwable = exception
-    while (rootCause.cause != null && rootCause.cause !== rootCause) {
-        rootCause = requireNotNull(rootCause.cause)
-    }
-    val mimeType = try {
-        context.contentResolver.getType(uri) ?: "unknown"
-    } catch (metadataException: Exception) {
-        "unavailable:${metadataException.javaClass.simpleName}"
-    }
-    val safeMessage = (rootCause.message ?: "(sin mensaje)")
-        .replace(uri.toString(), "<uri>")
-        .replace(Regex("""(?:content|file)://[^\s]+"""), "<uri>")
-        .replace(Regex("""(?i)\b[A-Z]:\\[^\s]+"""), "<path>")
-        .replace(Regex("""(?<![\w])/(?:[^\s]+)"""), "<path>")
-        .replace('\n', ' ')
-        .replace('\r', ' ')
-
-    return listOf(
-        "JChat diagnóstico de adjunto de imagen",
-        "stage=${processingException?.stage ?: "APP_FLOW"}",
-        "uri_scheme=${uri.scheme ?: "unknown"}",
-        "mime_type=$mimeType",
-        "exception_type=${rootCause.javaClass.name}",
-        "exception_message=$safeMessage"
-    ).joinToString("\n")
 }
 
 @Composable
@@ -892,6 +912,24 @@ private fun deliveryIcon(state: String): String = when (state) {
     else -> "error"
 }
 
+private sealed interface ConversationTimelineEntry {
+    val timestamp: Long
+    val key: String
+    val priority: Int
+
+    data class Transfer(val transfer: LocalFileTransfer) : ConversationTimelineEntry {
+        override val timestamp = transfer.createdAt
+        override val key = "transfer-${transfer.transferId}"
+        override val priority = 0
+    }
+
+    data class Message(val message: LocalMessage) : ConversationTimelineEntry {
+        override val timestamp = message.clientCreatedAt.takeIf { it > 0 } ?: message.createdAt
+        override val key = "message-${message.id}"
+        override val priority = 1
+    }
+}
+
 private data class AttachmentOption(
     val title: String,
     val icon: String,
@@ -903,53 +941,105 @@ private data class AttachmentOption(
 private fun FileTransferRow(
     transfer: LocalFileTransfer,
     acknowledgedChunks: Int,
+    viewModel: AppViewModel,
     onCancel: () -> Unit,
     onResume: () -> Unit,
     onOpen: () -> Unit
 ) {
     val progress = if (transfer.totalChunks <= 0) 0f
         else (acknowledgedChunks.toFloat() / transfer.totalChunks).coerceIn(0f, 1f)
-    Surface(
-        Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    val thumbnail by produceState<ImageBitmap?>(
+        null,
+        transfer.transferId,
+        transfer.state,
+        transfer.direction
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                MaterialSymbol(
-                    when {
-                        transfer.state == "PENDING" -> "schedule"
-                        transfer.mimeType.startsWith("video/") -> "videocam"
-                        transfer.mimeType.startsWith("image/") -> "image"
-                        else -> "description"
-                    },
-                    Modifier.padding(end = 10.dp),
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(transfer.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        "${transfer.mimeType} · ${formatTransferSize(transfer.fileSize)} · " +
-                            "${transferStateLabel(transfer.state)} · " +
-                            "$acknowledgedChunks/${transfer.totalChunks}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        value = viewModel.loadFileTransferThumbnail(transfer)?.asImageBitmap()
+    }
+    val isVideo = transfer.mimeType.startsWith("video/")
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = if (transfer.direction == "SEND") {
+            Arrangement.End
+        } else {
+            Arrangement.Start
+        }
+    ) {
+        Surface(
+            Modifier.widthIn(max = 360.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (isVideo) {
+                    Box(
+                        Modifier.fillMaxWidth().heightIn(min = 176.dp, max = 176.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .clickable(
+                                enabled = transfer.direction == "RECEIVE" &&
+                                    transfer.state == "COMPLETE",
+                                onClick = onOpen
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumbnail != null) {
+                            Image(
+                                bitmap = thumbnail!!,
+                                contentDescription = "Vista previa de ${transfer.fileName}",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        } else {
+                            MaterialSymbol(
+                                "videocam",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (transfer.direction == "RECEIVE" && transfer.state == "COMPLETE") {
+                            MaterialSymbol(
+                                "play_circle",
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    MaterialSymbol(
+                        when {
+                            transfer.state == "PENDING" -> "schedule"
+                            isVideo -> "videocam"
+                            transfer.mimeType.startsWith("image/") -> "image"
+                            else -> "description"
+                        },
+                        Modifier.padding(end = 10.dp),
+                        color = MaterialTheme.colorScheme.primary
                     )
+                    Column(Modifier.weight(1f)) {
+                        Text(transfer.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${transfer.mimeType} · ${formatTransferSize(transfer.fileSize)} · " +
+                                "${transferStateLabel(transfer.state)} · " +
+                                "$acknowledgedChunks/${transfer.totalChunks}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (transfer.state in setOf("PENDING", "FAILED", "ERROR")) {
+                        TextButton(onClick = onResume) { Text("Reanudar") }
+                    }
+                    if (transfer.direction == "RECEIVE" && transfer.state == "COMPLETE") {
+                        TextButton(onClick = onOpen) { Text("Abrir") }
+                    }
+                    if (transfer.state !in setOf("COMPLETE", "CANCELLED", "ERROR")) {
+                        TextButton(onClick = onCancel) { Text("Cancelar") }
+                    }
                 }
-                if (transfer.state in setOf("PENDING", "FAILED", "ERROR")) {
-                    TextButton(onClick = onResume) { Text("Reanudar") }
-                }
-                if (transfer.direction == "RECEIVE" && transfer.state == "COMPLETE") {
-                    TextButton(onClick = onOpen) { Text("Abrir") }
-                }
-                if (transfer.state !in setOf("COMPLETE", "CANCELLED", "ERROR")) {
-                    TextButton(onClick = onCancel) { Text("Cancelar") }
-                }
+                androidx.compose.material3.LinearProgressIndicator(
+                    progress = { if (transfer.state == "COMPLETE") 1f else progress },
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                )
             }
-            androidx.compose.material3.LinearProgressIndicator(
-                progress = { if (transfer.state == "COMPLETE") 1f else progress },
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
-            )
         }
     }
 }
@@ -984,6 +1074,166 @@ private val attachmentOptions = listOf(
     AttachmentOption("Evento", "event", 0xFFEF278A),
     AttachmentOption("Imágenes IA", "auto_awesome", 0xFF168AFF)
 )
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MediaSendComposerSheet(
+    context: Context,
+    mediaUris: List<Uri>,
+    caption: String,
+    error: String?,
+    sending: Boolean,
+    videoCompressionMode: VideoCompressionMode,
+    compressVideos: Boolean,
+    onCaptionChange: (String) -> Unit,
+    onCompressVideosChange: (Boolean) -> Unit,
+    onRemoveMedia: (Uri) -> Unit,
+    onDismiss: () -> Unit,
+    onSend: () -> Unit
+) {
+    val videoCount = mediaUris.count { FileTransferFiles.isVideo(context.contentResolver, it) }
+    val imageCount = mediaUris.size - videoCount
+    val selectionSummary = buildList {
+        if (imageCount > 0) add("$imageCount ${if (imageCount == 1) "foto" else "fotos"}")
+        if (videoCount > 0) add("$videoCount ${if (videoCount == 1) "video" else "videos"}")
+    }.joinToString(" · ")
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!sending) onDismiss() },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            Modifier.fillMaxWidth().imePadding().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "Enviar medios",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                selectionSummary.ifBlank { "Comentario" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (mediaUris.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 88.dp, max = 104.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(mediaUris, key = Uri::toString) { uri ->
+                        val isVideo = FileTransferFiles.isVideo(context.contentResolver, uri)
+                        Box(
+                            Modifier.size(88.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            if (isVideo) {
+                                Box(
+                                    Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    MaterialSymbol(
+                                        "videocam",
+                                        size = 34.sp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                AsyncImage(
+                                    model = uri,
+                                    contentDescription = "Imagen seleccionada",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            FilledIconButton(
+                                onClick = { onRemoveMedia(uri) },
+                                enabled = !sending,
+                                modifier = Modifier.align(Alignment.TopEnd).size(28.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.62f),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                MaterialSymbol("close", size = 16.sp, color = Color.White)
+                            }
+                        }
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = caption,
+                onValueChange = onCaptionChange,
+                enabled = !sending,
+                label = { Text("Añade un comentario...") },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 3
+            )
+            if (videoCount > 0) {
+                when (videoCompressionMode) {
+                    VideoCompressionMode.ORIGINAL ->
+                        Text("Los videos se enviarán en su formato original.")
+                    VideoCompressionMode.COMPRESS ->
+                        Text("Los videos se comprimirán antes de enviarse.")
+                    VideoCompressionMode.ASK ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Videos:")
+                            TextButton(
+                                enabled = !sending,
+                                onClick = { onCompressVideosChange(false) }
+                            ) {
+                                if (!compressVideos) {
+                                    MaterialSymbol("check", size = 16.sp)
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text("Original")
+                            }
+                            TextButton(
+                                enabled = !sending,
+                                onClick = { onCompressVideosChange(true) }
+                            ) {
+                                if (compressVideos) {
+                                    MaterialSymbol("check", size = 16.sp)
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text("Comprimir")
+                            }
+                        }
+                }
+            }
+            error?.let {
+                Text(
+                    it,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Button(
+                onClick = onSend,
+                enabled = !sending && (mediaUris.isNotEmpty() || caption.isNotBlank()),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (sending) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    MaterialSymbol("send", size = 20.sp)
+                }
+                Text(
+                    if (sending) "Preparando y enviando..." else if (mediaUris.isEmpty()) {
+                        "Enviar comentario"
+                    } else {
+                        "Enviar (${mediaUris.size})"
+                    },
+                    Modifier.padding(start = 8.dp)
+                )
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

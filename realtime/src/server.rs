@@ -1005,6 +1005,7 @@ fn handle_client_event(
             };
             if sender_identity_id != pending.sender_identity_id
                 || pending.metadata.recipient_identity_id != principal.identity_id
+                || pending.metadata.recipient_device_id != principal.device_id
             {
                 send_transfer_error(outbound, transfer_id, "rejected_forbidden");
                 return Ok(());
@@ -1165,8 +1166,8 @@ fn handle_client_event(
             };
             let is_sender = active.sender_identity_id == principal.identity_id
                 && active.sender_device_id == principal.device_id;
-            let is_receiver =
-                active.accepted_receiver == Some((principal.identity_id, principal.device_id));
+            let is_receiver = active.metadata.recipient_identity_id == principal.identity_id
+                && active.metadata.recipient_device_id == principal.device_id;
             let removed = if is_sender {
                 state.file_transfers.remove_sender_transfer(
                     transfer_id,
@@ -1254,8 +1255,8 @@ fn handle_client_event(
             .json();
             let is_sender = active.sender_identity_id == principal.identity_id
                 && active.sender_device_id == principal.device_id;
-            let is_receiver =
-                active.accepted_receiver == Some((principal.identity_id, principal.device_id));
+            let is_receiver = active.metadata.recipient_identity_id == principal.identity_id
+                && active.metadata.recipient_device_id == principal.device_id;
             let removed = if is_sender {
                 state.file_transfers.remove_sender_transfer(
                     transfer_id,

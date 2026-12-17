@@ -63,8 +63,10 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   preguntar al adjuntar. La compresión usa Media3 Transformer y genera MP4
   H.264/AAC de hasta 720p; solo se envía si el resultado es menor que el original.
 - Galería por conversación con filtros de fotos, videos, documentos y enlaces.
-  Los archivos multimedia y documentos recibidos se muestran desde su copia
-  privada local.
+  Al adjuntar, permite seleccionar hasta diez fotos y videos, revisar la selección
+  y escribir un comentario antes del envío. Los adjuntos se envían individualmente
+  y el comentario como mensaje de texto junto a ellos. Los archivos multimedia y
+  documentos recibidos se muestran desde su copia privada local.
 - Administración de almacenamiento por conversación: ordena imágenes locales
   por tamaño o fecha y permite eliminar mensajes con imágenes seleccionados,
   solo de este dispositivo y tras confirmación. Las copias de otros participantes

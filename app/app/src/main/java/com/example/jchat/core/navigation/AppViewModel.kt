@@ -2,6 +2,8 @@ package com.example.jchat.core.navigation
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
@@ -292,20 +294,20 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    fun sendMessage(conversationId: String, plaintext: String) {
+    fun sendMessage(conversationId: String, plaintext: String): Job? {
         val text = plaintext.trim()
-        if (text.isEmpty()) return
-        sendPayload(conversationId, text, text.toByteArray(Charsets.UTF_8))
+        if (text.isEmpty()) return null
+        return sendPayload(conversationId, text, text.toByteArray(Charsets.UTF_8))
     }
 
-    fun sendImage(conversationId: String, jpeg: ByteArray) {
+    fun sendImage(conversationId: String, jpeg: ByteArray): Job? {
         val payload = try {
             ChatMessagePayload.encodeImage(jpeg)
         } catch (exception: IllegalArgumentException) {
             _messageSendError.value = exception.message ?: "No se pudo preparar la imagen."
-            return
+            return null
         }
-        sendPayload(conversationId, ChatMessagePayload.IMAGE_PLACEHOLDER, payload)
+        return sendPayload(conversationId, ChatMessagePayload.IMAGE_PLACEHOLDER, payload)
     }
 
     suspend fun loadImageAttachment(messageId: String): ByteArray? =
@@ -360,9 +362,9 @@ class AppViewModel : ViewModel() {
         conversationId: String,
         uri: Uri,
         compressVideo: Boolean = false
-    ) {
-        val accountId = activeAccountId ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+    ): Job? {
+        val accountId = activeAccountId ?: return null
+        return viewModelScope.launch(Dispatchers.IO) {
             _messageSendError.value = null
             var copiedPath: String? = null
             var copiedServer: String? = null
@@ -493,6 +495,37 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    suspend fun loadFileTransferThumbnail(transfer: LocalFileTransfer): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (!transfer.mimeType.startsWith("video/") ||
+                (transfer.direction == "RECEIVE" && transfer.state != "COMPLETE")
+            ) {
+                return@withContext null
+            }
+            val file = try {
+                requireNotNull(fileTransferFiles).fileFor(transfer)
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo localizar el video para su vista previa.", exception)
+                return@withContext null
+            }
+            if (!file.isFile) return@withContext null
+
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (exception: RuntimeException) {
+                Log.w(TAG, "No se pudo generar la vista previa del video.", exception)
+                null
+            } finally {
+                try {
+                    retriever.release()
+                } catch (exception: RuntimeException) {
+                    Log.w(TAG, "No se pudo liberar el lector de vista previa del video.", exception)
+                }
+            }
+        }
+
     private fun sendFileTransferStart(transfer: LocalFileTransfer, resume: Boolean) {
         val sent = realtimeClient?.sendFileTransferControl(
             JSONObject()
@@ -567,6 +600,9 @@ class AppViewModel : ViewModel() {
             is RealtimeInboundEvent.FileTransferOffer -> try {
                 receiveFileOffer(store, accountId, event)
             } catch (exception: Exception) {
+                _messageSendError.value =
+                    exception.message ?: "No se pudo recibir la oferta del archivo."
+                Log.w(TAG, "No se pudo aceptar la oferta de transferencia.", exception)
                 sendFileTransferError(
                     event.transferId,
                     "invalid_offer",
@@ -699,8 +735,6 @@ class AppViewModel : ViewModel() {
             ((event.fileSize + event.chunkSize - 1) / event.chunkSize))
         val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
             ?: error("No hay una conversación local con el emisor.")
-        require(conversation.id == event.conversationId)
-        require(conversation.peerDeviceId == event.senderDeviceId)
         var transfer = store.fileTransfer(event.transferId, server, accountId)
         if (transfer == null) {
             val files = requireNotNull(fileTransferFiles)
@@ -710,7 +744,7 @@ class AppViewModel : ViewModel() {
                 transferId = event.transferId,
                 serverOrigin = server,
                 localAccountId = accountId,
-                conversationId = event.conversationId,
+                conversationId = conversation.id,
                 remoteIdentityId = event.senderIdentityId,
                 remoteDeviceId = event.senderDeviceId,
                 fileName = event.fileName.take(240),
@@ -728,9 +762,11 @@ class AppViewModel : ViewModel() {
         } else {
             require(
                 transfer.direction == "RECEIVE" &&
+                    transfer.remoteIdentityId == event.senderIdentityId &&
+                    transfer.remoteDeviceId == event.senderDeviceId &&
                     transfer.fileSize == event.fileSize &&
                     transfer.fileSha256 == event.fileSha256 &&
-                    transfer.conversationId == event.conversationId
+                    transfer.conversationId == conversation.id
             ) { "Los metadatos de reanudación no coinciden." }
             if (
                 transfer.state != "COMPLETE" &&
@@ -1774,10 +1810,10 @@ class AppViewModel : ViewModel() {
         storedPayload: ByteArray = payload,
         sticker: LocalSticker? = null,
         gif: LocalGif? = null
-    ) {
-        val accountId = activeAccountId ?: return
+    ): Job? {
+        val accountId = activeAccountId ?: return null
 
-        viewModelScope.launch(Dispatchers.IO) {
+        return viewModelScope.launch(Dispatchers.IO) {
             var pendingMessageId: String? = null
             var pendingStore: SqlCipherChatStore? = null
             _messageSendError.value = null

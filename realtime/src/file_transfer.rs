@@ -144,7 +144,9 @@ impl FileTransferRegistry {
             .get_mut(&transfer_id)
             .ok_or(TransferError::Unknown)?;
         transfer.last_activity = Instant::now();
-        if transfer.metadata.recipient_identity_id != receiver_identity_id {
+        if transfer.metadata.recipient_identity_id != receiver_identity_id
+            || transfer.metadata.recipient_device_id != receiver_device_id
+        {
             return Err(TransferError::Unauthorized);
         }
         match transfer.accepted_receiver {
@@ -189,7 +191,11 @@ impl FileTransferRegistry {
         }
         self.transfers
             .remove_if(&transfer_id, |_, transfer| {
-                transfer.accepted_receiver == Some((receiver_identity_id, receiver_device_id))
+                transfer.metadata.recipient_identity_id == receiver_identity_id
+                    && transfer.metadata.recipient_device_id == receiver_device_id
+                    && (transfer.accepted_receiver.is_none()
+                        || transfer.accepted_receiver
+                            == Some((receiver_identity_id, receiver_device_id)))
             })
             .map(|(_, transfer)| transfer)
             .ok_or(TransferError::Unauthorized)
@@ -461,6 +467,10 @@ mod tests {
         item.file_size = 21;
         item.total_chunks = 6;
         registry.register(item.clone(), sender, device, 1).unwrap();
+        assert!(matches!(
+            registry.accept(item.transfer_id, receiver, Uuid::new_v4()),
+            Err(TransferError::Unauthorized)
+        ));
         registry
             .accept(item.transfer_id, receiver, receiver_device)
             .unwrap();
@@ -480,6 +490,7 @@ mod tests {
                     .unwrap()
             );
         }
+
         assert_eq!(
             registry.reserve_chunk(item.transfer_id, sender, device, 4, &"a".repeat(64)),
             Err(TransferError::WindowFull)
@@ -516,6 +527,30 @@ mod tests {
             registry.register(item, Uuid::new_v4(), device, 1),
             Err(TransferError::Conflict)
         );
+    }
+
+    #[test]
+    fn intended_recipient_can_reject_before_acceptance() {
+        let registry = FileTransferRegistry::default();
+        let sender = Uuid::from_u128(9);
+        let sender_device = Uuid::from_u128(10);
+        let recipient = Uuid::from_u128(2);
+        let recipient_device = Uuid::from_u128(3);
+        let item = metadata();
+        registry
+            .register(item.clone(), sender, sender_device, 1)
+            .unwrap();
+
+        assert!(matches!(
+            registry.remove_receiver_transfer(item.transfer_id, recipient, Uuid::new_v4()),
+            Err(TransferError::Unauthorized)
+        ));
+        assert!(
+            registry
+                .remove_receiver_transfer(item.transfer_id, recipient, recipient_device)
+                .is_ok()
+        );
+        assert!(registry.get(item.transfer_id).is_none());
     }
 
     #[test]
