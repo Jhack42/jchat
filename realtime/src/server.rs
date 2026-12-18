@@ -724,11 +724,6 @@ fn handle_call_event(
                             &event,
                         );
                     }
-                    tracing::info!(
-                        event = "CALL_INVITE_RELAYED",
-                        call_id = %envelope.call_id,
-                        recipient_identity_id = %routed_envelope.recipient_identity_id
-                    );
                 }
                 Ok(_) => send_call_error(
                     outbound,

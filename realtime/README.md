@@ -354,6 +354,12 @@ llamada perdida/recibida/rechazada deberán pasar por el pipeline de mensajes y
 respetar la política activa (`NONE` actualmente), sin convertir el estado
 WebRTC en historial.
 
+La configuración Android actual consulta `stun.l.google.com:19302/UDP`.
+Después, ICE intenta transportar el audio directamente entre los dispositivos
+por UDP; esos flujos no atraviesan NGINX ni Rust. No hay un puerto multimedia de
+JChat que abrir ni un TURN TCP/TLS de respaldo configurado. La conectividad
+depende de que las redes permitan STUN saliente y el tráfico P2P negociado.
+
 ## Metadatos de fotos de perfil — Fase 1
 
 Esta fase solo sincroniza manifiestos JSON firmados: identidad propietaria,
