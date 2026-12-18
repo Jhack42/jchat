@@ -179,6 +179,26 @@ Las notificaciones de llamada (por ejemplo, llamada perdida) aún no se generan
 como mensajes; cuando se implementen deberán usar el pipeline de mensajes y la
 política de persistencia activa, que actualmente es `NONE`.
 
+## Llamadas de voz — estado de integración
+
+Las invitaciones y la señalización usan el WebSocket Realtime existente; Rust
+mantiene temporalmente el estado de cada llamada en RAM. Android tiene una capa
+`CallManager`/`WebRtcClient` para voz, permisos de micrófono, SDP, candidatos
+ICE, mute/altavoz, detección de cambios de red y reinicio ICE. El audio viaja
+por WebRTC con DTLS-SRTP; esto cifra el transporte, pero no equivale a E2EE.
+SDP y candidatos ICE se mantienen en memoria, no se escriben en la base local y
+JChat no los registra deliberadamente en sus logs.
+
+La configuración actual usa STUN público y no incluye TURN, por lo que la
+conexión directa no está garantizada en redes con NAT/firewalls restrictivos.
+La llamada solo está integrada mientras la app está activa; todavía no hay
+servicio foreground de llamadas, notificación de llamada entrante en segundo
+plano, credenciales TURN, videollamadas ni prueba entre dispositivos físicos.
+Por ello, la voz está implementada en código pero aún no se certifica como
+funcional en producción. `call_connected` es un reporte autenticado del cliente:
+Rust valida participantes y transición, pero no puede verificar el estado real
+del PeerConnection remoto.
+
 ## Estado de mensajería y límites
 
 La pantalla de conversación guarda los mensajes localmente y los transmite
@@ -289,9 +309,9 @@ están implementados. La sección de enlaces se deriva del texto local:
 - APIs de conversación/destinatarios en Quarkus y entrega pendiente duradera;
 - conexiones WebSocket simultáneas a varios servidores;
 - alta y administración funcional de grupos;
-- WebRTC de voz/video — pendiente. Android ya almacena permisos y bloqueos en
-  SQLCipher, procesa los eventos de llamada de Realtime y rechaza invitaciones
-  no autorizadas; la transmisión multimedia todavía no está implementada;
+- WebRTC de voz: integración de audio y señalización implementada, pendiente de
+  validación real en dos dispositivos y de TURN/segundo plano; videollamadas
+  todavía pendientes. Los permisos y bloqueos locales permanecen en SQLCipher;
 - sincronización del perfil, privacidad y preferencias de notificaciones.
 
 La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.

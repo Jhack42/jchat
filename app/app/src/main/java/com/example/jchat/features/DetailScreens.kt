@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +44,8 @@ import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.navigation.MessageDeletionDiagnostic
 import com.example.jchat.core.navigation.FileTransferDiagnostic
+import com.example.jchat.data.call.CallManager
+import com.example.jchat.data.call.CallUiStatus
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.push.ChatNotificationPublisher
@@ -1129,12 +1132,49 @@ fun MyProfileScreen(
 }
 
 @Composable
-fun CallScreen(route: String, onBack: () -> Unit) {
+internal fun CallScreen(
+    route: String,
+    callManager: CallManager,
+    onBack: () -> Unit
+) {
     val videoCall = route.startsWith("video:")
-    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+    val incoming = route.startsWith("call:incoming-")
+    val conversationId = route.substringAfter(':').takeUnless { it.startsWith("incoming-") }.orEmpty()
+    val context = LocalContext.current
+    val callState by callManager.state.collectAsState()
+    var microphonePermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var permissionError by remember { mutableStateOf<String?>(null) }
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        microphonePermission = granted
+        if (granted) {
+            permissionError = null
+            if (incoming) callManager.acceptIncoming()
+            else callManager.startOutgoing(conversationId)
+        } else {
+            permissionError = "Se necesita permiso de micrófono para realizar la llamada."
+            if (incoming) callManager.rejectIncoming()
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         MaterialSymbol(
             "arrow_back",
-            Modifier.align(Alignment.Start).clickable(onClick = onBack).padding(20.dp),
+            Modifier.align(Alignment.Start).clickable {
+                if (!videoCall) callManager.endCall()
+                onBack()
+            }.padding(12.dp),
             color = MaterialTheme.colorScheme.primary
         )
         MaterialSymbol(
@@ -1144,10 +1184,68 @@ fun CallScreen(route: String, onBack: () -> Unit) {
             color = MaterialTheme.colorScheme.primary
         )
         Text(
-            if (videoCall) "Las videollamadas aún no están disponibles."
-            else "Las llamadas de voz aún no están disponibles.",
-            Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            when {
+                videoCall -> "Las videollamadas aún no están disponibles."
+                callState != null -> callState?.message.orEmpty()
+                incoming -> "Llamada entrante"
+                else -> "Llamada de voz"
+            },
+            Modifier.padding(horizontal = 12.dp, vertical = 20.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.titleMedium
         )
+        permissionError?.let {
+            Text(
+                it,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        when {
+            videoCall -> Unit
+            incoming && callState == null -> {
+                Text("La invitación ya no está disponible.")
+                Button(onClick = onBack) { Text("Cerrar") }
+            }
+            incoming && callState?.status == CallUiStatus.INCOMING_RINGING -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Button(onClick = callManager::rejectIncoming) { Text("Rechazar") }
+                    Button(onClick = {
+                        if (microphonePermission) callManager.acceptIncoming()
+                        else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }) { Text("Responder") }
+                }
+            }
+            callState?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED) -> {
+                Button(onClick = onBack) { Text("Cerrar") }
+            }
+            callState?.status == null -> {
+                Button(onClick = {
+                    if (microphonePermission) callManager.startOutgoing(conversationId)
+                    else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }) {
+                    Text(if (callState?.status == CallUiStatus.FAILED) "Reintentar" else "Llamar")
+                }
+            }
+            else -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = callManager::toggleMicrophone) {
+                        Text(if (callState?.microphoneMuted == true) "Activar micrófono" else "Silenciar")
+                    }
+                    Button(onClick = callManager::toggleSpeaker) {
+                        Text(if (callState?.speakerEnabled == true) "Auricular" else "Altavoz")
+                    }
+                }
+                Button(
+                    onClick = {
+                        callManager.endCall()
+                        onBack()
+                    },
+                    modifier = Modifier.padding(top = 20.dp)
+                ) {
+                    Text(if (incoming) "Finalizar llamada" else "Colgar")
+                }
+            }
+        }
     }
 }

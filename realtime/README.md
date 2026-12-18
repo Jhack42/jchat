@@ -267,49 +267,68 @@ del archivo viaja únicamente en frames binarios y Rust no la registra ni guarda
 
 ## Señalización de llamadas — Fase 1 y 2
 
-Rust incluye una primera implementación de señalización de llamadas de voz y
-video. La implementación conserva exclusivamente el estado temporal de la
-llamada en RAM dentro de la instancia actual del gateway. No añade tablas,
-migraciones, PostgreSQL, grabaciones, historial ni persistencia de SDP o
-candidatos ICE.
+Rust conserva exclusivamente el estado temporal de señalización en RAM dentro
+de la instancia actual del gateway. No añade tablas, migraciones, PostgreSQL,
+grabaciones, historial ni persistencia de SDP o candidatos ICE.
 
 Los eventos son independientes de mensajería y archivos. Usan una envoltura
 versionada con `protocol_version`, `call_id`, `event_id`, identidades,
 dispositivos, `kind` (`VOICE` o `VIDEO`), fechas de creación y expiración.
 Los eventos de cliente admitidos son `call_invite`, `call_ringing`,
 `call_accept`, `call_reject`, `call_busy`, `call_offer`, `call_answer`,
-`ice_candidate`, `call_end`, `call_cancel` y `call_timeout`.
-El gateway también puede enviar `call_invitation_cancelled` a los dispositivos
-invitados que no ganaron la aceptación multidispositivo.
+`ice_candidate`, `call_end`, `call_cancel`, `call_timeout` y
+`call_heartbeat` y `call_connected`. El gateway también puede enviar
+`call_invitation_cancelled` a los dispositivos invitados que no ganaron la
+aceptación multidispositivo, y `call_timeout` al vencer una invitación, el
+lease activo o la ventana de recuperación.
 
 Rust valida el JWT, la identidad y el dispositivo del remitente. También
 verifica participantes, tipo de llamada, protocolo, expiración, duplicados y
 transiciones permitidas. Los códigos de error incluyen
 `call_not_found`, `call_already_accepted`, `call_invalid_state`,
 `call_invalid_participant`, `call_duplicate_event`, `call_recipient_offline`,
-`call_permission_denied` y `call_protocol_invalid`.
+`call_permission_denied`, `call_protocol_invalid`,
+`call_capacity_exceeded` y `call_rate_limited`.
 
 La máquina de estados RAM contiene `RINGING`, `CONNECTING`, `CONNECTED`,
 `RECONNECTING`, `ENDED`, `REJECTED`, `CANCELLED`, `TIMEOUT`, `BUSY` y
 `FAILED`. El primer dispositivo que acepta adquiere la llamada dentro del
-registro protegido por mutex. Las aceptaciones posteriores son rechazadas.
+registro protegido por mutex. Las aceptaciones posteriores se rechazan.
 Los demás dispositivos invitados reciben `call_invitation_cancelled`.
+Cada dispositivo tiene una sola respuesta definitiva; responder otra vez o
+aceptar tras rechazar no cambia el resultado. Rust envía `call_reject` o
+`call_busy` al emisor original cuando todos los dispositivos han respondido.
 
-Los rechazos individuales no finalizan la llamada si quedan otros dispositivos
-pendientes. Si todos terminan como rechazados, Rust informa `call_rejected`;
-si aparece ocupación entre las respuestas terminales, informa `call_busy`.
-Las llamadas se eliminan al expirar y al reiniciar el proceso. Aún hay dos
-limitaciones de ciclo de vida por resolver en Rust: aceptar no renueva el
-`expires_at` inicial de la invitación, por lo que una llamada aceptada puede
-expirar en ese mismo plazo; además, desconectar un participante elimina la
-llamada inmediatamente, sin ventana de recuperación de WebSocket.
-La deduplicación se limpia por TTL, pero todavía no tiene un límite explícito
-de cantidad de `event_id`.
+La expiración de la invitación y el lease de la llamada aceptada son
+independientes. Los valores iniciales son 30 segundos para la invitación, 120
+segundos para el lease activo, 30 segundos de tolerancia a desconexión WebSocket
+y un segundo entre limpiezas. Se configuran con
+`REALTIME_CALL_INVITATION_TTL_SECONDS`,
+`REALTIME_CALL_ACTIVE_LEASE_SECONDS`,
+`REALTIME_CALL_RECOVERY_GRACE_SECONDS` y
+`REALTIME_CALL_CLEANUP_INTERVAL_SECONDS`. El lease debe ser mayor que el
+timeout de heartbeat WebSocket configurado.
 
-Actualmente esta coordinación no está distribuida: la selección atómica solo
-funciona dentro de una instancia Rust. Varias réplicas detrás de un balanceador
-no compartirán llamadas activas; se necesita sticky routing o coordinación
-distribuida en una futura instalación con varias instancias.
+Los pong de WebSocket de mensajería no renuevan un lease de llamada. Una llamada
+activa debe enviar `call_heartbeat` desde su ciclo de vida; Rust valida que la
+identidad y dispositivo autenticados sean participantes y que el dispositivo
+receptor sea el que ganó la aceptación. Se limita cada participante a un
+heartbeat cada 10 segundos. Reenviar oferta, respuesta o candidato ICE también
+renueva el lease. `call_connected` valida y cambia el estado de señalización a
+`CONNECTED`, pero es un reporte del participante: Rust no puede inspeccionar ni
+certificar el estado multimedia real del PeerConnection.
+
+Una desconexión temporal conserva el estado durante la ventana de recuperación;
+reconectar dentro de ella restaura la llamada. Una reconexión posterior no la
+revive. Rust controla los timeouts y notifica únicamente a dispositivos
+conectados; bajo `NONE` no conserva invitaciones pendientes. Las llamadas se
+eliminan al terminar, vencer sus límites o reiniciarse el proceso.
+
+El registro admite como máximo 4.096 llamadas y 524.288 `event_id` deduplicados
+durante una ventana de 10 minutos. Al alcanzar un límite, Rust rechaza nuevos
+eventos con `call_capacity_exceeded` en vez de permitir crecimiento ilimitado.
+La coordinación es atómica dentro de una instancia Rust; varias réplicas no
+compartirán llamadas sin sticky routing o coordinación distribuida.
 
 Android conserva permisos y bloqueos en `call_access_rules` dentro de su base
 local SQLCipher, con ámbito de servidor, cuenta e identidad. Una regla ausente
@@ -326,16 +345,14 @@ por lo que este control no constituye autorización impuesta por el servidor.
 Si el destinatario no tiene dispositivos conectados, Rust responde
 `call_recipient_offline`; no conserva una invitación pendiente bajo `NONE`.
 
-Android interpreta los eventos `call_*` y mantiene los datos de señalización
-solo en memoria. WebRTC multimedia todavía no está implementado, por lo que las
-llamadas de voz/video no son funcionales de extremo a extremo. TURN,
-credenciales temporales, servicio en segundo plano y notificaciones de llamada
-también siguen pendientes.
-
-La señalización no equivale a notificaciones de llamada en el sistema de
-mensajes. Aún no se generan mensajes de llamada perdida/recibida/rechazada; al
-implementarlos deberán pasar por el pipeline de mensajes y respetar la política
-activa (`NONE` actualmente), sin convertir el estado WebRTC en historial.
+Android ya tiene señalización y una capa WebRTC para audio con heartbeat,
+detección de cambios de red y reinicio ICE. La validación entre dispositivos
+físicos sigue pendiente; sin TURN la conexión P2P no funciona en todas las
+combinaciones de NAT/firewall. Videollamadas, credenciales TURN, servicio en
+segundo plano y notificaciones de llamada siguen pendientes. Los eventos de
+llamada perdida/recibida/rechazada deberán pasar por el pipeline de mensajes y
+respetar la política activa (`NONE` actualmente), sin convertir el estado
+WebRTC en historial.
 
 ## Metadatos de fotos de perfil — Fase 1
 

@@ -27,15 +27,18 @@ import com.example.jchat.data.local.StoredMessageSticker
 import com.example.jchat.data.local.StoredMessageGif
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.local.CallAccessRule
+import com.example.jchat.data.call.CallSignalingClient
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.IdentityKeyService
 import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.auth.RealtimeMessagePolicy
+import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
 import com.example.jchat.data.realtime.CallEventType
+import com.example.jchat.data.realtime.CallKind
 import com.example.jchat.data.realtime.CallSignal
 import com.example.jchat.data.realtime.FileTransferProtocol
 import com.example.jchat.data.realtime.ProfileAvatarManifest
@@ -147,7 +150,7 @@ private data class CallRuleScope(
     val peerIdentityId: String
 )
 
-class AppViewModel : ViewModel() {
+class AppViewModel : ViewModel(), CallSignalingClient {
     private var chatStore: SqlCipherChatStore? = null
     private var appContext: Context? = null
     private var localProfilePhotoStore: LocalProfilePhotoStore? = null
@@ -217,6 +220,9 @@ class AppViewModel : ViewModel() {
     val activeCallSignal: StateFlow<CallSignal?> = _activeCallSignal.asStateFlow()
     private val _callSignals = MutableSharedFlow<CallSignal>(extraBufferCapacity = 16)
     val callSignals: SharedFlow<CallSignal> = _callSignals.asSharedFlow()
+    private val _callErrors =
+        MutableSharedFlow<RealtimeInboundEvent.Error>(extraBufferCapacity = 16)
+    val callErrors: SharedFlow<RealtimeInboundEvent.Error> = _callErrors.asSharedFlow()
 
     fun attachLocalStore(
         store: SqlCipherChatStore,
@@ -327,6 +333,112 @@ class AppViewModel : ViewModel() {
                 scope.ownerIdentityId,
                 scope.peerIdentityId
             )
+        }
+    }
+
+    override suspend fun startVoiceCall(conversationId: String): CallSignal {
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        ensureLocalRealtimeIdentity()
+        check(_activeCallSignal.value == null) { "Ya hay una llamada en curso." }
+        val conversation = withContext(Dispatchers.IO) {
+            requireNotNull(chatStore).conversations(accountId)
+                .firstOrNull { it.id == conversationId }
+        } ?: error("No se encontró la conversación local.")
+        require(!conversation.group) { "Las llamadas solo están disponibles en chats directos." }
+        val conversationServer = withContext(Dispatchers.IO) {
+            requireNotNull(chatStore).conversationServerOrigin(conversationId, accountId)
+        }
+        check(
+            ServerConfigStore.normalizeServerUrl(conversationServer) ==
+                ServerConfigStore.normalizeServerUrl(
+                    requireNotNull(realtimeServerUrl) {
+                        "No hay un servidor Realtime activo."
+                    }
+                )
+        ) { "La conversación pertenece a otro servidor." }
+        val peerIdentityId = requireNotNull(conversation.peerIdentityId) {
+            "El contacto no tiene una identidad Realtime asociada."
+        }
+        UUID.fromString(peerIdentityId)
+        val senderIdentityId = requireNotNull(localIdentityId) {
+            "La cuenta no tiene una identidad Realtime activa."
+        }
+        val senderDeviceId = requireNotNull(localDeviceId) {
+            "La cuenta no tiene un dispositivo Realtime activo."
+        }
+        val client = requireNotNull(realtimeClient) {
+            "La conexión Realtime no está disponible."
+        }
+        val createdAt = System.currentTimeMillis()
+        val invite = CallSignal(
+            type = CallEventType.INVITE,
+            protocolVersion = com.example.jchat.data.realtime.CALL_PROTOCOL_VERSION,
+            callId = UUID.randomUUID().toString(),
+            eventId = UUID.randomUUID().toString(),
+            senderIdentityId = senderIdentityId,
+            senderDeviceId = senderDeviceId,
+            recipientIdentityId = peerIdentityId,
+            recipientDeviceId = null,
+            kind = CallKind.VOICE,
+            createdAt = createdAt,
+            expiresAt = createdAt + 30_000,
+            payload = null
+        )
+        _activeCallSignal.value = invite
+        _callSignals.tryEmit(invite)
+        check(
+            client.sendCallSignal(
+                type = CallEventType.INVITE,
+                callId = invite.callId,
+                recipientIdentityId = peerIdentityId,
+                recipientDeviceId = null,
+                kind = invite.kind,
+                createdAt = invite.createdAt,
+                expiresAt = invite.expiresAt
+            )
+        ) {
+            clearActiveCall(invite.callId)
+            throw IllegalStateException("No se pudo enviar la invitación de llamada.")
+        }
+        return invite
+    }
+
+    override fun isIncomingCall(signal: CallSignal): Boolean =
+        signal.recipientIdentityId == localIdentityId &&
+            signal.recipientDeviceId == localDeviceId
+
+    override fun sendCallEvent(
+        type: CallEventType,
+        context: CallSignal,
+        payload: JSONObject?
+    ): Boolean {
+        val localSender = context.senderIdentityId == localIdentityId &&
+            context.senderDeviceId == localDeviceId
+        val recipientIdentityId = if (localSender) {
+            context.recipientIdentityId
+        } else {
+            context.senderIdentityId
+        }
+        val recipientDeviceId = if (localSender) {
+            context.recipientDeviceId
+        } else {
+            context.senderDeviceId
+        }
+        return realtimeClient?.sendCallSignal(
+            type = type,
+            callId = context.callId,
+            recipientIdentityId = recipientIdentityId,
+            recipientDeviceId = recipientDeviceId,
+            kind = context.kind,
+            createdAt = context.createdAt,
+            expiresAt = context.expiresAt,
+            payload = payload
+        ) ?: false
+    }
+
+    override fun clearActiveCall(callId: String) {
+        if (_activeCallSignal.value?.callId == callId) {
+            _activeCallSignal.value = null
         }
     }
 
@@ -1198,6 +1310,17 @@ class AppViewModel : ViewModel() {
             }
             if (!authorized) {
                 rejectCallInvite(signal)
+                return
+            }
+            if (_activeCallSignal.value?.callId?.let { it != signal.callId } == true) {
+                if (realtimeClient?.sendCallResponse(
+                        CallEventType.BUSY,
+                        signal,
+                        JSONObject().put("reason", "busy")
+                    ) != true
+                ) {
+                    Log.w(TAG, "No se pudo responder ocupado a una segunda llamada.")
+                }
                 return
             }
             if (realtimeClient?.sendCallResponse(CallEventType.RINGING, signal) != true) {
@@ -3159,6 +3282,9 @@ class AppViewModel : ViewModel() {
                 }
                 when (event) {
                     is RealtimeInboundEvent.Error -> {
+                        if (event.code.startsWith("call_")) {
+                            _callErrors.tryEmit(event)
+                        }
                         if (event.code.contains("message_deletion")) {
                             val latest = _messageDeletionDiagnostics.value.firstOrNull()
                             if (latest != null && latest.status != "CONFIRMED") {

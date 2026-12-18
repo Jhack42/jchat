@@ -55,6 +55,8 @@ import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimePresenceStatus
 import com.example.jchat.data.realtime.RealtimePresenceClient
+import com.example.jchat.data.call.CallManager
+import com.example.jchat.data.call.CallUiStatus
 import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.settings.ThemeModeStore
@@ -578,6 +580,24 @@ private fun AuthenticatedJChatApp(
     onThemeChange: (Boolean?) -> Unit,
     onConnectServer: (String, (Boolean) -> Unit) -> Unit
 ) {
+    val context = LocalContext.current
+    val callManager = remember(context, activeAccountId) {
+        CallManager(context.applicationContext, appViewModel)
+    }
+    val callState by callManager.state.collectAsState()
+    val activeCallSignal by appViewModel.activeCallSignal.collectAsState()
+    LaunchedEffect(callManager, appViewModel.callSignals) {
+        callManager.collectSignals(
+            appViewModel.callSignals,
+            appViewModel.callErrors
+        )
+    }
+    LaunchedEffect(callManager, activeCallSignal) {
+        callManager.observeActiveSignal(activeCallSignal)
+    }
+    DisposableEffect(callManager) {
+        onDispose { callManager.close() }
+    }
     val navController = rememberNavController()
     var mediaPickerTab by rememberSaveable { mutableIntStateOf(0) }
     val activity = LocalContext.current as? Activity
@@ -598,7 +618,20 @@ private fun AuthenticatedJChatApp(
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
+    val callRouteName = entry?.arguments?.getString("name")
     val showNavigation = route in destinations.map { it.route }
+    LaunchedEffect(callState?.callId, callState?.status, callRouteName) {
+        val activeCall = callState
+        if (
+            activeCall?.isIncoming == true &&
+            activeCall.status == CallUiStatus.INCOMING_RINGING &&
+            callRouteName != "incoming-${activeCall.callId}"
+        ) {
+            navController.navigate("call/incoming-${activeCall.callId}") {
+                launchSingleTop = true
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -908,10 +941,16 @@ private fun AuthenticatedJChatApp(
                 }
             }
             composable("call/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {
-                CallScreen("call:${it.arguments?.getString("name")}") { navController.popBackStack() }
+                CallScreen(
+                    "call:${it.arguments?.getString("name")}",
+                    callManager
+                ) { navController.popBackStack() }
             }
             composable("video/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {
-                CallScreen("video:${it.arguments?.getString("name")}") { navController.popBackStack() }
+                CallScreen(
+                    "video:${it.arguments?.getString("name")}",
+                    callManager
+                ) { navController.popBackStack() }
             }
         }
     }

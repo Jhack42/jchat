@@ -883,6 +883,7 @@ class RealtimePresenceClient {
             "call_end",
             "call_cancel",
             "call_timeout",
+            "call_connected",
             "call_invitation_cancelled" -> {
                 val type = CallEventType.fromWire(event.getString("type"))
                 val protocolVersion = event.getInt("protocol_version")

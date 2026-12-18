@@ -117,10 +117,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
                 notify_expired_call(&call_cleanup_state, call, now);
             }
             if !expired_calls.is_empty() {
-                tracing::info!(
-                    event = "CALL_EXPIRED",
-                    expired_calls = expired_calls.len()
-                );
+                tracing::info!(event = "CALL_EXPIRED", expired_calls = expired_calls.len());
             }
         }
     });
@@ -231,11 +228,9 @@ async fn handle_socket(
         let _ = sink.send(Message::Close(None)).await;
         return;
     }
-    state.calls.participant_reconnected(
-        principal.identity_id,
-        principal.device_id,
-        now_millis(),
-    );
+    state
+        .calls
+        .participant_reconnected(principal.identity_id, principal.device_id, now_millis());
     state.presence.notify_online(
         principal.identity_id,
         principal.device_id,
@@ -320,19 +315,17 @@ async fn handle_socket(
         }
     }
 
-    let device_disconnected = state
-        .connections
-        .unregister(principal.identity_id, principal.device_id, connection_id);
+    let device_disconnected =
+        state
+            .connections
+            .unregister(principal.identity_id, principal.device_id, connection_id);
     if device_disconnected {
         let affected_calls = state
             .calls
             .participant_disconnected(principal.identity_id, principal.device_id)
             .len();
         if affected_calls > 0 {
-            tracing::info!(
-                event = "CALL_PARTICIPANT_DISCONNECTED",
-                affected_calls
-            );
+            tracing::info!(event = "CALL_PARTICIPANT_DISCONNECTED", affected_calls);
         }
     }
     let _ = sink.close().await;
@@ -753,26 +746,27 @@ fn handle_call_event(
                 .calls
                 .ringing(&envelope, principal.identity_id, principal.device_id)
             {
-                Ok(_) => {
+                Ok(CallOutcome::Ringing {
+                    sender_identity_id,
+                    sender_device_id,
+                }) => {
                     let mut outgoing = envelope.clone();
-                    outgoing.recipient_identity_id = state
-                        .calls
-                        .sender_for_call(envelope.call_id)
-                        .map(|s| s.0)
-                        .unwrap_or(envelope.recipient_identity_id);
+                    outgoing.recipient_identity_id = sender_identity_id;
+                    outgoing.recipient_device_id = Some(sender_device_id);
                     let event = ServerEvent::CallRinging {
                         envelope: call_server_envelope(
                             principal,
                             &outgoing,
-                            Some(principal.device_id),
+                            Some(sender_device_id),
                         ),
                         payload,
                     }
                     .json();
-                    if let Some(sender) = state.calls.sender_for_call(envelope.call_id) {
-                        state.connections.deliver(sender.0, sender.1, &event);
-                    }
+                    state
+                        .connections
+                        .deliver(sender_identity_id, sender_device_id, &event);
                 }
+                Ok(_) => {}
                 Err(error) => {
                     let (code, message) = call_error_code(error);
                     send_call_error(outbound, code, message);
@@ -785,41 +779,42 @@ fn handle_call_event(
                 .accept(&envelope, principal.identity_id, principal.device_id)
             {
                 Ok(CallOutcome::Accepted {
-                    recipient_device_id,
+                    sender_identity_id,
+                    sender_device_id,
+                    recipient_identity_id,
+                    recipient_device_id: _,
                     cancelled_devices,
                 }) => {
                     let mut outgoing = envelope.clone();
-                    if let Some((sender_identity_id, _)) =
-                        state.calls.sender_for_call(envelope.call_id)
-                    {
-                        outgoing.recipient_identity_id = sender_identity_id;
-                    }
+                    outgoing.recipient_identity_id = sender_identity_id;
+                    outgoing.recipient_device_id = Some(sender_device_id);
                     let accept = ServerEvent::CallAccept {
                         envelope: call_server_envelope(
                             principal,
                             &outgoing,
-                            Some(recipient_device_id),
+                            Some(sender_device_id),
                         ),
                         payload: payload.clone(),
                     }
                     .json();
-                    if let Some(call_sender) = state.calls.sender_for_call(envelope.call_id) {
-                        state
-                            .connections
-                            .deliver(call_sender.0, call_sender.1, &accept);
-                    }
+                    state
+                        .connections
+                        .deliver(sender_identity_id, sender_device_id, &accept);
                     for cancelled_device in cancelled_devices {
+                        let mut cancelled_route = envelope.clone();
+                        cancelled_route.recipient_identity_id = recipient_identity_id;
+                        cancelled_route.recipient_device_id = Some(cancelled_device);
                         let cancelled = ServerEvent::CallInvitationCancelled {
                             envelope: call_server_envelope(
                                 principal,
-                                &envelope,
+                                &cancelled_route,
                                 Some(cancelled_device),
                             ),
                             payload: None,
                         }
                         .json();
                         state.connections.deliver(
-                            envelope.recipient_identity_id,
+                            recipient_identity_id,
                             cancelled_device,
                             &cancelled,
                         );
@@ -877,11 +872,7 @@ fn handle_call_event(
                 outgoing.recipient_identity_id = sender_identity_id;
                 outgoing.recipient_device_id = Some(sender_device_id);
                 let event = ServerEvent::CallBusy {
-                    envelope: call_server_envelope(
-                        principal,
-                        &outgoing,
-                        Some(sender_device_id),
-                    ),
+                    envelope: call_server_envelope(principal, &outgoing, Some(sender_device_id)),
                     payload,
                 }
                 .json();
@@ -908,11 +899,14 @@ fn handle_call_event(
                     recipient_device_id,
                     payload,
                 }) => {
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = recipient_identity_id;
+                    routed.recipient_device_id = Some(recipient_device_id);
                     let event = match event_name {
                         "call_offer" => ServerEvent::CallOffer {
                             envelope: call_server_envelope(
                                 principal,
-                                &envelope,
+                                &routed,
                                 Some(recipient_device_id),
                             ),
                             payload,
@@ -921,7 +915,7 @@ fn handle_call_event(
                         "call_answer" => ServerEvent::CallAnswer {
                             envelope: call_server_envelope(
                                 principal,
-                                &envelope,
+                                &routed,
                                 Some(recipient_device_id),
                             ),
                             payload,
@@ -930,7 +924,7 @@ fn handle_call_event(
                         _ => ServerEvent::IceCandidate {
                             envelope: call_server_envelope(
                                 principal,
-                                &envelope,
+                                &routed,
                                 Some(recipient_device_id),
                             ),
                             payload,
@@ -956,6 +950,39 @@ fn handle_call_event(
                 now_millis(),
             ) {
                 Ok(CallOutcome::Heartbeat) => {}
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_connected" => {
+            match state.calls.connected(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+                now_millis(),
+            ) {
+                Ok(CallOutcome::Connected {
+                    recipient_identity_id,
+                    recipient_device_id,
+                }) => {
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = recipient_identity_id;
+                    routed.recipient_device_id = Some(recipient_device_id);
+                    let event = ServerEvent::CallConnected {
+                        envelope: call_server_envelope(
+                            principal,
+                            &routed,
+                            Some(recipient_device_id),
+                        ),
+                    }
+                    .json();
+                    state
+                        .connections
+                        .deliver(recipient_identity_id, recipient_device_id, &event);
+                }
                 Ok(_) => {}
                 Err(error) => {
                     let (code, message) = call_error_code(error);
@@ -1027,47 +1054,38 @@ fn handle_call_event(
             }
         }
         "call_timeout" => {
-            match state
-                .calls
-                .timeout(
-                    &envelope,
-                    principal.identity_id,
-                    principal.device_id,
-                    now_millis(),
-                )
-            {
+            match state.calls.timeout(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+                now_millis(),
+            ) {
                 Ok(CallOutcome::TimedOut {
                     sender_identity_id,
                     sender_device_id,
                     recipient_identity_id,
                     recipient_device_id,
                 }) => {
-                    let (target_identity_id, target_device_id) =
-                        if principal.identity_id == sender_identity_id
-                            && principal.device_id == sender_device_id
-                        {
-                            (recipient_identity_id, recipient_device_id)
-                        } else {
-                            (sender_identity_id, Some(sender_device_id))
-                        };
+                    let (target_identity_id, target_device_id) = if principal.identity_id
+                        == sender_identity_id
+                        && principal.device_id == sender_device_id
+                    {
+                        (recipient_identity_id, recipient_device_id)
+                    } else {
+                        (sender_identity_id, Some(sender_device_id))
+                    };
                     let mut routed = envelope.clone();
                     routed.recipient_identity_id = target_identity_id;
                     routed.recipient_device_id = target_device_id;
                     let event = ServerEvent::CallTimeout {
-                        envelope: call_server_envelope(
-                            principal,
-                            &routed,
-                            target_device_id,
-                        ),
+                        envelope: call_server_envelope(principal, &routed, target_device_id),
                         payload,
                     }
                     .json();
                     if let Some(target_device_id) = target_device_id {
-                        state.connections.deliver(
-                            target_identity_id,
-                            target_device_id,
-                            &event,
-                        );
+                        state
+                            .connections
+                            .deliver(target_identity_id, target_device_id, &event);
                     } else {
                         state
                             .connections
@@ -1164,6 +1182,9 @@ fn handle_client_event(
         }
         ClientEvent::CallHeartbeat { envelope } => {
             handle_call_event(state, principal, "call_heartbeat", envelope, None, outbound);
+        }
+        ClientEvent::CallConnected { envelope } => {
+            handle_call_event(state, principal, "call_connected", envelope, None, outbound);
         }
         ClientEvent::DeleteMessage {
             message_id,

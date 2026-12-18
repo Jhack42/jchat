@@ -31,6 +31,7 @@ enum class CallEventType(
     CANCEL("call_cancel"),
     TIMEOUT("call_timeout"),
     HEARTBEAT("call_heartbeat"),
+    CONNECTED("call_connected"),
     INVITATION_CANCELLED("call_invitation_cancelled", clientSendable = false);
 
     companion object {

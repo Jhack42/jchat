@@ -194,6 +194,7 @@ class RealtimePresenceClientTest {
             "call_end",
             "call_cancel",
             "call_timeout",
+            "call_connected",
             "call_invitation_cancelled"
         )
         eventTypes.forEach { type ->

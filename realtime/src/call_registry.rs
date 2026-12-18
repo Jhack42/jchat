@@ -68,8 +68,14 @@ pub enum CallOutcome {
         created_at: u64,
         expires_at: u64,
     },
-    Ringing,
+    Ringing {
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+    },
     Accepted {
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
         cancelled_devices: Vec<Uuid>,
     },
@@ -89,6 +95,10 @@ pub enum CallOutcome {
         payload: Option<Value>,
     },
     Heartbeat,
+    Connected {
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+    },
     Ended {
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
@@ -210,8 +220,7 @@ impl CallRegistry {
                 accepted_device_id: None,
                 kind: envelope.kind,
                 state: CallState::Ringing,
-                invitation_expires_at: now_millis
-                    .saturating_add(self.invitation_ttl_millis),
+                invitation_expires_at: now_millis.saturating_add(self.invitation_ttl_millis),
                 active_lease_expires_at: None,
                 disconnected_participants: HashMap::new(),
                 last_heartbeat_at: HashMap::new(),
@@ -229,8 +238,8 @@ impl CallRegistry {
     pub fn ringing(
         &self,
         envelope: &CallClientEnvelope,
-        sender_identity_id: Uuid,
-        sender_device_id: Uuid,
+        identity_id: Uuid,
+        device_id: Uuid,
     ) -> Result<CallOutcome, CallError> {
         let mut inner = self.inner.lock().expect("call registry mutex");
         Self::check_event_capacity(&mut inner, envelope.event_id)?;
@@ -238,19 +247,24 @@ impl CallRegistry {
             .calls
             .get_mut(&envelope.call_id)
             .ok_or(CallError::CallNotFound)?;
-        if call.recipient_identity_id != sender_identity_id
-            || !call.invited_devices.contains_key(&sender_device_id)
+        if call.recipient_identity_id != identity_id
+            || !call.invited_devices.contains_key(&device_id)
         {
             return Err(CallError::InvalidParticipant);
         }
         if call.state != CallState::Ringing
             || call.kind != envelope.kind
-            || call.invited_devices.get(&sender_device_id) != Some(&InvitationState::Pending)
+            || call.invited_devices.get(&device_id) != Some(&InvitationState::Pending)
         {
             return Err(CallError::InvalidState);
         }
+        let sender_identity_id = call.sender_identity_id;
+        let sender_device_id = call.sender_device_id;
         Self::record_event(&mut inner, envelope.event_id);
-        Ok(CallOutcome::Ringing)
+        Ok(CallOutcome::Ringing {
+            sender_identity_id,
+            sender_device_id,
+        })
     }
 
     pub fn accept(
@@ -299,13 +313,15 @@ impl CallRegistry {
         }
 
         call.accepted_device_id = Some(device_id);
+        let sender_identity_id = call.sender_identity_id;
+        let sender_device_id = call.sender_device_id;
+        let recipient_identity_id = call.recipient_identity_id;
         call.state = if call.disconnected_participants.is_empty() {
             CallState::Connecting
         } else {
             CallState::Reconnecting
         };
-        call.active_lease_expires_at =
-            Some(now_millis.saturating_add(self.active_lease_millis));
+        call.active_lease_expires_at = Some(now_millis.saturating_add(self.active_lease_millis));
         if let Some(invitation) = call.invited_devices.get_mut(&device_id) {
             *invitation = InvitationState::Accepted;
         }
@@ -323,6 +339,9 @@ impl CallRegistry {
             .collect();
         Self::record_event(&mut inner, envelope.event_id);
         Ok(CallOutcome::Accepted {
+            sender_identity_id,
+            sender_device_id,
+            recipient_identity_id,
             recipient_device_id: device_id,
             cancelled_devices,
         })
@@ -512,17 +531,62 @@ impl CallRegistry {
         if call
             .last_heartbeat_at
             .get(&participant)
-            .is_some_and(|last| {
-                now_millis.saturating_sub(*last) < MIN_HEARTBEAT_INTERVAL_MILLIS
-            })
+            .is_some_and(|last| now_millis.saturating_sub(*last) < MIN_HEARTBEAT_INTERVAL_MILLIS)
         {
             return Err(CallError::RateLimited);
         }
         call.last_heartbeat_at.insert(participant, now_millis);
-        call.active_lease_expires_at =
-            Some(now_millis.saturating_add(self.active_lease_millis));
+        call.active_lease_expires_at = Some(now_millis.saturating_add(self.active_lease_millis));
         Self::record_event(&mut inner, envelope.event_id);
         Ok(CallOutcome::Heartbeat)
+    }
+
+    pub fn connected(
+        &self,
+        envelope: &CallClientEnvelope,
+        identity_id: Uuid,
+        device_id: Uuid,
+        now_millis: u64,
+    ) -> Result<CallOutcome, CallError> {
+        let mut inner = self.inner.lock().expect("call registry mutex");
+        Self::check_event_capacity(&mut inner, envelope.event_id)?;
+        let call = inner
+            .calls
+            .get_mut(&envelope.call_id)
+            .ok_or(CallError::CallNotFound)?;
+        if !matches!(
+            call.state,
+            CallState::Connecting | CallState::Connected | CallState::Reconnecting
+        ) || call.kind != envelope.kind
+        {
+            return Err(CallError::InvalidState);
+        }
+        let sender = call.sender_identity_id == identity_id && call.sender_device_id == device_id;
+        let accepted_recipient =
+            call.recipient_identity_id == identity_id && call.accepted_device_id == Some(device_id);
+        if !sender && !accepted_recipient {
+            return Err(CallError::InvalidParticipant);
+        }
+        if call.disconnected_participants.is_empty() {
+            call.state = CallState::Connected;
+        } else {
+            call.state = CallState::Reconnecting;
+        }
+        call.active_lease_expires_at = Some(now_millis.saturating_add(self.active_lease_millis));
+        let (recipient_identity_id, recipient_device_id) = if sender {
+            (
+                call.recipient_identity_id,
+                call.accepted_device_id
+                    .expect("connected call has an accepted device"),
+            )
+        } else {
+            (call.sender_identity_id, call.sender_device_id)
+        };
+        Self::record_event(&mut inner, envelope.event_id);
+        Ok(CallOutcome::Connected {
+            recipient_identity_id,
+            recipient_device_id,
+        })
     }
 
     pub fn end(
@@ -537,6 +601,17 @@ impl CallRegistry {
             .calls
             .get(&envelope.call_id)
             .ok_or(CallError::CallNotFound)?;
+        let accepted_sender =
+            call.accepted_device_id == Some(device_id) && call.recipient_identity_id == identity_id;
+        let original_sender =
+            call.sender_identity_id == identity_id && call.sender_device_id == device_id;
+        let invited_recipient = call.recipient_identity_id == identity_id
+            && call.invited_devices.contains_key(&device_id);
+        if (!accepted_sender && !original_sender && !invited_recipient)
+            || call.kind != envelope.kind
+        {
+            return Err(CallError::InvalidParticipant);
+        }
         if call.accepted_device_id.is_none()
             || !matches!(
                 call.state,
@@ -545,12 +620,8 @@ impl CallRegistry {
         {
             return Err(CallError::InvalidState);
         }
-        let accepted_sender =
-            call.accepted_device_id == Some(device_id) && call.recipient_identity_id == identity_id;
-        let original_sender =
-            call.sender_identity_id == identity_id && call.sender_device_id == device_id;
-        if (!accepted_sender && !original_sender) || call.kind != envelope.kind {
-            return Err(CallError::InvalidParticipant);
+        if !accepted_sender && !original_sender {
+            return Err(CallError::InvalidState);
         }
         let (recipient_identity_id, recipient_device_id) = if original_sender {
             (
@@ -621,9 +692,11 @@ impl CallRegistry {
         let expired = call
             .active_lease_expires_at
             .is_some_and(|expires_at| expires_at <= now_millis)
-            || call.disconnected_participants.values().any(|deadline| *deadline <= now_millis)
-            || (call.accepted_device_id.is_none()
-                && call.invitation_expires_at <= now_millis);
+            || call
+                .disconnected_participants
+                .values()
+                .any(|deadline| *deadline <= now_millis)
+            || (call.accepted_device_id.is_none() && call.invitation_expires_at <= now_millis);
         if !expired {
             return Err(CallError::InvalidState);
         }
@@ -638,16 +711,8 @@ impl CallRegistry {
         Ok(outcome)
     }
 
-    pub fn participant_disconnected(
-        &self,
-        identity_id: Uuid,
-        device_id: Uuid,
-    ) -> Vec<Uuid> {
-        self.participant_disconnected_at(
-            identity_id,
-            device_id,
-            crate::connection::now_millis(),
-        )
+    pub fn participant_disconnected(&self, identity_id: Uuid, device_id: Uuid) -> Vec<Uuid> {
+        self.participant_disconnected_at(identity_id, device_id, crate::connection::now_millis())
     }
 
     fn participant_disconnected_at(
@@ -700,9 +765,7 @@ impl CallRegistry {
                 call.disconnected_participants.remove(&participant);
                 call.active_lease_expires_at =
                     Some(now_millis.saturating_add(self.active_lease_millis));
-                if call.disconnected_participants.is_empty()
-                    && call.accepted_device_id.is_some()
-                {
+                if call.disconnected_participants.is_empty() && call.accepted_device_id.is_some() {
                     call.state = CallState::Connecting;
                 }
                 resumed.push(*call_id);
@@ -717,8 +780,8 @@ impl CallRegistry {
             .calls
             .iter()
             .filter_map(|(call_id, call)| {
-                let invitation_expired = call.accepted_device_id.is_none()
-                    && call.invitation_expires_at <= now_millis;
+                let invitation_expired =
+                    call.accepted_device_id.is_none() && call.invitation_expires_at <= now_millis;
                 let active_expired = call
                     .active_lease_expires_at
                     .is_some_and(|expires_at| expires_at <= now_millis);
@@ -739,8 +802,7 @@ impl CallRegistry {
         expired_calls
             .into_iter()
             .map(|(call_id, call)| {
-                let mut invited_devices: Vec<_> =
-                    call.invited_devices.keys().copied().collect();
+                let mut invited_devices: Vec<_> = call.invited_devices.keys().copied().collect();
                 invited_devices.sort_unstable();
                 ExpiredCall {
                     call_id,
@@ -1065,11 +1127,7 @@ mod tests {
             .unwrap();
         let disconnected_at = crate::connection::now_millis();
         assert_eq!(
-            registry.participant_disconnected_at(
-                sender_identity,
-                sender_device,
-                disconnected_at,
-            ),
+            registry.participant_disconnected_at(sender_identity, sender_device, disconnected_at,),
             vec![call_id]
         );
         assert_eq!(registry.active_calls(), 1);
@@ -1102,14 +1160,14 @@ mod tests {
             )
             .unwrap();
         let disconnected_at = crate::connection::now_millis();
-        registry.participant_disconnected_at(
-            sender_identity,
-            sender_device,
-            disconnected_at,
-        );
+        registry.participant_disconnected_at(sender_identity, sender_device, disconnected_at);
 
         assert_eq!(
-            registry.participant_reconnected(sender_identity, sender_device, disconnected_at + 10_000),
+            registry.participant_reconnected(
+                sender_identity,
+                sender_device,
+                disconnected_at + 10_000
+            ),
             vec![call_id]
         );
         assert!(registry.expire(disconnected_at + 31_000).is_empty());
@@ -1143,9 +1201,11 @@ mod tests {
             .unwrap();
         registry.participant_disconnected_at(sender_identity, sender_device, 2_000);
 
-        assert!(registry
-            .participant_reconnected(sender_identity, sender_device, 32_000)
-            .is_empty());
+        assert!(
+            registry
+                .participant_reconnected(sender_identity, sender_device, 32_000)
+                .is_empty()
+        );
         assert_eq!(registry.expire(32_000).len(), 1);
     }
 
@@ -1240,13 +1300,57 @@ mod tests {
     }
 
     #[test]
+    fn connected_transition_requires_a_participant_and_returns_canonical_route() {
+        let registry = CallRegistry::default();
+        let sender_identity = Uuid::from_u128(1);
+        let sender_device = Uuid::from_u128(2);
+        let recipient_identity = Uuid::from_u128(3);
+        let recipient_device = Uuid::from_u128(4);
+        let call_id = Uuid::from_u128(10);
+        registry
+            .invite(
+                &envelope(call_id, Uuid::from_u128(11), recipient_identity),
+                sender_identity,
+                sender_device,
+                vec![recipient_device],
+            )
+            .unwrap();
+        registry
+            .accept(
+                &envelope(call_id, Uuid::from_u128(12), recipient_identity),
+                recipient_identity,
+                recipient_device,
+            )
+            .unwrap();
+        let forged_route = envelope(call_id, Uuid::from_u128(13), Uuid::from_u128(5));
+
+        assert_eq!(
+            registry.connected(
+                &forged_route,
+                sender_identity,
+                sender_device,
+                crate::connection::now_millis()
+            ),
+            Ok(CallOutcome::Connected {
+                recipient_identity_id: recipient_identity,
+                recipient_device_id: recipient_device,
+            })
+        );
+        assert_eq!(
+            registry.connected(
+                &envelope(call_id, Uuid::from_u128(14), recipient_identity),
+                Uuid::from_u128(5),
+                Uuid::from_u128(6),
+                crate::connection::now_millis()
+            ),
+            Err(CallError::InvalidParticipant)
+        );
+    }
+
+    #[test]
     fn expired_invitation_is_removed_without_acceptance() {
         let registry = CallRegistry::new(1, 120, 30);
-        let invite = envelope(
-            Uuid::from_u128(10),
-            Uuid::from_u128(11),
-            Uuid::from_u128(3),
-        );
+        let invite = envelope(Uuid::from_u128(10), Uuid::from_u128(11), Uuid::from_u128(3));
         registry
             .invite_at(
                 &invite,
@@ -1326,6 +1430,51 @@ mod tests {
             Ok(CallOutcome::Ended {
                 recipient_identity_id: recipient_identity,
                 recipient_device_id: recipient_device,
+            })
+        );
+    }
+
+    #[test]
+    fn ringing_and_accept_return_canonical_route_atomically() {
+        let registry = CallRegistry::default();
+        let sender_identity = Uuid::from_u128(1);
+        let sender_device = Uuid::from_u128(2);
+        let recipient_identity = Uuid::from_u128(3);
+        let recipient_device = Uuid::from_u128(4);
+        let forged_identity = Uuid::from_u128(5);
+        let call_id = Uuid::from_u128(10);
+        registry
+            .invite(
+                &envelope(call_id, Uuid::from_u128(11), recipient_identity),
+                sender_identity,
+                sender_device,
+                vec![recipient_device],
+            )
+            .unwrap();
+
+        assert_eq!(
+            registry.ringing(
+                &envelope(call_id, Uuid::from_u128(12), forged_identity),
+                recipient_identity,
+                recipient_device,
+            ),
+            Ok(CallOutcome::Ringing {
+                sender_identity_id: sender_identity,
+                sender_device_id: sender_device,
+            })
+        );
+        assert_eq!(
+            registry.accept(
+                &envelope(call_id, Uuid::from_u128(13), forged_identity),
+                recipient_identity,
+                recipient_device,
+            ),
+            Ok(CallOutcome::Accepted {
+                sender_identity_id: sender_identity,
+                sender_device_id: sender_device,
+                recipient_identity_id: recipient_identity,
+                recipient_device_id: recipient_device,
+                cancelled_devices: vec![],
             })
         );
     }

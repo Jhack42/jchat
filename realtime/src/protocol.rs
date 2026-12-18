@@ -221,6 +221,10 @@ pub enum ClientEvent {
         #[serde(flatten)]
         envelope: CallClientEnvelope,
     },
+    CallConnected {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -457,6 +461,10 @@ pub enum ServerEvent {
         envelope: CallServerEnvelope,
         #[serde(skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
+    },
+    CallConnected {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
     },
     CallInvitationCancelled {
         #[serde(flatten)]
@@ -753,6 +761,19 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(heartbeat, ClientEvent::CallHeartbeat { .. }));
+        let connected: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "call_connected",
+            "protocol_version": CALL_PROTOCOL_VERSION,
+            "call_id": Uuid::from_u128(1),
+            "event_id": Uuid::from_u128(9),
+            "recipient_identity_id": Uuid::from_u128(3),
+            "recipient_device_id": Uuid::from_u128(4),
+            "kind": "VOICE",
+            "created_at": 1_700_000_000_000_u64,
+            "expires_at": 1_700_000_030_000_u64
+        }))
+        .unwrap();
+        assert!(matches!(connected, ClientEvent::CallConnected { .. }));
 
         let event = ServerEvent::CallOffer {
             envelope: CallServerEnvelope {
