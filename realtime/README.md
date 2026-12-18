@@ -256,11 +256,86 @@ Para archivos, los eventos de control JSON son `file_transfer_start`,
 `file_transfer_resume`, `file_transfer_accept`, `file_chunk_ack`,
 `file_transfer_complete`, `file_transfer_cancel` y `file_transfer_error`.
 Rust devuelve `file_transfer_status` al emisor y reenvía `file_transfer_offer`
-o `file_transfer_resume` al destinatario. El receptor anuncia los índices que
-ya verificó; el gateway no conserva ese bitmap. Cada `file_chunk_ack` confirma
+o `file_transfer_resume` al destinatario, conservando `client_created_at` del
+emisor para que el historial local ordene el contenido por su fecha de origen.
+Si un cliente antiguo no envía la marca, el evento conserva el valor predeterminado
+y el receptor usa su fecha local. El receptor anuncia los índices que ya verificó;
+el gateway no conserva ese bitmap. Cada `file_chunk_ack` confirma
 una escritura local verificada, no solo el relay de Rust. El receptor verifica
 el SHA-256 final antes de indicar que la transferencia terminó. La carga útil
 del archivo viaja únicamente en frames binarios y Rust no la registra ni guarda.
+
+## Señalización de llamadas — Fase 1 y 2
+
+Rust incluye una primera implementación de señalización de llamadas de voz y
+video. La implementación conserva exclusivamente el estado temporal de la
+llamada en RAM dentro de la instancia actual del gateway. No añade tablas,
+migraciones, PostgreSQL, grabaciones, historial ni persistencia de SDP o
+candidatos ICE.
+
+Los eventos son independientes de mensajería y archivos. Usan una envoltura
+versionada con `protocol_version`, `call_id`, `event_id`, identidades,
+dispositivos, `kind` (`VOICE` o `VIDEO`), fechas de creación y expiración.
+Los eventos de cliente admitidos son `call_invite`, `call_ringing`,
+`call_accept`, `call_reject`, `call_busy`, `call_offer`, `call_answer`,
+`ice_candidate`, `call_end`, `call_cancel` y `call_timeout`.
+El gateway también puede enviar `call_invitation_cancelled` a los dispositivos
+invitados que no ganaron la aceptación multidispositivo.
+
+Rust valida el JWT, la identidad y el dispositivo del remitente. También
+verifica participantes, tipo de llamada, protocolo, expiración, duplicados y
+transiciones permitidas. Los códigos de error incluyen
+`call_not_found`, `call_already_accepted`, `call_invalid_state`,
+`call_invalid_participant`, `call_duplicate_event`, `call_recipient_offline`,
+`call_permission_denied` y `call_protocol_invalid`.
+
+La máquina de estados RAM contiene `RINGING`, `CONNECTING`, `CONNECTED`,
+`RECONNECTING`, `ENDED`, `REJECTED`, `CANCELLED`, `TIMEOUT`, `BUSY` y
+`FAILED`. El primer dispositivo que acepta adquiere la llamada dentro del
+registro protegido por mutex. Las aceptaciones posteriores son rechazadas.
+Los demás dispositivos invitados reciben `call_invitation_cancelled`.
+
+Los rechazos individuales no finalizan la llamada si quedan otros dispositivos
+pendientes. Si todos terminan como rechazados, Rust informa `call_rejected`;
+si aparece ocupación entre las respuestas terminales, informa `call_busy`.
+Las llamadas se eliminan al expirar y al reiniciar el proceso. Aún hay dos
+limitaciones de ciclo de vida por resolver en Rust: aceptar no renueva el
+`expires_at` inicial de la invitación, por lo que una llamada aceptada puede
+expirar en ese mismo plazo; además, desconectar un participante elimina la
+llamada inmediatamente, sin ventana de recuperación de WebSocket.
+La deduplicación se limpia por TTL, pero todavía no tiene un límite explícito
+de cantidad de `event_id`.
+
+Actualmente esta coordinación no está distribuida: la selección atómica solo
+funciona dentro de una instancia Rust. Varias réplicas detrás de un balanceador
+no compartirán llamadas activas; se necesita sticky routing o coordinación
+distribuida en una futura instalación con varias instancias.
+
+Android conserva permisos y bloqueos en `call_access_rules` dentro de su base
+local SQLCipher, con ámbito de servidor, cuenta e identidad. Una regla ausente
+deniega la llamada; bloquear elimina el permiso previo y desbloquear no lo
+restaura. Al recibir `call_invite`, la app comprueba la identidad remitente del
+envelope generado por Rust a partir del principal autenticado y envía un rechazo
+genérico si la regla local no autoriza la llamada. No se envían permisos ni
+bloqueos a Quarkus, Rust o PostgreSQL, y Rust no puede verificar las reglas
+locales.
+
+Estas reglas son específicas de cada instalación Android; no se sincronizan
+entre dispositivos. Una app receptora modificada puede omitir la comprobación,
+por lo que este control no constituye autorización impuesta por el servidor.
+Si el destinatario no tiene dispositivos conectados, Rust responde
+`call_recipient_offline`; no conserva una invitación pendiente bajo `NONE`.
+
+Android interpreta los eventos `call_*` y mantiene los datos de señalización
+solo en memoria. WebRTC multimedia todavía no está implementado, por lo que las
+llamadas de voz/video no son funcionales de extremo a extremo. TURN,
+credenciales temporales, servicio en segundo plano y notificaciones de llamada
+también siguen pendientes.
+
+La señalización no equivale a notificaciones de llamada en el sistema de
+mensajes. Aún no se generan mensajes de llamada perdida/recibida/rechazada; al
+implementarlos deberán pasar por el pipeline de mensajes y respetar la política
+activa (`NONE` actualmente), sin convertir el estado WebRTC en historial.
 
 ## Metadatos de fotos de perfil — Fase 1
 

@@ -29,6 +29,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,9 +40,12 @@ import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.AudioTransferMode
+import com.example.jchat.data.local.CallAccessRule
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
 import com.example.jchat.data.local.VideoCompressionMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun ConversationInfoScreen(
@@ -59,6 +63,11 @@ fun ConversationInfoScreen(
     val realtimeMessagePolicy by viewModel.realtimeMessagePolicy.collectAsState()
     val conversation = conversations.firstOrNull { it.id == id }
     var menuExpanded by remember(id) { mutableStateOf(false) }
+    var callAccessRule by remember(id) { mutableStateOf<CallAccessRule?>(null) }
+    var callRuleLoaded by remember(id) { mutableStateOf(false) }
+    var callRuleBusy by remember(id) { mutableStateOf(false) }
+    var callRuleError by remember(id) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     val ringtonePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -75,9 +84,21 @@ fun ConversationInfoScreen(
         }
     }
 
-    LaunchedEffect(id) {
+    LaunchedEffect(id, conversation?.peerIdentityId, conversation?.group) {
         viewModel.loadMessages(id)
         viewModel.loadFileTransfers(id)
+        if (conversation?.group == false && !conversation.peerIdentityId.isNullOrBlank()) {
+            try {
+                callAccessRule = viewModel.callAccessRuleForConversation(id)
+                callRuleError = null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                callRuleError = exception.message ?: "No se pudo consultar la regla local."
+            } finally {
+                callRuleLoaded = true
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -170,6 +191,129 @@ fun ConversationInfoScreen(
                     viewModel = viewModel,
                     onClick = onOpenStorage
                 )
+                if (!conversation.group && !conversation.peerIdentityId.isNullOrBlank()) {
+                    Spacer(Modifier.height(20.dp))
+                    Text("Permisos de llamadas", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        when {
+                            !callRuleLoaded -> "Consultando la regla local…"
+                            callAccessRule?.blocked == true -> "Esta identidad está bloqueada."
+                            callAccessRule?.canCall == true -> "Esta identidad puede llamarte."
+                            else -> "Esta identidad no tiene permiso para llamarte."
+                        },
+                        Modifier.padding(top = 4.dp, bottom = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "El bloqueo elimina cualquier autorización anterior. Desbloquear no " +
+                            "concede permiso; autorízala por separado. Estas reglas solo se " +
+                            "guardan en este dispositivo.",
+                        Modifier.padding(bottom = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (callAccessRule?.blocked == true) {
+                            TextButton(
+                                enabled = callRuleLoaded && !callRuleBusy,
+                                onClick = {
+                                    scope.launch {
+                                        callRuleBusy = true
+                                        callRuleError = null
+                                        try {
+                                            viewModel.unblockCallsForConversation(id)
+                                            callAccessRule =
+                                                viewModel.callAccessRuleForConversation(id)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (exception: Exception) {
+                                            callRuleError = exception.message
+                                                ?: "No se pudo desbloquear la identidad."
+                                        } finally {
+                                            callRuleBusy = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Desbloquear") }
+                        } else {
+                            TextButton(
+                                enabled = callRuleLoaded && !callRuleBusy,
+                                onClick = {
+                                    scope.launch {
+                                        callRuleBusy = true
+                                        callRuleError = null
+                                        try {
+                                            viewModel.blockCallsForConversation(id)
+                                            callAccessRule =
+                                                viewModel.callAccessRuleForConversation(id)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (exception: Exception) {
+                                            callRuleError = exception.message
+                                                ?: "No se pudo bloquear la identidad."
+                                        } finally {
+                                            callRuleBusy = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Bloquear") }
+                        }
+                        if (callAccessRule?.canCall == true) {
+                            TextButton(
+                                enabled = callRuleLoaded && !callRuleBusy,
+                                onClick = {
+                                    scope.launch {
+                                        callRuleBusy = true
+                                        callRuleError = null
+                                        try {
+                                            viewModel.revokeCallPermissionForConversation(id)
+                                            callAccessRule =
+                                                viewModel.callAccessRuleForConversation(id)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (exception: Exception) {
+                                            callRuleError = exception.message
+                                                ?: "No se pudo retirar el permiso."
+                                        } finally {
+                                            callRuleBusy = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Retirar permiso") }
+                        } else if (callAccessRule?.blocked != true) {
+                            TextButton(
+                                enabled = callRuleLoaded && !callRuleBusy,
+                                onClick = {
+                                    scope.launch {
+                                        callRuleBusy = true
+                                        callRuleError = null
+                                        try {
+                                            viewModel.authorizeCallsForConversation(id)
+                                            callAccessRule =
+                                                viewModel.callAccessRuleForConversation(id)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (exception: Exception) {
+                                            callRuleError = exception.message
+                                                ?: "No se pudo autorizar la identidad."
+                                        } finally {
+                                            callRuleBusy = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Autorizar") }
+                        }
+                    }
+                    callRuleError?.let { error ->
+                        Text(
+                            error,
+                            Modifier.padding(bottom = 12.dp),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
                 Spacer(Modifier.height(24.dp))
                 Text("Cifrado", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))

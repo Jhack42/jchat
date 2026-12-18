@@ -24,6 +24,7 @@ pub struct FileTransferMetadata {
     pub total_chunks: u32,
     pub chunk_size: u32,
     pub file_sha256: String,
+    pub client_created_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -408,6 +409,7 @@ mod tests {
             total_chunks: 2,
             chunk_size: 4,
             file_sha256: "a".repeat(64),
+            client_created_at: 1_700_000_000_000,
         }
     }
 

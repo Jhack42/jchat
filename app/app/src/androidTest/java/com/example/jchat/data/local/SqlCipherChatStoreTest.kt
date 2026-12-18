@@ -90,6 +90,106 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun persistsCallRulesPerAccountAndBlockClearsPermission() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val ownerIdentityId = UUID.randomUUID().toString()
+        val peerIdentityId = UUID.randomUUID().toString()
+
+        store.open()
+        store.saveServer(serverOrigin, null, null)
+        assertNull(
+            store.callAccessRule(
+                serverOrigin,
+                "account-a",
+                ownerIdentityId,
+                peerIdentityId
+            )
+        )
+
+        store.authorizeCallPeer(
+            serverOrigin,
+            "account-a",
+            ownerIdentityId,
+            peerIdentityId
+        )
+        assertTrue(
+            requireNotNull(
+                store.callAccessRule(
+                    serverOrigin,
+                    "account-a",
+                    ownerIdentityId,
+                    peerIdentityId
+                )
+            ).canCall
+        )
+        assertNull(
+            store.callAccessRule(
+                serverOrigin,
+                "account-b",
+                ownerIdentityId,
+                peerIdentityId
+            )
+        )
+        assertEquals(
+            peerIdentityId,
+            store.callAccessRules(serverOrigin, "account-a", ownerIdentityId)
+                .single().peerIdentityId
+        )
+        store.close()
+
+        val reopened = SqlCipherChatStore(context)
+        reopened.open()
+        reopened.blockCallPeer(
+            serverOrigin,
+            "account-a",
+            ownerIdentityId,
+            peerIdentityId
+        )
+        val blocked = requireNotNull(
+            reopened.callAccessRule(
+                serverOrigin,
+                "account-a",
+                ownerIdentityId,
+                peerIdentityId
+            )
+        )
+        assertTrue(blocked.blocked)
+        assertFalse(blocked.allowed)
+        assertFalse(blocked.canCall)
+
+        var blockedGrantRejected = false
+        try {
+            reopened.authorizeCallPeer(
+                serverOrigin,
+                "account-a",
+                ownerIdentityId,
+                peerIdentityId
+            )
+        } catch (_: IllegalStateException) {
+            blockedGrantRejected = true
+        }
+        assertTrue(blockedGrantRejected)
+
+        reopened.unblockCallPeer(
+            serverOrigin,
+            "account-a",
+            ownerIdentityId,
+            peerIdentityId
+        )
+        assertNull(
+            reopened.callAccessRule(
+                serverOrigin,
+                "account-a",
+                ownerIdentityId,
+                peerIdentityId
+            )
+        )
+        reopened.close()
+    }
+
+    @Test
     fun persistsFileTransferMetadataAndChunkProgressPerAccountAndServer() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

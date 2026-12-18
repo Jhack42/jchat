@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod call_registry;
 pub mod config;
 pub mod connection;
 pub mod delivery_store;

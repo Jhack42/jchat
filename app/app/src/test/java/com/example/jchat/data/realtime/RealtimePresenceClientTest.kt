@@ -1,6 +1,7 @@
 package com.example.jchat.data.realtime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.example.jchat.data.realtime.RealtimeInboundEvent
@@ -84,9 +85,14 @@ class RealtimePresenceClientTest {
     @Test
     fun parsesFileTransferOffersAndAcknowledgedChunkLists() {
         val offer = client.parseInboundEvent(
-            """{"type":"file_transfer_offer","transfer_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","recipient_device_id":"00000000-0000-4000-8000-000000000005","file_name":"sample.pdf","mime_type":"application/pdf","file_size":42,"total_chunks":1,"chunk_size":262144,"file_sha256":"${"a".repeat(64)}"}"""
+            """{"type":"file_transfer_offer","transfer_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","recipient_device_id":"00000000-0000-4000-8000-000000000005","file_name":"sample.pdf","mime_type":"application/pdf","file_size":42,"total_chunks":1,"chunk_size":262144,"file_sha256":"${"a".repeat(64)}","client_created_at":1700000000000}"""
         )
         assertTrue(offer is RealtimeInboundEvent.FileTransferOffer)
+        assertEquals(1_700_000_000_000L, (offer as RealtimeInboundEvent.FileTransferOffer).clientCreatedAt)
+        val legacyOffer = client.parseInboundEvent(
+            """{"type":"file_transfer_offer","transfer_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","recipient_device_id":"00000000-0000-4000-8000-000000000005","file_name":"sample.mp4","mime_type":"video/mp4","file_size":42,"total_chunks":1,"chunk_size":262144,"file_sha256":"${"a".repeat(64)}"}"""
+        ) as RealtimeInboundEvent.FileTransferOffer
+        assertNull(legacyOffer.clientCreatedAt)
         assertEquals(
             listOf(0, 3),
             (client.parseInboundEvent(
@@ -163,5 +169,40 @@ class RealtimePresenceClientTest {
                 """{"type":"error","code":"invalid_message_deletion_confirmation","message":"La confirmación de eliminación no es válida"}"""
             )
         )
+    }
+
+    @Test
+    fun parsesVersionedCallEventsWithAuthenticatedSenderEnvelope() {
+        val invite = client.parseInboundEvent(
+            """{"type":"call_invite","protocol_version":1,"call_id":"00000000-0000-4000-8000-000000000001","event_id":"00000000-0000-4000-8000-000000000002","sender_identity_id":"00000000-0000-4000-8000-000000000003","sender_device_id":"00000000-0000-4000-8000-000000000004","recipient_identity_id":"00000000-0000-4000-8000-000000000005","recipient_device_id":"00000000-0000-4000-8000-000000000006","kind":"VOICE","created_at":1700000000000,"expires_at":1700000030000}"""
+        ) as RealtimeInboundEvent.CallEvent
+
+        assertEquals(CallEventType.INVITE, invite.signal.type)
+        assertEquals("00000000-0000-4000-8000-000000000003", invite.signal.senderIdentityId)
+        assertEquals("00000000-0000-4000-8000-000000000004", invite.signal.senderDeviceId)
+        assertEquals("00000000-0000-4000-8000-000000000005", invite.signal.recipientIdentityId)
+        assertEquals(CallKind.VOICE, invite.signal.kind)
+
+        val eventTypes = listOf(
+            "call_ringing",
+            "call_accept",
+            "call_reject",
+            "call_busy",
+            "call_offer",
+            "call_answer",
+            "ice_candidate",
+            "call_end",
+            "call_cancel",
+            "call_timeout",
+            "call_invitation_cancelled"
+        )
+        eventTypes.forEach { type ->
+            val parsed = client.parseInboundEvent(
+                """{"type":"$type","protocol_version":1,"call_id":"00000000-0000-4000-8000-000000000001","event_id":"00000000-0000-4000-8000-000000000002","sender_identity_id":"00000000-0000-4000-8000-000000000003","sender_device_id":"00000000-0000-4000-8000-000000000004","recipient_identity_id":"00000000-0000-4000-8000-000000000005","recipient_device_id":"00000000-0000-4000-8000-000000000006","kind":"VIDEO","created_at":1700000000000,"expires_at":1700000030000,"payload":{"sdp":"kept in memory only"}}"""
+            ) as RealtimeInboundEvent.CallEvent
+            assertEquals(type, parsed.signal.type.wireValue)
+            assertEquals("kept in memory only", parsed.signal.payload?.getString("sdp"))
+        }
+
     }
 }

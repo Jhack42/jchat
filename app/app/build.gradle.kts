@@ -77,6 +77,7 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.media3.ui)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))

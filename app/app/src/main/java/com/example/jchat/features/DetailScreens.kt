@@ -1,5 +1,11 @@
 package com.example.jchat.features
 
+import android.Manifest
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,13 +29,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.jchat.BuildConfig
+import com.example.jchat.JChatApplication
 import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.navigation.MessageDeletionDiagnostic
+import com.example.jchat.core.navigation.FileTransferDiagnostic
+import com.example.jchat.data.auth.SecureTokenStore
+import com.example.jchat.data.auth.ServerConfigStore
+import com.example.jchat.data.push.ChatNotificationPublisher
+import com.example.jchat.data.push.NotificationDiagnosticEvent
+import com.example.jchat.data.push.NotificationDiagnosticStore
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.local.ProfileAvatarContact
 import com.example.jchat.data.local.SqlCipherChatStore
@@ -37,10 +56,12 @@ import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.settings.DevelopmentModeSettings
 import com.example.jchat.core.ui.SectionLabel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
+import android.widget.Toast
 
 @Composable
 fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) -> Unit, dark: Boolean, systemTheme: Boolean = false, dynamicColors: Boolean = false, onDynamicColorsChange: (Boolean) -> Unit = {}) {
@@ -85,11 +106,7 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
                 )
             }
             route == "notifications" -> {
-                Text(
-                    "Las preferencias de notificaciones aún no están disponibles.",
-                    Modifier.padding(22.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                NotificationDiagnosticsScreen()
             }
             route == "profile" -> {
                 Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -118,14 +135,451 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
 }
 
 @Composable
+private fun NotificationDiagnosticsScreen() {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    var events by remember { mutableStateOf(NotificationDiagnosticStore.read(context)) }
+    var readiness by remember { mutableStateOf(notificationReadiness(context)) }
+    var scanSummary by remember { mutableStateOf(NotificationScanSummary()) }
+    var scanning by remember { mutableStateOf(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val scope = rememberCoroutineScope()
+
+    DisposableEffect(context) {
+        var active = true
+        val unregister = NotificationDiagnosticStore.observe(context) {
+            val latestEvents = NotificationDiagnosticStore.read(context)
+            mainHandler.post {
+                if (active) events = latestEvents
+            }
+        }
+        onDispose {
+            active = false
+            unregister()
+        }
+    }
+
+    fun refresh() {
+        scope.launch {
+            scanning = true
+            scanSummary = scanNotificationSnapshot(context)
+            events = NotificationDiagnosticStore.read(context)
+            readiness = notificationReadiness(context)
+            scanning = false
+        }
+    }
+
+    LaunchedEffect(context) {
+        scanSummary = scanNotificationSnapshot(context)
+        events = NotificationDiagnosticStore.read(context)
+        readiness = notificationReadiness(context)
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Text(
+            "Estado actual",
+            Modifier.padding(start = 22.dp, top = 18.dp, bottom = 8.dp),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        Card(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 4.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                NotificationReadinessRow(
+                    "Firebase Cloud Messaging",
+                    if (readiness.fcmConfigured) "Configurado" else "Sin configuración"
+                )
+                NotificationReadinessRow("Permiso Android", readiness.permission)
+                NotificationReadinessRow(
+                    "Notificaciones de JChat",
+                    if (readiness.appNotificationsEnabled) "Habilitadas" else "Deshabilitadas"
+                )
+                NotificationReadinessRow("Canal Mensajes", readiness.channel)
+                NotificationReadinessRow(
+                    "Notificaciones activas de JChat",
+                    scanSummary.activeNotifications?.toString() ?: "No se pudieron consultar"
+                )
+                NotificationReadinessRow(
+                    "Mensajes entrantes sin leer",
+                    scanSummary.unreadMessages?.let { count ->
+                        "$count en ${scanSummary.unreadConversations} conversaciones"
+                    } ?: "No se pudieron consultar"
+                )
+            }
+        }
+        Text(
+            "FCM_RECEIVE confirma que el push llegó al teléfono. Si no aparece, revisa el " +
+                "registro del token y el envío desde el servidor. NOTIFICATION_PUBLISH indica " +
+                "si Android bloqueó, omitió o aceptó la publicación. «POSTED» confirma la " +
+                "solicitud al sistema, no que el fabricante la muestre visualmente. El escaneo " +
+                    "también busca avisos de JChat que sigan activos y mensajes no leídos locales; " +
+                    "Android no permite consultar desde aquí el historial de avisos ya descartados. " +
+                    "La prueba manual publica avisos locales y no comprueba la entrega FCM.",
+            Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.End
+        ) {
+            TextButton(onClick = ::refresh, enabled = !scanning) {
+                Text(if (scanning) "Buscando…" else "Buscar anteriores")
+            }
+            TextButton(
+                onClick = {
+                    val report = buildNotificationDiagnosticReport(
+                        readiness,
+                        scanSummary,
+                        events
+                    )
+                    clipboardManager.setText(AnnotatedString(report))
+                    Toast.makeText(context, "Diagnóstico copiado", Toast.LENGTH_SHORT).show()
+                }
+            ) {
+                Text("Copiar")
+            }
+            TextButton(
+                onClick = {
+                    if (NotificationDiagnosticStore.clear(context)) {
+                        refresh()
+                        Toast.makeText(context, "Historial limpiado", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "No se pudo limpiar el historial",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            ) {
+                Text("Limpiar")
+            }
+        }
+        if ((scanSummary.unreadMessages ?: 0) > 0) {
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        scanning = true
+                        try {
+                            val attempted = publishUnreadForDiagnostics(context)
+                            Toast.makeText(
+                                context,
+                                if (attempted > 0) {
+                                    "Se solicitó publicar un aviso por conversación pendiente"
+                                } else {
+                                    "No hay conversaciones pendientes para probar"
+                                },
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } catch (cancelled: CancellationException) {
+                            scanning = false
+                            throw cancelled
+                        } catch (exception: Exception) {
+                            Toast.makeText(
+                                context,
+                                "Falló la prueba: ${exception.javaClass.simpleName}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        scanSummary = scanNotificationSnapshot(context)
+                        events = NotificationDiagnosticStore.read(context)
+                        readiness = notificationReadiness(context)
+                        scanning = false
+                    }
+                },
+                enabled = !scanning,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 4.dp)
+            ) {
+                Text("Probar aviso con mensajes no leídos")
+            }
+        }
+        Text(
+            "Eventos recientes",
+            Modifier.padding(start = 22.dp, top = 8.dp, bottom = 6.dp),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        if (events.isEmpty()) {
+            Text(
+                "Todavía no hay eventos. Si nunca aparece FCM_RECEIVE, el push no está " +
+                    "llegando al servicio de este dispositivo.",
+                Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        } else {
+            events.forEach { event ->
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 4.dp)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Text(
+                            "${event.stage} · ${event.status}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            event.detail,
+                            Modifier.padding(top = 3.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            DateFormat.getDateTimeInstance()
+                                .format(Date(event.timestamp)),
+                            Modifier.padding(top = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+    }
+}
+
+private data class NotificationReadiness(
+    val fcmConfigured: Boolean,
+    val permission: String,
+    val appNotificationsEnabled: Boolean,
+    val channel: String
+)
+
+private data class NotificationScanSummary(
+    val activeNotifications: Int? = null,
+    val unreadMessages: Int? = null,
+    val unreadConversations: Int? = null
+)
+
+private suspend fun scanNotificationSnapshot(
+    context: android.content.Context
+): NotificationScanSummary = withContext(Dispatchers.IO) {
+    val appContext = context.applicationContext
+    val notificationManager = appContext.getSystemService(NotificationManager::class.java)
+    val activeCount = try {
+        notificationManager?.activeNotifications
+            ?.count { it.notification.channelId == ChatNotificationPublisher.CHANNEL_ID }
+    } catch (exception: SecurityException) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "ACTIVE_NOTIFICATION_SCAN",
+            "ERROR",
+            "Android no permitió consultar los avisos activos: ${exception.javaClass.simpleName}."
+        )
+        null
+    }
+    if (activeCount != null) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "ACTIVE_NOTIFICATION_SCAN",
+            if (activeCount > 0) "FOUND" else "NONE",
+            "Se encontraron $activeCount avisos de JChat que siguen activos en Android."
+        )
+    } else if (notificationManager == null) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "ACTIVE_NOTIFICATION_SCAN",
+            "ERROR",
+            "Android no proporcionó NotificationManager."
+        )
+    }
+
+    val application = appContext as? JChatApplication
+    if (application == null) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "LOCAL_UNREAD_SCAN",
+            "ERROR",
+            "No se pudo acceder al almacenamiento local de JChat."
+        )
+        return@withContext NotificationScanSummary(activeNotifications = activeCount)
+    }
+    try {
+        val serverUrl = ServerConfigStore(appContext).readUrl()
+        val account = SecureTokenStore(appContext).activeAccount(serverUrl)
+        if (account == null) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "LOCAL_UNREAD_SCAN",
+                "SKIPPED",
+                "No hay una cuenta activa para revisar mensajes locales."
+            )
+            return@withContext NotificationScanSummary(activeNotifications = activeCount)
+        }
+        val unread = application.localChatStore.conversations(account.id)
+            .filter { it.unreadCount > 0 }
+        val unreadMessages = unread.sumOf { it.unreadCount }
+        NotificationDiagnosticStore.record(
+            appContext,
+            "LOCAL_UNREAD_SCAN",
+            if (unreadMessages > 0) "FOUND" else "NONE",
+            "Se encontraron $unreadMessages mensajes no leídos en ${unread.size} conversaciones."
+        )
+        NotificationScanSummary(
+            activeNotifications = activeCount,
+            unreadMessages = unreadMessages,
+            unreadConversations = unread.size
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (exception: Exception) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "LOCAL_UNREAD_SCAN",
+            "ERROR",
+            "Falló la consulta local: ${exception.javaClass.simpleName}."
+        )
+        NotificationScanSummary(activeNotifications = activeCount)
+    }
+}
+
+private suspend fun publishUnreadForDiagnostics(
+    context: android.content.Context
+): Int = withContext(Dispatchers.IO) {
+    val appContext = context.applicationContext
+    try {
+        val application = appContext as? JChatApplication
+        if (application == null) {
+            error("No se pudo acceder al almacenamiento local de JChat.")
+        }
+        val serverUrl = ServerConfigStore(appContext).readUrl()
+        val account = SecureTokenStore(appContext).activeAccount(serverUrl)
+        if (account == null) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "DIAGNOSTIC_PUBLISH",
+                "SKIPPED",
+                "No hay una cuenta activa para probar la publicación."
+            )
+            return@withContext 0
+        }
+        val conversations = application.localChatStore.conversations(account.id)
+            .filter { it.unreadCount > 0 }
+        if (conversations.isEmpty()) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "DIAGNOSTIC_PUBLISH",
+                "SKIPPED",
+                "No hay mensajes entrantes sin leer para probar."
+            )
+            return@withContext 0
+        }
+        conversations.forEach { conversation ->
+            val serverOrigin = application.localChatStore.conversationServerOrigin(
+                conversation.id,
+                account.id
+            )
+            ChatNotificationPublisher.showRecovered(
+                appContext,
+                application.localChatStore,
+                serverOrigin,
+                account.id,
+                conversation.id,
+                allowWhileForeground = true
+            )
+        }
+        NotificationDiagnosticStore.record(
+            appContext,
+            "DIAGNOSTIC_PUBLISH",
+            "REQUESTED",
+            "Se probó publicar una notificación por cada conversación con mensajes no leídos."
+        )
+        conversations.size
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (exception: Exception) {
+        NotificationDiagnosticStore.record(
+            appContext,
+            "DIAGNOSTIC_PUBLISH",
+            "ERROR",
+            "Falló la prueba de publicación: ${exception.javaClass.simpleName}."
+        )
+        throw exception
+    }
+}
+
+private fun notificationReadiness(context: android.content.Context): NotificationReadiness {
+    val permission = when {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> "No requerido en esta versión"
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED -> "Concedido"
+        else -> "Denegado"
+    }
+    val channel = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        "No se usan canales en esta versión"
+    } else {
+        val notificationChannel = context.getSystemService(NotificationManager::class.java)
+            ?.getNotificationChannel(ChatNotificationPublisher.CHANNEL_ID)
+        when {
+            notificationChannel == null -> "Aún no creado"
+            notificationChannel.importance == NotificationManager.IMPORTANCE_NONE ->
+                "Bloqueado en los ajustes de Android"
+            else -> "Habilitado (importancia ${notificationChannel.importance})"
+        }
+    }
+    return NotificationReadiness(
+        fcmConfigured = BuildConfig.FCM_ENABLED,
+        permission = permission,
+        appNotificationsEnabled = NotificationManagerCompat.from(context)
+            .areNotificationsEnabled(),
+        channel = channel
+    )
+}
+
+private fun buildNotificationDiagnosticReport(
+    readiness: NotificationReadiness,
+    scanSummary: NotificationScanSummary,
+    events: List<NotificationDiagnosticEvent>
+): String = buildString {
+    appendLine("JChat notification diagnostic")
+    appendLine("fcm_configured=${readiness.fcmConfigured}")
+    appendLine("notification_permission=${readiness.permission}")
+    appendLine("app_notifications_enabled=${readiness.appNotificationsEnabled}")
+    appendLine("message_channel=${readiness.channel}")
+    appendLine("active_jchat_notifications=${scanSummary.activeNotifications ?: "unknown"}")
+    appendLine("local_unread_messages=${scanSummary.unreadMessages ?: "unknown"}")
+    appendLine("local_unread_conversations=${scanSummary.unreadConversations ?: "unknown"}")
+    appendLine("events:")
+    events.asReversed().forEach { event ->
+        appendLine(
+            "${DateFormat.getDateTimeInstance().format(Date(event.timestamp))} | " +
+                "${event.stage} | ${event.status} | ${event.detail}"
+        )
+    }
+}
+
+@Composable
+private fun NotificationReadinessRow(label: String, value: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall)
+        Text(
+            value,
+            Modifier.padding(start = 12.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
+}
+
+@Composable
 fun DevelopmentModeScreen(
     settings: DevelopmentModeSettings,
     onSettingsChange: (DevelopmentModeSettings) -> Unit,
     onBack: () -> Unit,
     messageDeletionDiagnostics: List<MessageDeletionDiagnostic> = emptyList(),
-    onClearMessageDeletionDiagnostics: () -> Unit = {}
+    onClearMessageDeletionDiagnostics: () -> Unit = {},
+    fileTransferDiagnostics: List<FileTransferDiagnostic> = emptyList(),
+    onClearFileTransferDiagnostics: () -> Unit = {}
 ) {
     var selectedDeletionDiagnostic by remember { mutableStateOf<MessageDeletionDiagnostic?>(null) }
+    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -176,6 +630,83 @@ fun DevelopmentModeScreen(
                 onSettingsChange(settings.copy(showEncryptionStatus = it))
             }
         )
+        if (settings.enabled) {
+            SectionLabel("Diagnóstico: envío de archivos")
+            Text(
+                "Registra preparación, compresión, estado de Realtime, aceptación y ACKs " +
+                    "de transferencias de video, audio y otros archivos. Copia el resultado " +
+                    "después de reproducir el problema.",
+                Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (fileTransferDiagnostics.isEmpty()) {
+                Text(
+                    "Todavía no hay intentos de envío en esta sesión.",
+                    Modifier.padding(horizontal = 22.dp, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            } else {
+                fileTransferDiagnostics.forEach { diagnostic ->
+                    Card(
+                        Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 5.dp)
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Text(
+                                diagnostic.fileName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "${diagnostic.stage} · ${diagnostic.state} · " +
+                                    "${diagnostic.acknowledgedChunks ?: 0}/" +
+                                    "${diagnostic.totalChunks ?: "?"} fragmentos",
+                                Modifier.padding(top = 3.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                diagnostic.detail.substringBefore('\n').take(240),
+                                Modifier.padding(top = 4.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 3
+                            )
+                            Text(
+                                "Realtime: ${diagnostic.realtimeState ?: "sin estado"} · " +
+                                    DateFormat.getDateTimeInstance()
+                                        .format(Date(diagnostic.updatedAt)),
+                                Modifier.padding(top = 4.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            TextButton(
+                                onClick = {
+                                    clipboardManager.setText(
+                                        AnnotatedString(diagnostic.clipboardText())
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Diagnóstico copiado",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("Copiar diagnóstico")
+                            }
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = onClearFileTransferDiagnostics,
+                    modifier = Modifier.align(Alignment.End).padding(horizontal = 14.dp)
+                ) {
+                    Text("Limpiar diagnósticos de archivos")
+                }
+            }
+        }
         Text(
             "El modo E2EE aún no está integrado. Este indicador muestra el modo "
                 + "registrado en el mensaje y no confirma que su contenido esté cifrado de extremo a extremo.",

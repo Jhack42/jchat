@@ -52,6 +52,10 @@ pub struct Settings {
     pub outbound_queue_capacity: usize,
     pub heartbeat_seconds: u64,
     pub heartbeat_timeout_seconds: u64,
+    pub call_invitation_ttl_seconds: u64,
+    pub call_active_lease_seconds: u64,
+    pub call_recovery_grace_seconds: u64,
+    pub call_cleanup_interval_seconds: u64,
     pub message_persistence_mode: MessagePersistenceMode,
     pub ram_message_ttl_seconds: u64,
     pub ram_max_messages_per_recipient: usize,
@@ -110,6 +114,19 @@ impl Settings {
             outbound_queue_capacity: number("REALTIME_OUTBOUND_QUEUE_CAPACITY", 128)?,
             heartbeat_seconds: number("REALTIME_HEARTBEAT_SECONDS", 20)?,
             heartbeat_timeout_seconds: number("REALTIME_HEARTBEAT_TIMEOUT_SECONDS", 60)?,
+            call_invitation_ttl_seconds: number(
+                "REALTIME_CALL_INVITATION_TTL_SECONDS",
+                crate::call_registry::DEFAULT_CALL_INVITATION_TTL_SECONDS,
+            )?,
+            call_active_lease_seconds: number(
+                "REALTIME_CALL_ACTIVE_LEASE_SECONDS",
+                crate::call_registry::DEFAULT_CALL_ACTIVE_LEASE_SECONDS,
+            )?,
+            call_recovery_grace_seconds: number(
+                "REALTIME_CALL_RECOVERY_GRACE_SECONDS",
+                crate::call_registry::DEFAULT_CALL_RECOVERY_GRACE_SECONDS,
+            )?,
+            call_cleanup_interval_seconds: number("REALTIME_CALL_CLEANUP_INTERVAL_SECONDS", 1)?,
             message_persistence_mode: MessagePersistenceMode::from_env()?,
             ram_message_ttl_seconds: number("REALTIME_RAM_MESSAGE_TTL_SECONDS", 86_400)?,
             ram_max_messages_per_recipient: number(
@@ -134,6 +151,11 @@ impl Settings {
             || settings.outbound_queue_capacity == 0
             || settings.heartbeat_seconds == 0
             || settings.heartbeat_timeout_seconds <= settings.heartbeat_seconds
+            || settings.call_invitation_ttl_seconds == 0
+            || settings.call_invitation_ttl_seconds > 300
+            || settings.call_active_lease_seconds <= settings.heartbeat_timeout_seconds
+            || settings.call_recovery_grace_seconds == 0
+            || settings.call_cleanup_interval_seconds == 0
             || settings.ram_message_ttl_seconds == 0
             || settings.ram_max_messages_per_recipient == 0
             || settings.ram_max_bytes_per_recipient == 0

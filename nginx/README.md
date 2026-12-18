@@ -16,6 +16,10 @@ Esta configuracion independiente vive en `nginx/` y enruta:
 - Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
   esta disponible en `/__health/diagnostics`.
 
+La señalización de llamadas implementada en Rust reutiliza el mismo `/ws`; esta
+fase no requiere ni añade rutas NGINX nuevas. Tampoco se configuró TURN aún,
+por lo que no hay cambios de puertos multimedia en esta etapa.
+
 La configuracion principal es `conf/nginx.conf`; incluye el sitio en
 `sites/jchat.conf`. El `map` esta en contexto `http`, fuera de `server`.
 Los PID, logs y temporales usan rutas relativas al prefijo de este directorio.

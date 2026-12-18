@@ -26,7 +26,7 @@ import com.example.jchat.data.local.MessageEncryptionMode
 import com.example.jchat.data.local.SqlCipherChatStore
 
 object ChatNotificationPublisher {
-    private const val CHANNEL_ID = "jchat_messages"
+    const val CHANNEL_ID = "jchat_messages"
     private const val SUMMARY_ID = 1
     private const val CONVERSATION_NOTIFICATION_ID = 2
     private const val EXTRA_CONVERSATION_ID = "jchat.extra.conversation_id"
@@ -39,9 +39,34 @@ object ChatNotificationPublisher {
         accountId: String?,
         conversationId: String?
     ) {
-        if (accountId.isNullOrBlank() || conversationId.isNullOrBlank()) return
+        if (accountId.isNullOrBlank()) {
+            NotificationDiagnosticStore.record(
+                context,
+                "PENDING_NOTIFICATION",
+                "BLOCKED",
+                "No hay una cuenta activa para asociar el push."
+            )
+            return
+        }
+        if (conversationId.isNullOrBlank()) {
+            NotificationDiagnosticStore.record(
+                context,
+                "PENDING_NOTIFICATION",
+                "BLOCKED",
+                "El push no incluyó el identificador de conversación."
+            )
+            return
+        }
         val conversation = store.conversations(accountId).firstOrNull { it.id == conversationId }
-            ?: return
+        if (conversation == null) {
+            NotificationDiagnosticStore.record(
+                context,
+                "PENDING_NOTIFICATION",
+                "BLOCKED",
+                "La conversación del push no existe en el almacenamiento local."
+            )
+            return
+        }
         publish(context, store, serverOrigin, accountId, conversation, emptyList())
     }
 
@@ -50,19 +75,42 @@ object ChatNotificationPublisher {
         store: SqlCipherChatStore,
         serverOrigin: String,
         accountId: String,
-        conversationId: String
+        conversationId: String,
+        allowWhileForeground: Boolean = false
     ) {
         val conversation = store.conversations(accountId).firstOrNull { it.id == conversationId }
-            ?: return
+        if (conversation == null) {
+            NotificationDiagnosticStore.record(
+                context,
+                "RECOVERED_NOTIFICATION",
+                "BLOCKED",
+                "No se encontró la conversación local del mensaje recuperado."
+            )
+            return
+        }
         val incomingUnread = store.messages(conversationId, accountId)
             .filter { !it.isMine && it.readAt == null }
             .takeLast(MAX_STYLE_MESSAGES)
         if (incomingUnread.isEmpty()) {
+            NotificationDiagnosticStore.record(
+                context,
+                "RECOVERED_NOTIFICATION",
+                "SKIPPED",
+                "No quedan mensajes entrantes sin leer para notificar."
+            )
             cancelConversation(context, serverOrigin, accountId, conversationId)
             updateSummary(context, store, serverOrigin, accountId)
             return
         }
-        publish(context, store, serverOrigin, accountId, conversation, incomingUnread)
+        publish(
+            context,
+            store,
+            serverOrigin,
+            accountId,
+            conversation,
+            incomingUnread,
+            allowWhileForeground
+        )
     }
 
     fun refreshConversation(
@@ -90,19 +138,49 @@ object ChatNotificationPublisher {
         serverOrigin: String,
         accountId: String,
         conversation: LocalConversation,
-        messages: List<LocalMessage>
+        messages: List<LocalMessage>,
+        allowWhileForeground: Boolean = false
     ) {
         val manager = NotificationManagerCompat.from(context)
         val tag = conversationTag(serverOrigin, accountId, conversation.id)
         val locusId = tag
-        if (!conversation.notificationsEnabled || !canNotify(context) ||
-            (context.applicationContext as? JChatApplication)?.isForeground == true
-        ) {
+        val blockedReason = when {
+            !conversation.notificationsEnabled ->
+                "Las notificaciones están desactivadas para esta conversación."
+            !canNotify(context) ->
+                "Android no concedió el permiso POST_NOTIFICATIONS."
+            !manager.areNotificationsEnabled() ->
+                "Las notificaciones de JChat están desactivadas en Android."
+            !allowWhileForeground &&
+                (context.applicationContext as? JChatApplication)?.isForeground == true ->
+                "La app está visible; el comportamiento actual omite avisos en primer plano."
+            else -> null
+        }
+        if (blockedReason != null) {
+            NotificationDiagnosticStore.record(
+                context,
+                "NOTIFICATION_PUBLISH",
+                "BLOCKED",
+                blockedReason
+            )
             manager.cancel(tag, CONVERSATION_NOTIFICATION_ID)
             updateSummary(context, store, serverOrigin, accountId)
             return
         }
         createChannel(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = context.getSystemService(NotificationManager::class.java)
+                ?.getNotificationChannel(CHANNEL_ID)
+            if (channel == null || channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                NotificationDiagnosticStore.record(
+                    context,
+                    "NOTIFICATION_PUBLISH",
+                    "BLOCKED",
+                    "El canal Mensajes no existe o está bloqueado en los ajustes de Android."
+                )
+                return
+            }
+        }
 
         val me = Person.Builder()
             .setName("JChat")
@@ -183,7 +261,23 @@ object ChatNotificationPublisher {
             .setAutoCancel(true)
             .build()
 
-        manager.notify(tag, CONVERSATION_NOTIFICATION_ID, notification)
+        try {
+            manager.notify(tag, CONVERSATION_NOTIFICATION_ID, notification)
+            NotificationDiagnosticStore.record(
+                context,
+                "NOTIFICATION_PUBLISH",
+                "POSTED",
+                "Android aceptó la solicitud de publicar la notificación de conversación."
+            )
+        } catch (exception: RuntimeException) {
+            NotificationDiagnosticStore.record(
+                context,
+                "NOTIFICATION_PUBLISH",
+                "ERROR",
+                "Falló NotificationManager: ${exception.javaClass.simpleName}."
+            )
+            throw exception
+        }
         updateSummary(context, store, serverOrigin, accountId)
     }
 

@@ -18,19 +18,55 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onNewToken(token: String) {
+        NotificationDiagnosticStore.record(
+            applicationContext,
+            "FCM_TOKEN",
+            "RECEIVED",
+            "Firebase entregó o renovó el token del dispositivo."
+        )
         scope.launch {
             try {
                 val serverStore = com.example.jchat.data.auth.ServerConfigStore(applicationContext)
                 val tokenStore = com.example.jchat.data.auth.SecureTokenStore(applicationContext)
                 val serverUrl = serverStore.readUrl()
-                val account = tokenStore.activeAccount(serverUrl) ?: return@launch
-                val sessionToken = tokenStore.readToken(account) ?: return@launch
+                val account = tokenStore.activeAccount(serverUrl)
+                if (account == null) {
+                    NotificationDiagnosticStore.record(
+                        applicationContext,
+                        "TOKEN_REGISTRATION",
+                        "SKIPPED",
+                        "No hay una cuenta activa cuando Firebase renueva el token."
+                    )
+                    return@launch
+                }
+                val sessionToken = tokenStore.readToken(account)
+                if (sessionToken == null) {
+                    NotificationDiagnosticStore.record(
+                        applicationContext,
+                        "TOKEN_REGISTRATION",
+                        "SKIPPED",
+                        "La cuenta activa no tiene una sesión válida."
+                    )
+                    return@launch
+                }
                 com.example.jchat.data.auth.JChatApi.registerPushToken(
                     serverUrl,
                     sessionToken,
                     token
                 )
+                NotificationDiagnosticStore.record(
+                    applicationContext,
+                    "TOKEN_REGISTRATION",
+                    "OK",
+                    "El token renovado se registró en el servidor."
+                )
             } catch (exception: Exception) {
+                NotificationDiagnosticStore.record(
+                    applicationContext,
+                    "TOKEN_REGISTRATION",
+                    "ERROR",
+                    "Falló el registro del token renovado: ${exception.javaClass.simpleName}."
+                )
                 Log.w(TAG, "No se pudo actualizar el token FCM.", exception)
             }
         }
@@ -38,21 +74,54 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val kind = message.data["kind"]
-        if (kind != "message_pending") return
         val messageId = message.data["message_id"]
         val conversationId = message.data["conversation_id"]
-        Log.i(TAG, "ANDROID_FCM_RECEIVED message_id_present=${!messageId.isNullOrBlank()}")
-        if (!(applicationContext as JChatApplication).isForeground) {
-            val serverUrl = com.example.jchat.data.auth.ServerConfigStore(applicationContext).readUrl()
-            val accountId = com.example.jchat.data.auth.SecureTokenStore(applicationContext)
-                .activeAccount(serverUrl)?.id
-            ChatNotificationPublisher.showPending(
+        if (kind != "message_pending") {
+            NotificationDiagnosticStore.record(
                 applicationContext,
-                (applicationContext as JChatApplication).localChatStore,
-                serverUrl,
-                accountId,
-                conversationId
+                "FCM_RECEIVE",
+                "IGNORED",
+                "Llegó un mensaje FCM de tipo no reconocido."
             )
+            return
+        }
+        Log.i(TAG, "ANDROID_FCM_RECEIVED message_id_present=${!messageId.isNullOrBlank()}")
+        NotificationDiagnosticStore.record(
+            applicationContext,
+            "FCM_RECEIVE",
+            "OK",
+            "Llegó message_pending; message_id_present=${!messageId.isNullOrBlank()}, " +
+                "conversation_id_present=${!conversationId.isNullOrBlank()}."
+        )
+        try {
+            if ((applicationContext as JChatApplication).isForeground) {
+                NotificationDiagnosticStore.record(
+                    applicationContext,
+                    "NOTIFICATION_PUBLISH",
+                    "SKIPPED",
+                    "FCM llegó mientras JChat estaba visible."
+                )
+            } else {
+                val serverUrl =
+                    com.example.jchat.data.auth.ServerConfigStore(applicationContext).readUrl()
+                val accountId = com.example.jchat.data.auth.SecureTokenStore(applicationContext)
+                    .activeAccount(serverUrl)?.id
+                ChatNotificationPublisher.showPending(
+                    applicationContext,
+                    (applicationContext as JChatApplication).localChatStore,
+                    serverUrl,
+                    accountId,
+                    conversationId
+                )
+            }
+        } catch (exception: Exception) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "NOTIFICATION_PREPARE",
+                "ERROR",
+                "Falló la preparación inmediata: ${exception.javaClass.simpleName}."
+            )
+            Log.e(TAG, "No se pudo preparar la notificación FCM.", exception)
         }
         Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
         scheduleRecovery()
@@ -66,11 +135,27 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
                     .build()
             )
             .build()
-        WorkManager.getInstance(applicationContext).enqueueUniqueWork(
-            RECOVERY_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
-            request
-        )
+        try {
+            WorkManager.getInstance(applicationContext).enqueueUniqueWork(
+                RECOVERY_WORK_NAME,
+                ExistingWorkPolicy.KEEP,
+                request
+            )
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "MESSAGE_RECOVERY",
+                "SCHEDULED",
+                "WorkManager aceptó la solicitud de recuperar mensajes pendientes."
+            )
+        } catch (exception: RuntimeException) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "MESSAGE_RECOVERY",
+                "ERROR",
+                "No se pudo programar la recuperación: ${exception.javaClass.simpleName}."
+            )
+            throw exception
+        }
     }
 
     private companion object {

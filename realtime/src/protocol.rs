@@ -2,6 +2,44 @@ use crate::profile::{ProfileAvatarManifest, ProfileAvatarPolicy};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const CALL_PROTOCOL_VERSION: u16 = 1;
+pub const CALL_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CallKind {
+    Voice,
+    Video,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CallClientEnvelope {
+    pub protocol_version: u16,
+    pub call_id: Uuid,
+    pub event_id: Uuid,
+    pub recipient_identity_id: Uuid,
+    #[serde(default)]
+    pub recipient_device_id: Option<Uuid>,
+    pub kind: CallKind,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CallServerEnvelope {
+    pub protocol_version: u16,
+    pub call_id: Uuid,
+    pub event_id: Uuid,
+    pub sender_identity_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub recipient_identity_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_device_id: Option<Uuid>,
+    pub kind: CallKind,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientEvent {
@@ -74,6 +112,8 @@ pub enum ClientEvent {
         total_chunks: u32,
         chunk_size: u32,
         file_sha256: String,
+        #[serde(default)]
+        client_created_at: i64,
     },
     FileTransferResume {
         transfer_id: Uuid,
@@ -86,6 +126,8 @@ pub enum ClientEvent {
         total_chunks: u32,
         chunk_size: u32,
         file_sha256: String,
+        #[serde(default)]
+        client_created_at: i64,
     },
     FileTransferAccept {
         transfer_id: Uuid,
@@ -108,6 +150,76 @@ pub enum ClientEvent {
         transfer_id: Uuid,
         code: String,
         message: String,
+    },
+    CallInvite {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallRinging {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallAccept {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallReject {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallBusy {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallOffer {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallAnswer {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    IceCandidate {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallEnd {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallCancel {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallTimeout {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
+    },
+    CallHeartbeat {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
     },
 }
 
@@ -232,6 +344,7 @@ pub enum ServerEvent {
         total_chunks: u32,
         chunk_size: u32,
         file_sha256: String,
+        client_created_at: i64,
     },
     FileTransferResume {
         transfer_id: Uuid,
@@ -246,6 +359,7 @@ pub enum ServerEvent {
         total_chunks: u32,
         chunk_size: u32,
         file_sha256: String,
+        client_created_at: i64,
     },
     FileTransferStatus {
         transfer_id: Uuid,
@@ -278,6 +392,78 @@ pub enum ServerEvent {
         code: String,
         message: String,
     },
+    CallInvite {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallRinging {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallAccept {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallReject {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallBusy {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallOffer {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallAnswer {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    IceCandidate {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallEnd {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallCancel {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallTimeout {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
+    CallInvitationCancelled {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
+    },
 }
 
 impl ServerEvent {
@@ -288,7 +474,7 @@ impl ServerEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientEvent, ServerEvent};
+    use super::{CALL_PROTOCOL_VERSION, CallKind, CallServerEnvelope, ClientEvent, ServerEvent};
     use crate::profile::ProfileAvatarManifest;
     use serde_json::Value;
     use uuid::Uuid;
@@ -468,10 +654,32 @@ mod tests {
             "file_size": 5,
             "total_chunks": 1,
             "chunk_size": 8,
-            "file_sha256": "a".repeat(64)
+            "file_sha256": "a".repeat(64),
+            "client_created_at": 1_700_000_000_000_i64
         }))
         .unwrap();
         assert!(matches!(request, ClientEvent::FileTransferStart { .. }));
+        let legacy_request: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "file_transfer_start",
+            "transfer_id": transfer_id,
+            "conversation_id": "conversation",
+            "recipient_identity_id": recipient_identity_id,
+            "recipient_device_id": recipient_device_id,
+            "file_name": "photo.bin",
+            "mime_type": "application/octet-stream",
+            "file_size": 5,
+            "total_chunks": 1,
+            "chunk_size": 8,
+            "file_sha256": "a".repeat(64)
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_request,
+            ClientEvent::FileTransferStart {
+                client_created_at: 0,
+                ..
+            }
+        ));
 
         let event = ServerEvent::FileTransferStatus {
             transfer_id,
@@ -496,6 +704,7 @@ mod tests {
             total_chunks: 1,
             chunk_size: 8,
             file_sha256: "a".repeat(64),
+            client_created_at: 1_700_000_000_000,
         }
         .json();
         let decoded: Value = serde_json::from_str(&offer).unwrap();
@@ -511,6 +720,64 @@ mod tests {
         assert_eq!(
             decoded["sender_identity_id"],
             sender_identity_id.to_string()
+        );
+        assert_eq!(decoded["client_created_at"], 1_700_000_000_000_i64);
+    }
+
+    #[test]
+    fn call_events_use_versioned_envelope_and_snake_case() {
+        let request: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "call_invite",
+            "protocol_version": CALL_PROTOCOL_VERSION,
+            "call_id": Uuid::from_u128(1),
+            "event_id": Uuid::from_u128(2),
+            "recipient_identity_id": Uuid::from_u128(3),
+            "recipient_device_id": Uuid::from_u128(4),
+            "kind": "VOICE",
+            "created_at": 1_700_000_000_000_u64,
+            "expires_at": 1_700_000_030_000_u64,
+            "payload": {"reason": "test"}
+        }))
+        .unwrap();
+        assert!(matches!(request, ClientEvent::CallInvite { .. }));
+        let heartbeat: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "call_heartbeat",
+            "protocol_version": CALL_PROTOCOL_VERSION,
+            "call_id": Uuid::from_u128(1),
+            "event_id": Uuid::from_u128(8),
+            "recipient_identity_id": Uuid::from_u128(3),
+            "recipient_device_id": Uuid::from_u128(4),
+            "kind": "VOICE",
+            "created_at": 1_700_000_000_000_u64,
+            "expires_at": 1_700_000_030_000_u64
+        }))
+        .unwrap();
+        assert!(matches!(heartbeat, ClientEvent::CallHeartbeat { .. }));
+
+        let event = ServerEvent::CallOffer {
+            envelope: CallServerEnvelope {
+                protocol_version: CALL_PROTOCOL_VERSION,
+                call_id: Uuid::from_u128(1),
+                event_id: Uuid::from_u128(5),
+                sender_identity_id: Uuid::from_u128(6),
+                sender_device_id: Uuid::from_u128(7),
+                recipient_identity_id: Uuid::from_u128(3),
+                recipient_device_id: Some(Uuid::from_u128(4)),
+                kind: CallKind::Voice,
+                created_at: 1_700_000_000_000,
+                expires_at: 1_700_000_030_000,
+            },
+            payload: Some(serde_json::json!({"sdp": "redacted"})),
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(decoded["type"], "call_offer");
+        assert_eq!(decoded["protocol_version"], CALL_PROTOCOL_VERSION);
+        assert_eq!(decoded["kind"], "VOICE");
+        assert_eq!(decoded["call_id"], Uuid::from_u128(1).to_string());
+        assert_eq!(
+            decoded["recipient_device_id"],
+            Uuid::from_u128(4).to_string()
         );
     }
 }

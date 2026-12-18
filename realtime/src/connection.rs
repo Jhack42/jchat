@@ -157,6 +157,16 @@ impl ConnectionManager {
             .unwrap_or(0)
     }
 
+    pub fn device_ids_for_identity(&self, identity_id: Uuid) -> Vec<Uuid> {
+        self.devices
+            .iter()
+            .filter(|entry| entry.key().0 == identity_id)
+            .map(|entry| entry.key().1)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn touch(&self, identity_id: Uuid, device_id: Uuid, connection_id: Uuid) {
         if let Some(mut connections) = self.devices.get_mut(&(identity_id, device_id)) {
             if let Some(connection) = connections.get_mut(&connection_id) {

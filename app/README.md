@@ -74,11 +74,21 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   Al adjuntar, permite seleccionar hasta diez fotos y videos, revisar la selección
   y escribir un comentario antes del envío. Los adjuntos se envían individualmente
   y el comentario como mensaje de texto junto a ellos. Los archivos multimedia y
-  documentos recibidos se muestran desde su copia privada local.
+  documentos recibidos se muestran desde su copia privada local. Las fotos y videos
+  se abren en un visor continuo a pantalla completa: se navega horizontalmente por
+  la secuencia cronológica combinada de fotos, stickers, GIF y videos locales,
+  empezando en el elemento elegido. Permite ampliar imágenes y reproducir videos
+  con pausa, progreso y velocidad. Los videos nuevos conservan la fecha de origen
+  en el evento de transferencia; transferencias antiguas sin esa marca usan la
+  fecha local registrada.
 - Administración de almacenamiento por conversación: ordena imágenes locales
   por tamaño o fecha y permite eliminar mensajes con imágenes seleccionados,
   solo de este dispositivo y tras confirmación. Las copias de otros participantes
   no se eliminan.
+- En una conversación, mantén presionado un mensaje para seleccionar varios,
+  copiarlos o eliminarlos en grupo. La eliminación para todos se ofrece solo
+  cuando todos los mensajes seleccionados son propios y cumplen el límite vigente;
+  la eliminación local solo los quita de este dispositivo.
 - Pantalla local de información por conversación, preferencias guardadas de
   notificaciones/sonido/vibración. El modo de cifrado por mensaje se oculta en
   el chat normal y puede mostrarse desde el modo de desarrollo.
@@ -101,12 +111,27 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   notificación genérica al recibir el evento y la actualiza con los mensajes
   entrantes recuperados desde Rust. Las notificaciones se agrupan por servidor,
   cuenta y conversación, y se cancelan al leer el chat o desactivar sus avisos.
-  Los mensajes E2EE conservan una vista previa genérica.
+  La recepción directa por Realtime también actualiza el aviso local después de
+  guardar el mensaje. Si la app está visible, no se muestra una notificación del
+  sistema. Los mensajes E2EE conservan una vista previa genérica.
 
-Para habilitar FCM, coloca `app/google-services.json` fuera del control de
-versiones y usa el proyecto Firebase correspondiente. Sin ese archivo, la app
-compila y sigue funcionando sin push. Android solicita permiso de notificaciones
-en Android 13+; denegar el permiso no afecta mensajería ni almacenamiento local.
+Para habilitar FCM, coloca el archivo generado por Firebase en
+`app/app/google-services.json` (junto al `build.gradle.kts` del módulo Android)
+y usa un proyecto cuya app Android tenga el identificador `com.example.jchat`.
+El archivo debe estar presente al compilar: si falta, `FCM_ENABLED` queda en
+`false`, no se registra ningún token y no pueden llegar notificaciones remotas.
+El estado se informa en Logcat con la etiqueta `JChatPush`. Sin la configuración,
+la app compila y funciona sin push; tampoco solicita el permiso de notificaciones.
+Con FCM habilitado, Android solicita permiso de notificaciones en Android 13+;
+denegarlo no afecta mensajería ni almacenamiento local.
+La pantalla Ajustes > Notificaciones muestra el estado de FCM, permiso y canal,
+además de un historial local por etapas: recepción FCM, recuperación del mensaje
+y resultado de publicación. También busca avisos de JChat que sigan activos en
+Android y mensajes entrantes no leídos en el almacenamiento local. Android no
+permite consultar desde esta pantalla avisos que ya fueron descartados. El
+botón de prueba publica avisos locales usando conversaciones con mensajes no
+leídos, sin probar el transporte FCM. El historial no guarda tokens ni contenido
+del chat; se puede copiar o limpiar.
 Si el usuario fuerza la detención de la aplicación o restringe su actividad en
 segundo plano, Android puede impedir que el servicio FCM y WorkManager ejecuten
 la recuperación. JChat no promete entrega inmediata en esos casos; al abrir la
@@ -116,7 +141,9 @@ Firebase invoque el servicio de recepción; la notificación se crea en Android
 antes de iniciar WorkManager y no incluye texto ni contenido E2EE. Tras recuperar
 los mensajes, Android actualiza el estilo de mensajería y el resumen agrupado.
 Al tocar una notificación, la app abre la conversación correspondiente. Si la
-app está visible, no se muestran notificaciones emergentes.
+app está visible, no se muestran notificaciones emergentes. Para verificar una
+notificación push, prueba con la app en segundo plano, permiso concedido y el
+canal «Mensajes» habilitado en los ajustes de Android.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
 mantiene conexiones simultáneas a todas ellas**.
@@ -132,14 +159,25 @@ una base SQLite sin cifrar. La base incluye estructuras locales para:
 - conversaciones directas o grupales y sus participantes;
 - mensajes, contenido legible localmente, sobres y modo de cifrado por mensaje;
 - estado de entrega y paquetes pendientes para futuros reintentos;
-- estado de proveedores de cifrado E2EE.
-- preferencia E2EE y ajustes de notificación por conversación.
+- estado de proveedores de cifrado E2EE;
+- preferencia E2EE y ajustes de notificación por conversación;
+- reglas locales de autorización y bloqueo de llamadas, aisladas por servidor,
+  cuenta e identidad.
 
 Los mensajes locales se consultan desde SQLCipher para las pantallas de chats y
 conversación. La clave envuelta y los archivos de base de datos se excluyen de
 las copias de seguridad de Android: no es posible restaurar esa base en otro
 dispositivo sin su clave original. Borrar los datos o desinstalar la app elimina
 el acceso a los chats locales.
+
+Las reglas de llamadas se guardan en la misma base SQLCipher. Si no existe una
+regla de autorización, la invitación se rechaza; el bloqueo elimina cualquier
+autorización anterior y desbloquear no la restaura. Son reglas locales a este
+dispositivo: no se sincronizan entre dispositivos ni se envían a Quarkus,
+PostgreSQL o Rust.
+Las notificaciones de llamada (por ejemplo, llamada perdida) aún no se generan
+como mensajes; cuando se implementen deberán usar el pipeline de mensajes y la
+política de persistencia activa, que actualmente es `NONE`.
 
 ## Estado de mensajería y límites
 
@@ -251,7 +289,9 @@ están implementados. La sección de enlaces se deriva del texto local:
 - APIs de conversación/destinatarios en Quarkus y entrega pendiente duradera;
 - conexiones WebSocket simultáneas a varios servidores;
 - alta y administración funcional de grupos;
-- llamadas de voz/video;
+- WebRTC de voz/video — pendiente. Android ya almacena permisos y bloqueos en
+  SQLCipher, procesa los eventos de llamada de Realtime y rechaza invitaciones
+  no autorizadas; la transmisión multimedia todavía no está implementada;
 - sincronización del perfil, privacidad y preferencias de notificaciones.
 
 La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.

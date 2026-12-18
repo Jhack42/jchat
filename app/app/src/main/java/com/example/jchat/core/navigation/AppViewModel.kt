@@ -26,6 +26,7 @@ import com.example.jchat.data.local.GifImage
 import com.example.jchat.data.local.StoredMessageSticker
 import com.example.jchat.data.local.StoredMessageGif
 import com.example.jchat.data.local.SqlCipherChatStore
+import com.example.jchat.data.local.CallAccessRule
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.IdentityKeyService
@@ -34,6 +35,8 @@ import com.example.jchat.data.auth.RealtimeMessagePolicy
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
+import com.example.jchat.data.realtime.CallEventType
+import com.example.jchat.data.realtime.CallSignal
 import com.example.jchat.data.realtime.FileTransferProtocol
 import com.example.jchat.data.realtime.ProfileAvatarManifest
 import com.example.jchat.data.realtime.ProfileAvatarPolicy
@@ -48,9 +51,13 @@ import com.example.jchat.data.media.VideoCompressionProcessor
 import com.example.jchat.data.media.Mp3AudioMetadata
 import com.example.jchat.data.media.Mp3TransferProcessor
 import com.example.jchat.data.push.ChatNotificationPublisher
+import com.example.jchat.data.push.NotificationDiagnosticStore
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,6 +82,57 @@ data class MessageDeletionDiagnostic(
     val updatedAt: Long
 )
 
+data class FileTransferDiagnostic(
+    val transferId: String,
+    val conversationId: String?,
+    val fileName: String,
+    val mimeType: String?,
+    val sizeBytes: Long?,
+    val audioSizeBytes: Long?,
+    val direction: String,
+    val state: String,
+    val stage: String,
+    val detail: String,
+    val updatedAt: Long,
+    val remoteIdentityId: String?,
+    val remoteDeviceId: String?,
+    val acknowledgedChunks: Int?,
+    val totalChunks: Int?,
+    val chunkSize: Int?,
+    val recentEvents: List<String>,
+    val realtimeState: String?,
+    val realtimeDiagnostic: String?
+) {
+    fun clipboardText(): String = buildString {
+        appendLine("JChat file transfer diagnostic")
+        appendLine("captured_at=${Instant.ofEpochMilli(updatedAt)}")
+        appendLine("transfer_id=$transferId")
+        appendLine("conversation_id=${conversationId ?: "unknown"}")
+        appendLine("file_name=$fileName")
+        appendLine("mime_type=${mimeType ?: "unknown"}")
+        appendLine("size_bytes=${sizeBytes ?: "unknown"}")
+        audioSizeBytes?.let { appendLine("original_audio_size_bytes=$it") }
+        appendLine("direction=$direction")
+        appendLine("state=$state")
+        appendLine("stage=$stage")
+        appendLine("progress_chunks=${acknowledgedChunks ?: 0}/${totalChunks ?: "unknown"}")
+        chunkSize?.let { appendLine("chunk_size_bytes=$it") }
+        appendLine("recipient_identity_id=${remoteIdentityId ?: "unknown"}")
+        appendLine("recipient_device_id=${remoteDeviceId ?: "unknown"}")
+        appendLine("detail=$detail")
+        appendLine("recent_events:")
+        recentEvents.forEach { appendLine(it) }
+        realtimeState?.let { appendLine("realtime_state=$it") }
+        realtimeDiagnostic?.let {
+            appendLine("realtime_diagnostic:")
+            appendLine(it)
+        }
+    }.trim()
+}
+
+internal fun isAcceptableFileTransferAcceptState(state: String): Boolean =
+    state in setOf("PENDING", "OFFERED", "SENDING", "WAITING_COMPLETION")
+
 private data class PendingMessageDeletion(
     val conversationId: String,
     val peerIdentityId: String,
@@ -82,8 +140,16 @@ private data class PendingMessageDeletion(
     @Volatile var deletedAt: Long? = null
 )
 
+private data class CallRuleScope(
+    val serverOrigin: String,
+    val localAccountId: String,
+    val ownerIdentityId: String,
+    val peerIdentityId: String
+)
+
 class AppViewModel : ViewModel() {
     private var chatStore: SqlCipherChatStore? = null
+    private var appContext: Context? = null
     private var localProfilePhotoStore: LocalProfilePhotoStore? = null
     private var mediaFileManager: PrivateMediaFileManager? = null
     private var fileTransferFiles: FileTransferFiles? = null
@@ -100,6 +166,9 @@ class AppViewModel : ViewModel() {
     val fileTransfers: StateFlow<List<LocalFileTransfer>> = _fileTransfers.asStateFlow()
     private val _fileTransferProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
     val fileTransferProgress: StateFlow<Map<String, Int>> = _fileTransferProgress.asStateFlow()
+    private val _fileTransferDiagnostics = MutableStateFlow<List<FileTransferDiagnostic>>(emptyList())
+    val fileTransferDiagnostics: StateFlow<List<FileTransferDiagnostic>> =
+        _fileTransferDiagnostics.asStateFlow()
     private val onlineRecipients = ConcurrentHashMap.newKeySet<String>()
     private val inFlightFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
     private val acknowledgedFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
@@ -144,6 +213,10 @@ class AppViewModel : ViewModel() {
     private val _realtimeMessagePolicy = MutableStateFlow<RealtimeMessagePolicy?>(null)
     val realtimeMessagePolicy: StateFlow<RealtimeMessagePolicy?> =
         _realtimeMessagePolicy.asStateFlow()
+    private val _activeCallSignal = MutableStateFlow<CallSignal?>(null)
+    val activeCallSignal: StateFlow<CallSignal?> = _activeCallSignal.asStateFlow()
+    private val _callSignals = MutableSharedFlow<CallSignal>(extraBufferCapacity = 16)
+    val callSignals: SharedFlow<CallSignal> = _callSignals.asSharedFlow()
 
     fun attachLocalStore(
         store: SqlCipherChatStore,
@@ -152,14 +225,17 @@ class AppViewModel : ViewModel() {
         mediaFiles: PrivateMediaFileManager,
         context: Context
     ) {
+        appContext = context.applicationContext
         localProfilePhotoStore = profilePhotoStore
         mediaFileManager = mediaFiles
         fileTransferFiles = FileTransferFiles(context.applicationContext.filesDir)
         if (chatStore === store && activeAccountId == accountId) return
         if (activeAccountId != accountId) {
+            _activeCallSignal.value = null
             _messages.value = emptyList()
             _fileTransfers.value = emptyList()
             _fileTransferProgress.value = emptyMap()
+            _fileTransferDiagnostics.value = emptyList()
             onlineRecipients.clear()
             inFlightFileChunks.clear()
             acknowledgedFileChunks.clear()
@@ -180,6 +256,7 @@ class AppViewModel : ViewModel() {
     fun setActiveAccount(accountId: String) {
         if (activeAccountId == accountId) return
         activeAccountId = accountId
+        _activeCallSignal.value = null
         _messages.value = emptyList()
         _fileTransfers.value = emptyList()
         _fileTransferProgress.value = emptyMap()
@@ -192,6 +269,86 @@ class AppViewModel : ViewModel() {
         activeStickerConversationId = null
         activeGifConversationId = null
         refreshConversations()
+    }
+
+    suspend fun callAccessRuleForConversation(conversationId: String): CallAccessRule? =
+        withContext(Dispatchers.IO) {
+            val scope = resolveCallRuleScope(conversationId)
+            requireNotNull(chatStore).callAccessRule(
+                scope.serverOrigin,
+                scope.localAccountId,
+                scope.ownerIdentityId,
+                scope.peerIdentityId
+            )
+        }
+
+    suspend fun authorizeCallsForConversation(conversationId: String) {
+        withContext(Dispatchers.IO) {
+            val scope = resolveCallRuleScope(conversationId)
+            requireNotNull(chatStore).authorizeCallPeer(
+                scope.serverOrigin,
+                scope.localAccountId,
+                scope.ownerIdentityId,
+                scope.peerIdentityId
+            )
+        }
+    }
+
+    suspend fun revokeCallPermissionForConversation(conversationId: String) {
+        withContext(Dispatchers.IO) {
+            val scope = resolveCallRuleScope(conversationId)
+            requireNotNull(chatStore).revokeCallPermission(
+                scope.serverOrigin,
+                scope.localAccountId,
+                scope.ownerIdentityId,
+                scope.peerIdentityId
+            )
+        }
+    }
+
+    suspend fun blockCallsForConversation(conversationId: String) {
+        withContext(Dispatchers.IO) {
+            val scope = resolveCallRuleScope(conversationId)
+            requireNotNull(chatStore).blockCallPeer(
+                scope.serverOrigin,
+                scope.localAccountId,
+                scope.ownerIdentityId,
+                scope.peerIdentityId
+            )
+        }
+    }
+
+    suspend fun unblockCallsForConversation(conversationId: String) {
+        withContext(Dispatchers.IO) {
+            val scope = resolveCallRuleScope(conversationId)
+            requireNotNull(chatStore).unblockCallPeer(
+                scope.serverOrigin,
+                scope.localAccountId,
+                scope.ownerIdentityId,
+                scope.peerIdentityId
+            )
+        }
+    }
+
+    private suspend fun resolveCallRuleScope(conversationId: String): CallRuleScope {
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está disponible." }
+        val accountId = requireNotNull(activeAccountId) { "No hay una cuenta activa." }
+        ensureLocalRealtimeIdentity()
+        check(activeAccountId == accountId) { "La cuenta activa cambió." }
+        val conversation = store.conversations(accountId)
+            .firstOrNull { it.id == conversationId }
+            ?: error("No se encontró la conversación local.")
+        require(!conversation.group) { "Las reglas de llamadas solo aplican a chats directos." }
+        return CallRuleScope(
+            serverOrigin = store.conversationServerOrigin(conversationId, accountId),
+            localAccountId = accountId,
+            ownerIdentityId = requireNotNull(localIdentityId) {
+                "La cuenta no tiene una identidad Realtime activa."
+            },
+            peerIdentityId = requireNotNull(conversation.peerIdentityId) {
+                "El contacto no tiene una identidad Realtime asociada."
+            }
+        )
     }
 
     fun setDarkTheme(enabled: Boolean?) { _darkTheme.value = enabled }
@@ -380,10 +537,27 @@ class AppViewModel : ViewModel() {
         val accountId = activeAccountId ?: return null
         return viewModelScope.launch(Dispatchers.IO) {
             _messageSendError.value = null
+            val transferId = UUID.randomUUID().toString()
+            var diagnosticFileName = uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.takeIf(String::isNotBlank)
+                ?: "archivo"
+            var diagnosticMimeType: String? = null
+            var diagnosticFileSize: Long? = null
+            var diagnosticStage = "LOAD_CONVERSATION"
             var copiedPath: String? = null
             var copiedAudioPath: String? = null
             var copiedServer: String? = null
             var transferFiles: FileTransferFiles? = null
+            var diagnosticTransfer: LocalFileTransfer? = null
+            recordFileTransferDiagnostic(
+                transferId = transferId,
+                stage = "START",
+                detail = "Comenzó la preparación del archivo seleccionado.",
+                fileName = diagnosticFileName,
+                state = "PREPARING",
+                conversationId = conversationId
+            )
             try {
                 val store = requireNotNull(chatStore)
                 val conversation = store.conversations(accountId)
@@ -396,10 +570,23 @@ class AppViewModel : ViewModel() {
                     "No se encontró el dispositivo del destinatario."
                 }
                 val server = store.conversationServerOrigin(conversationId, accountId)
-                val transferId = UUID.randomUUID().toString()
                 val files = requireNotNull(fileTransferFiles)
                 transferFiles = files
                 val displayName = files.displayName(context.contentResolver, uri)
+                diagnosticFileName = displayName
+                diagnosticMimeType = context.contentResolver.getType(uri)
+                diagnosticStage = if (expectMp3) "VALIDATE_MP3" else "PREPARE_FILE"
+                recordFileTransferDiagnostic(
+                    transferId = transferId,
+                    stage = diagnosticStage,
+                    detail = "Validando formato y metadatos del archivo de origen.",
+                    fileName = displayName,
+                    mimeType = diagnosticMimeType,
+                    state = "PREPARING",
+                    conversationId = conversationId,
+                    remoteIdentityId = recipientIdentity,
+                    remoteDeviceId = recipientDevice
+                )
                 val detectedAudio = if (expectMp3) {
                     requireNotNull(
                         Mp3TransferProcessor.inspect(
@@ -418,6 +605,7 @@ class AppViewModel : ViewModel() {
                 var copiedAudioMetadata: Mp3AudioMetadata? = null
                 val prepared = when {
                     detectedAudio != null -> {
+                        diagnosticStage = "COPY_MP3_PRIVATE"
                         val raw = files.prepareOutgoing(
                             context.contentResolver,
                             uri,
@@ -436,6 +624,7 @@ class AppViewModel : ViewModel() {
                         ).copy(fileSize = raw.size, sha256 = raw.sha256)
                         copiedServer = server
                         if (zipAudio) {
+                            diagnosticStage = "ARCHIVE_MP3_ZIP"
                             val output = files.createCompressionOutput(
                                 server,
                                 accountId,
@@ -471,12 +660,14 @@ class AppViewModel : ViewModel() {
                         }
                     }
                     shouldCompress && FileTransferFiles.isVideo(context.contentResolver, uri) -> {
+                        diagnosticStage = "COMPRESS_VIDEO"
                         val originalSize = requireNotNull(
                             files.sourceSize(context.contentResolver, uri)
                         ) { "No se pudo determinar el tamaño del video seleccionado." }
                         require(originalSize in 1..FileTransferFiles.MAX_FILE_SIZE) {
                             "El video supera el límite de 3 GiB o está vacío."
                         }
+                        diagnosticFileSize = originalSize
                         val output = files.createCompressionOutput(
                             server,
                             accountId,
@@ -511,18 +702,24 @@ class AppViewModel : ViewModel() {
                             )
                         }
                     }
-                    else -> files.prepareOutgoing(
-                        context.contentResolver,
-                        uri,
-                        server,
-                        accountId,
-                        transferId,
-                        conversationId = conversationId
-                    )
+                    else -> {
+                        diagnosticStage = "COPY_FILE_PRIVATE"
+                        files.prepareOutgoing(
+                            context.contentResolver,
+                            uri,
+                            server,
+                            accountId,
+                            transferId,
+                            conversationId = conversationId
+                        )
+                    }
                 }
+                diagnosticStage = "REGISTER_TRANSFER"
                 copiedPath = prepared.path
                 copiedAudioPath = originalAudio?.path?.takeIf { it != prepared.path }
                 copiedServer = server
+                diagnosticMimeType = prepared.mimeType
+                diagnosticFileSize = prepared.size
                 val chunks = ((prepared.size + FileTransferFiles.CHUNK_SIZE - 1) /
                     FileTransferFiles.CHUNK_SIZE).toInt()
                 val now = System.currentTimeMillis()
@@ -553,12 +750,35 @@ class AppViewModel : ViewModel() {
                     audioFileSha256 = originalAudio?.sha256,
                     audioIsZip = detectedAudio != null && zipAudio
                 )
+                diagnosticTransfer = transfer
+                recordFileTransferDiagnostic(
+                    transfer = transfer,
+                    stage = "PREPARED",
+                    detail = "Archivo preparado en almacenamiento privado; " +
+                        "chunks=${transfer.totalChunks}, chunk_size=${transfer.chunkSize}, " +
+                        "zip_audio=${transfer.audioIsZip}, video_compression=$shouldCompress.",
+                    state = "PENDING",
+                    totalChunks = chunks
+                )
+                diagnosticStage = "SAVE_TRANSFER"
                 store.saveFileTransfer(transfer)
                 copiedPath = null
                 copiedAudioPath = null
                 refreshFileTransfers(conversationId, server, accountId, store)
                 sendFileTransferStart(transfer, resume = false)
             } catch (cancelled: CancellationException) {
+                recordFileTransferDiagnostic(
+                    transfer = diagnosticTransfer,
+                    transferId = transferId,
+                    stage = "CANCELLED",
+                    detail = "La preparación fue cancelada.",
+                    fileName = diagnosticFileName,
+                    mimeType = diagnosticMimeType,
+                    sizeBytes = diagnosticFileSize,
+                    state = "CANCELLED",
+                    conversationId = conversationId,
+                    exception = cancelled
+                )
                 val path = copiedPath
                 val origin = copiedServer
                 if (path != null && origin != null) {
@@ -572,6 +792,18 @@ class AppViewModel : ViewModel() {
                 }
                 throw cancelled
             } catch (exception: Exception) {
+                recordFileTransferDiagnostic(
+                    transfer = diagnosticTransfer,
+                    transferId = transferId,
+                    stage = diagnosticStage,
+                    detail = "Falló la preparación o el inicio de la transferencia.",
+                    fileName = diagnosticFileName,
+                    mimeType = diagnosticMimeType,
+                    sizeBytes = diagnosticFileSize,
+                    state = "ERROR",
+                    conversationId = conversationId,
+                    exception = exception
+                )
                 val path = copiedPath
                 val origin = copiedServer
                 if (path != null && origin != null) {
@@ -613,8 +845,22 @@ class AppViewModel : ViewModel() {
         expectMp3 = true
     )
 
-    fun reportFileSendError(message: String) {
+    fun reportFileSendError(
+        message: String,
+        conversationId: String,
+        uri: Uri,
+        exception: Throwable
+    ) {
         _messageSendError.value = message
+        recordFileTransferDiagnostic(
+            transferId = UUID.randomUUID().toString(),
+            stage = "DOCUMENT_SELECTION",
+            detail = "No se pudo validar el archivo seleccionado.",
+            fileName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank),
+            state = "ERROR",
+            conversationId = conversationId,
+            exception = exception
+        )
     }
 
     fun cancelFileTransfer(transfer: LocalFileTransfer) {
@@ -657,6 +903,14 @@ class AppViewModel : ViewModel() {
         } catch (exception: Exception) {
             _messageSendError.value = exception.message ?: "No se pudo abrir el archivo."
         }
+    }
+
+    fun videoFileFor(transfer: LocalFileTransfer): java.io.File? = try {
+        require(transfer.mimeType.startsWith("video/") && transfer.state == "COMPLETE")
+        requireNotNull(fileTransferFiles).fileFor(transfer).takeIf { it.isFile }
+    } catch (exception: Exception) {
+        Log.w(TAG, "No se pudo localizar el video local.", exception)
+        null
     }
 
     fun audioFileFor(transfer: LocalFileTransfer): java.io.File? = try {
@@ -769,21 +1023,130 @@ class AppViewModel : ViewModel() {
                 .put("total_chunks", transfer.totalChunks)
                 .put("chunk_size", transfer.chunkSize)
                 .put("file_sha256", transfer.fileSha256)
+                .put("client_created_at", transfer.createdAt)
         ) ?: false
-        if (sent) updateFileTransfer(transfer, "OFFERED")
+        if (sent) {
+            updateFileTransfer(
+                transfer,
+                "OFFERED",
+                if (resume) {
+                    "Realtime aceptó poner la oferta de reanudación en cola."
+                } else {
+                    "Realtime aceptó poner la oferta inicial en cola."
+                }
+            )
+        } else {
+            recordFileTransferDiagnostic(
+                transfer = transfer,
+                stage = "SEND_OFFER_FAILED",
+                detail = if (realtimeClient == null) {
+                    "No hay cliente Realtime asociado."
+                } else {
+                    "Realtime no pudo encolar el evento de inicio/reanudación."
+                }
+            )
+        }
     }
 
-    private fun updateFileTransfer(transfer: LocalFileTransfer, state: String) {
+    private fun updateFileTransfer(
+        transfer: LocalFileTransfer,
+        state: String,
+        diagnosticDetail: String? = null
+    ) {
         val updated = transfer.copy(state = state, updatedAt = System.currentTimeMillis())
         requireNotNull(chatStore).saveFileTransfer(updated)
         _fileTransfers.update { current ->
             current.map { if (it.transferId == transfer.transferId) updated else it }
         }
+        recordFileTransferDiagnostic(
+            transfer = updated,
+            stage = "STATE_UPDATE",
+            detail = diagnosticDetail ?: "El estado local cambió a $state.",
+            acknowledgedChunks = _fileTransferProgress.value[transfer.transferId]
+        )
         if (state in setOf("COMPLETE", "CANCELLED", "ERROR", "EXPIRED")) {
             inFlightFileChunks.remove(transfer.transferId)
             acknowledgedFileChunks.remove(transfer.transferId)
             nextFileChunkIndex.remove(transfer.transferId)
         }
+    }
+
+    private fun recordFileTransferDiagnostic(
+        transferId: String? = null,
+        stage: String,
+        detail: String,
+        transfer: LocalFileTransfer? = null,
+        fileName: String? = null,
+        mimeType: String? = null,
+        sizeBytes: Long? = null,
+        audioSizeBytes: Long? = null,
+        direction: String? = null,
+        state: String? = null,
+        conversationId: String? = null,
+        remoteIdentityId: String? = null,
+        remoteDeviceId: String? = null,
+        acknowledgedChunks: Int? = null,
+        totalChunks: Int? = null,
+        chunkSize: Int? = null,
+        exception: Throwable? = null
+    ) {
+        val diagnosticTransferId = transferId ?: requireNotNull(transfer).transferId
+        val now = System.currentTimeMillis()
+        val exceptionDetail = exception?.let {
+            "\n${it.javaClass.name}: ${it.message ?: "sin mensaje"}\n" +
+                Log.getStackTraceString(it).take(MAX_FILE_TRANSFER_STACK_TRACE_LENGTH)
+        }.orEmpty()
+        val latestDetail = (detail + exceptionDetail).take(MAX_FILE_TRANSFER_DETAIL_LENGTH)
+        val eventLine = buildString {
+            append(Instant.ofEpochMilli(now))
+            append(" stage=")
+            append(stage)
+            append(" state=")
+            append(state ?: transfer?.state ?: "UNKNOWN")
+            append(" detail=")
+            append(latestDetail.replace('\n', ' ').take(MAX_FILE_TRANSFER_EVENT_LENGTH))
+        }
+        val realtime = realtimeClient?.status?.value
+        _fileTransferDiagnostics.update { current ->
+            val previous = current.firstOrNull { it.transferId == diagnosticTransferId }
+            val diagnostic = FileTransferDiagnostic(
+                transferId = diagnosticTransferId,
+                conversationId = conversationId ?: transfer?.conversationId
+                    ?: previous?.conversationId,
+                fileName = fileName ?: transfer?.fileName ?: previous?.fileName ?: "archivo",
+                mimeType = mimeType ?: transfer?.mimeType ?: previous?.mimeType,
+                sizeBytes = sizeBytes ?: transfer?.fileSize ?: previous?.sizeBytes,
+                audioSizeBytes = audioSizeBytes ?: transfer?.audioFileSize
+                    ?: previous?.audioSizeBytes,
+                direction = direction ?: transfer?.direction ?: previous?.direction ?: "SEND",
+                state = state ?: transfer?.state ?: previous?.state ?: "UNKNOWN",
+                stage = stage,
+                detail = latestDetail,
+                updatedAt = now,
+                remoteIdentityId = remoteIdentityId ?: transfer?.remoteIdentityId
+                    ?: previous?.remoteIdentityId,
+                remoteDeviceId = remoteDeviceId ?: transfer?.remoteDeviceId
+                    ?: previous?.remoteDeviceId,
+                acknowledgedChunks = acknowledgedChunks
+                    ?: _fileTransferProgress.value[transferId]
+                    ?: previous?.acknowledgedChunks,
+                totalChunks = totalChunks ?: transfer?.totalChunks ?: previous?.totalChunks,
+                chunkSize = chunkSize ?: transfer?.chunkSize ?: previous?.chunkSize,
+                recentEvents = (previous?.recentEvents.orEmpty() + eventLine)
+                    .takeLast(MAX_FILE_TRANSFER_RECENT_EVENTS),
+                realtimeState = realtime?.state?.name,
+                realtimeDiagnostic = realtime?.diagnostic
+                    ?.take(MAX_FILE_TRANSFER_REALTIME_DIAGNOSTIC_LENGTH)
+            )
+            (listOf(diagnostic) + current.filterNot {
+                it.transferId == diagnosticTransferId
+            })
+                .take(MAX_FILE_TRANSFER_DIAGNOSTICS)
+        }
+    }
+
+    fun clearFileTransferDiagnostics() {
+        _fileTransferDiagnostics.value = emptyList()
     }
 
     private fun refreshFileTransfers(
@@ -804,6 +1167,85 @@ class AppViewModel : ViewModel() {
         serverOrigin: String,
         accountId: String
     ): LocalFileTransfer? = chatStore?.fileTransfer(transferId, serverOrigin, accountId)
+
+    private suspend fun handleCallSignal(
+        store: SqlCipherChatStore,
+        accountId: String,
+        signal: CallSignal
+    ) {
+        if (activeAccountId != accountId) return
+        if (signal.type == CallEventType.INVITE) {
+            val authorized = try {
+                ensureLocalRealtimeIdentity()
+                val serverOrigin = realtimeServerUrl
+                val ownerIdentityId = localIdentityId
+                val ownerDeviceId = localDeviceId
+                serverOrigin != null &&
+                    ownerIdentityId != null &&
+                    ownerDeviceId != null &&
+                    signal.recipientIdentityId == ownerIdentityId &&
+                    signal.recipientDeviceId == ownerDeviceId &&
+                    signal.expiresAt > System.currentTimeMillis() &&
+                    store.callAccessRule(
+                        serverOrigin,
+                        accountId,
+                        ownerIdentityId,
+                        signal.senderIdentityId
+                    )?.canCall == true
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo verificar el permiso local de una llamada.", exception)
+                false
+            }
+            if (!authorized) {
+                rejectCallInvite(signal)
+                return
+            }
+            if (realtimeClient?.sendCallResponse(CallEventType.RINGING, signal) != true) {
+                Log.w(TAG, "No se pudo confirmar la invitación autorizada.")
+                return
+            }
+            _activeCallSignal.value = signal
+            _callSignals.tryEmit(signal)
+            return
+        }
+
+        ensureLocalRealtimeIdentity()
+        if (signal.recipientIdentityId != localIdentityId ||
+            (signal.recipientDeviceId != null && signal.recipientDeviceId != localDeviceId)
+        ) {
+            return
+        }
+        val activeCall = _activeCallSignal.value ?: return
+        if (activeCall.callId != signal.callId) return
+
+        _callSignals.tryEmit(signal)
+        _activeCallSignal.value = if (
+            signal.type in setOf(
+                CallEventType.REJECT,
+                CallEventType.BUSY,
+                CallEventType.END,
+                CallEventType.CANCEL,
+                CallEventType.TIMEOUT,
+                CallEventType.INVITATION_CANCELLED
+            )
+        ) {
+            null
+        } else {
+            signal
+        }
+    }
+
+    private fun rejectCallInvite(signal: CallSignal) {
+        val unavailable = JSONObject().put("reason", "unavailable")
+        if (realtimeClient?.sendCallResponse(
+                CallEventType.REJECT,
+                signal,
+                unavailable
+            ) != true
+        ) {
+            Log.w(TAG, "No se pudo enviar el rechazo automático de llamada.")
+        }
+    }
 
     private suspend fun handleFileTransferEvent(
         store: SqlCipherChatStore,
@@ -829,6 +1271,22 @@ class AppViewModel : ViewModel() {
             is RealtimeInboundEvent.FileTransferOffer -> try {
                 receiveFileOffer(store, accountId, event)
             } catch (exception: Exception) {
+                recordFileTransferDiagnostic(
+                    transferId = event.transferId,
+                    stage = "REJECT_OFFER",
+                    detail = "No se pudo aceptar la oferta recibida.",
+                    fileName = event.fileName,
+                    mimeType = event.mimeType,
+                    sizeBytes = event.fileSize,
+                    direction = "RECEIVE",
+                    state = "ERROR",
+                    conversationId = event.conversationId,
+                    remoteIdentityId = event.senderIdentityId,
+                    remoteDeviceId = event.senderDeviceId,
+                    totalChunks = event.totalChunks,
+                    chunkSize = event.chunkSize,
+                    exception = exception
+                )
                 _messageSendError.value =
                     exception.message ?: "No se pudo recibir la oferta del archivo."
                 Log.w(TAG, "No se pudo aceptar la oferta de transferencia.", exception)
@@ -840,11 +1298,26 @@ class AppViewModel : ViewModel() {
             }
             is RealtimeInboundEvent.FileTransferAccept -> {
                 val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
-                if (transfer.direction != "SEND" ||
-                    transfer.remoteIdentityId != event.recipientIdentityId ||
-                    transfer.remoteDeviceId != event.recipientDeviceId ||
-                    transfer.state !in setOf("SENDING", "WAITING_COMPLETION")
-                ) return
+                if (transfer.direction != "SEND") return
+                if (transfer.remoteIdentityId != event.recipientIdentityId ||
+                    transfer.remoteDeviceId != event.recipientDeviceId
+                ) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "ACCEPT_IDENTITY_MISMATCH",
+                        detail = "La aceptación no coincide con el destinatario configurado: " +
+                            "identity=${event.recipientIdentityId}, device=${event.recipientDeviceId}."
+                    )
+                    return
+                }
+                if (!isAcceptableFileTransferAcceptState(transfer.state)) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "ACCEPT_IGNORED",
+                        detail = "Se ignoró aceptación porque el estado local era ${transfer.state}."
+                    )
+                    return
+                }
                 val durable = event.receivedChunks.distinct()
                 require(durable.all { it in 0 until transfer.totalChunks })
                 store.replaceFileTransferChunks(transfer.transferId, durable)
@@ -852,19 +1325,44 @@ class AppViewModel : ViewModel() {
                     ConcurrentHashMap.newKeySet<Int>().also { it.addAll(durable) }
                 nextFileChunkIndex[transfer.transferId] = 0
                 inFlightFileChunks[transfer.transferId] = ConcurrentHashMap.newKeySet()
-                updateFileTransfer(transfer, "SENDING")
+                updateFileTransfer(
+                    transfer,
+                    "SENDING",
+                    "El destinatario aceptó la transferencia; " +
+                        "${durable.size}/${transfer.totalChunks} fragmentos ya estaban confirmados."
+                )
                 sendMoreFileChunks(store, transfer)
             }
             is RealtimeInboundEvent.FileChunkAck -> {
                 val transfer = findCurrentTransfer(store, accountId, event.transferId) ?: return
-                if (transfer.direction != "SEND" ||
-                    event.recipientIdentityId != transfer.remoteIdentityId ||
-                    event.recipientDeviceId != transfer.remoteDeviceId ||
-                    event.chunkIndex !in 0 until transfer.totalChunks
-                ) return
+                if (transfer.direction != "SEND") return
+                if (event.recipientIdentityId != transfer.remoteIdentityId ||
+                    event.recipientDeviceId != transfer.remoteDeviceId
+                ) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "ACK_IDENTITY_MISMATCH",
+                        detail = "ACK de identidad no esperada: " +
+                            "identity=${event.recipientIdentityId}, device=${event.recipientDeviceId}."
+                    )
+                    return
+                }
+                if (event.chunkIndex !in 0 until transfer.totalChunks) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "ACK_INDEX_INVALID",
+                        detail = "Índice de ACK fuera de rango: ${event.chunkIndex}."
+                    )
+                    return
+                }
                 val chunk = requireNotNull(fileTransferFiles).readChunk(transfer, event.chunkIndex)
                 val hash = chunk.sha256Hex()
                 if (hash != event.chunkSha256) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "ACK_HASH_MISMATCH",
+                        detail = "El SHA-256 del ACK no coincide para el fragmento ${event.chunkIndex}."
+                    )
                     sendFileTransferError(transfer.transferId, "chunk_hash_mismatch", "El hash ACK no coincide.")
                     return
                 }
@@ -872,9 +1370,24 @@ class AppViewModel : ViewModel() {
                 val acknowledged = acknowledgedFileChunks.getOrPut(transfer.transferId) {
                     ConcurrentHashMap.newKeySet()
                 }
-                acknowledged.add(event.chunkIndex)
+                val isNewAcknowledgment = acknowledged.add(event.chunkIndex)
                 inFlightFileChunks[transfer.transferId]?.remove(event.chunkIndex)
                 _fileTransferProgress.update { it + (transfer.transferId to acknowledged.size) }
+                val diagnosticInterval = maxOf(1, transfer.totalChunks / 10)
+                if (
+                    isNewAcknowledgment &&
+                    (acknowledged.size % diagnosticInterval == 0 ||
+                        acknowledged.size == transfer.totalChunks)
+                ) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "CHUNK_ACK",
+                        detail = "El destinatario confirmó ${acknowledged.size} de " +
+                            "${transfer.totalChunks} fragmentos.",
+                        state = "SENDING",
+                        acknowledgedChunks = acknowledged.size
+                    )
+                }
                 sendMoreFileChunks(store, transfer)
             }
             is RealtimeInboundEvent.FileTransferComplete -> {
@@ -886,10 +1399,22 @@ class AppViewModel : ViewModel() {
                     event.recipientIdentityId == localIdentityId &&
                         event.recipientDeviceId == localDeviceId
                 }
-                if (!identitiesMatch) return
+                if (!identitiesMatch) {
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        stage = "COMPLETE_IDENTITY_MISMATCH",
+                        detail = "La confirmación final no coincide con la ruta esperada: " +
+                            "identity=${event.recipientIdentityId}, device=${event.recipientDeviceId}."
+                    )
+                    return
+                }
                 if (event.fileSha256 != transfer.fileSha256) {
                     sendFileTransferError(transfer.transferId, "file_hash_mismatch", "El hash del archivo no coincide.")
-                    updateFileTransfer(transfer, "ERROR")
+                    updateFileTransfer(
+                        transfer,
+                        "ERROR",
+                        "El SHA-256 informado por el peer no coincide con los metadatos locales."
+                    )
                 } else if (transfer.direction == "RECEIVE") {
                     if (
                         store.fileTransferChunkCount(transfer.transferId) != transfer.totalChunks ||
@@ -900,7 +1425,11 @@ class AppViewModel : ViewModel() {
                             "file_hash_mismatch",
                             "El archivo recibido no pasó la verificación SHA-256."
                         )
-                        updateFileTransfer(transfer, "ERROR")
+                        updateFileTransfer(
+                            transfer,
+                            "ERROR",
+                            "Falló la verificación SHA-256 o faltan ACKs de fragmentos."
+                        )
                         return
                     }
                     if (!completeIncomingTransfer(store, transfer)) return
@@ -911,6 +1440,12 @@ class AppViewModel : ViewModel() {
             }
             is RealtimeInboundEvent.FileTransferStatus -> {
                 findCurrentTransfer(store, accountId, event.transferId)?.let { transfer ->
+                    if (
+                        event.status == "offered" &&
+                        transfer.state in setOf("SENDING", "WAITING_COMPLETION", "COMPLETE")
+                    ) {
+                        return@let
+                    }
                     if (event.status == "recipient_offline") {
                         inFlightFileChunks.remove(transfer.transferId)
                         nextFileChunkIndex.remove(transfer.transferId)
@@ -920,20 +1455,37 @@ class AppViewModel : ViewModel() {
                         when (event.status) {
                             "recipient_offline" -> "PENDING"
                             "expired" -> "EXPIRED"
-                            else -> event.status.uppercase()
-                        }
+                            else -> if (event.status.startsWith("rejected_")) {
+                                "ERROR"
+                            } else {
+                                event.status.uppercase()
+                            }
+                        },
+                        "Realtime informó status=${event.status}."
                     )
+                    if (event.status.startsWith("rejected_")) {
+                        _messageSendError.value =
+                            "Realtime rechazó la transferencia: ${event.status}."
+                    }
                 }
             }
             is RealtimeInboundEvent.FileTransferCancelled -> {
                 findCurrentTransfer(store, accountId, event.transferId)?.let {
-                    updateFileTransfer(it.copy(audioFilePath = null), "CANCELLED")
+                    updateFileTransfer(
+                        it.copy(audioFilePath = null),
+                        "CANCELLED",
+                        "El otro dispositivo canceló la transferencia."
+                    )
                     cleanupCancelledTransfer(it)
                 }
             }
             is RealtimeInboundEvent.FileTransferError -> {
                 findCurrentTransfer(store, accountId, event.transferId)?.let {
-                    updateFileTransfer(it, "ERROR")
+                    updateFileTransfer(
+                        it,
+                        "ERROR",
+                        "Realtime rechazó la transferencia: ${event.code}: ${event.message}"
+                    )
                 }
                 _messageSendError.value = event.message
             }
@@ -993,7 +1545,7 @@ class AppViewModel : ViewModel() {
                 direction = "RECEIVE",
                 state = "RECEIVING",
                 privatePath = path,
-                createdAt = now,
+                createdAt = event.clientCreatedAt?.takeIf { it > 0L } ?: now,
                 updatedAt = now,
                 audioFilePath = path.takeIf { event.mimeType == "audio/mpeg" },
                 audioIsZip = event.mimeType == "application/zip" &&
@@ -1030,6 +1582,12 @@ class AppViewModel : ViewModel() {
         }
         val currentTransfer = requireNotNull(transfer)
         store.saveFileTransfer(currentTransfer)
+        recordFileTransferDiagnostic(
+            transfer = currentTransfer,
+            stage = "OFFER_RECEIVED",
+            detail = "Oferta recibida: resume=${event.resume}, " +
+                "chunks=${event.totalChunks}, chunk_size=${event.chunkSize}."
+        )
         val accepted = JSONObject().put("type", "file_transfer_accept")
             .put("transfer_id", currentTransfer.transferId)
             .put("sender_identity_id", event.senderIdentityId)
@@ -1037,6 +1595,11 @@ class AppViewModel : ViewModel() {
         check(realtimeClient?.sendFileTransferControl(accepted) == true) {
             "No se pudo aceptar la transferencia."
         }
+        recordFileTransferDiagnostic(
+            transfer = currentTransfer,
+            stage = "ACCEPT_SENT",
+            detail = "La oferta fue aceptada localmente y el ACK de aceptación se encoló."
+        )
         val durableChunks = store.fileTransferChunks(currentTransfer.transferId)
         if (durableChunks.size == currentTransfer.totalChunks) {
             if (requireNotNull(fileTransferFiles).verify(currentTransfer)) {
@@ -1107,7 +1670,18 @@ class AppViewModel : ViewModel() {
         true
     } catch (exception: Exception) {
         val reason = exception.message ?: "El archivo de audio recibido no es válido."
-        updateFileTransfer(transfer.copy(audioFilePath = null), "ERROR")
+        recordFileTransferDiagnostic(
+            transfer = transfer,
+            stage = "VALIDATE_RECEIVED_MEDIA",
+            detail = reason,
+            state = "ERROR",
+            exception = exception
+        )
+        updateFileTransfer(
+            transfer.copy(audioFilePath = null),
+            "ERROR",
+            "El archivo llegó, pero falló su validación/extracción de audio."
+        )
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { fileTransferFiles?.delete(transfer) }
                 .onFailure { Log.w(TAG, "No se pudo limpiar el MP3 no válido.", it) }
@@ -1173,7 +1747,20 @@ class AppViewModel : ViewModel() {
             FileTransferProtocol.transferIdOrNull(frame)?.let { transferId ->
                 sendFileTransferError(transferId, "invalid_chunk", exception.message ?: "Bloque no válido.")
                 findCurrentTransfer(store, accountId, transferId)?.let {
-                    if (it.direction == "RECEIVE") updateFileTransfer(it, "ERROR")
+                    if (it.direction == "RECEIVE") {
+                        recordFileTransferDiagnostic(
+                            transfer = it,
+                            stage = "RECEIVE_CHUNK_FAILED",
+                            detail = "Se rechazó un fragmento recibido.",
+                            state = "ERROR",
+                            exception = exception
+                        )
+                        updateFileTransfer(
+                            it,
+                            "ERROR",
+                            "Se rechazó un fragmento: ${exception.message ?: exception.javaClass.simpleName}"
+                        )
+                    }
                 }
             }
         }
@@ -1205,7 +1792,11 @@ class AppViewModel : ViewModel() {
                     nextIndex++
                 } else {
                     inFlight -= index
-                    updateFileTransfer(transfer, "PENDING")
+                    updateFileTransfer(
+                        transfer,
+                        "PENDING",
+                        "No se pudo encolar el frame binario $index; la conexión puede no estar lista."
+                    )
                     break
                 }
             }
@@ -1214,7 +1805,11 @@ class AppViewModel : ViewModel() {
                 it + (transfer.transferId to acked.size)
             }
             if (acked.size == transfer.totalChunks && inFlight.isEmpty()) {
-                updateFileTransfer(transfer, "WAITING_COMPLETION")
+                updateFileTransfer(
+                    transfer,
+                    "WAITING_COMPLETION",
+                    "Todos los fragmentos tienen ACK; esperando confirmación de finalización."
+                )
             }
         }
     }
@@ -2542,9 +3137,13 @@ class AppViewModel : ViewModel() {
 
     fun onRealtimeEvent(event: RealtimeInboundEvent) {
         viewModelScope.launch(Dispatchers.IO) {
+            var eventStore: SqlCipherChatStore? = null
+            var eventAccountId: String? = null
             try {
                 val store = requireNotNull(chatStore)
                 val accountId = activeAccountId ?: return@launch
+                eventStore = store
+                eventAccountId = accountId
                 if (
                     event is RealtimeInboundEvent.RecipientOnline ||
                     event is RealtimeInboundEvent.FileTransferOffer ||
@@ -2576,8 +3175,32 @@ class AppViewModel : ViewModel() {
                                 _messageDeletionError.value = event.message
                             }
                         } else {
-                            Log.w(TAG, "Realtime devolvió un error: ${event.code}")
+                            val pendingTransfer = _fileTransfers.value.firstOrNull {
+                                it.direction == "SEND" &&
+                                    it.state in setOf(
+                                        "PENDING", "OFFERED", "SENDING", "WAITING_COMPLETION"
+                                    )
+                            }
+                            if (
+                                pendingTransfer != null &&
+                                event.code in setOf("forbidden", "invalid_binary_frame")
+                            ) {
+                                updateFileTransfer(
+                                    pendingTransfer,
+                                    "ERROR",
+                                    "Realtime devolvió ${event.code}: ${event.message}"
+                                )
+                                _messageSendError.value = event.message
+                            } else {
+                                Log.w(
+                                    TAG,
+                                    "Realtime devolvió un error: ${event.code}: ${event.message}"
+                                )
+                            }
                         }
+                    }
+                    is RealtimeInboundEvent.CallEvent -> {
+                        handleCallSignal(store, accountId, event.signal)
                     }
                     is RealtimeInboundEvent.Delivery -> {
                     var conversation =
@@ -2645,8 +3268,9 @@ class AppViewModel : ViewModel() {
                         Log.w(TAG, "Se rechazó una referencia local de GIF recibida por Realtime.")
                         return@launch
                     }
+                    var messageInserted = false
                     if (sticker == null && gif == null) {
-                        store.saveMessage(
+                        messageInserted = store.saveMessage(
                             messageId = event.messageId,
                             conversationId = conversation.id,
                             senderIdentityRef = event.senderIdentityId,
@@ -2706,6 +3330,7 @@ class AppViewModel : ViewModel() {
                                     sizeBytes = sticker.bytes.size.toLong()
                                 )
                             )
+                            messageInserted = stored
                             keepFile = stored
                         } finally {
                             if (!keepFile) {
@@ -2759,6 +3384,7 @@ class AppViewModel : ViewModel() {
                                     sizeBytes = receivedGif.bytes.size.toLong()
                                 )
                             )
+                            messageInserted = stored
                             keepFile = stored
                         } finally {
                             if (!keepFile) {
@@ -2771,6 +3397,32 @@ class AppViewModel : ViewModel() {
                         event.senderIdentityId,
                         event.senderDeviceId
                     )
+                    val notificationContext = appContext
+                    if (notificationContext != null) {
+                        NotificationDiagnosticStore.record(
+                            notificationContext,
+                            "REALTIME_MESSAGE",
+                            if (messageInserted) "STORED" else "DUPLICATE",
+                            if (messageInserted) {
+                                "El mensaje entrante se guardó desde Realtime."
+                            } else {
+                                "El mensaje ya existía localmente; se revisará su aviso pendiente."
+                            }
+                        )
+                        val serverOrigin = store.conversationServerOrigin(
+                            conversation.id,
+                            accountId
+                        )
+                        ChatNotificationPublisher.showRecovered(
+                            notificationContext,
+                            store,
+                            serverOrigin,
+                            accountId,
+                            conversation.id
+                        )
+                    } else {
+                        Log.e(TAG, "No hay contexto de aplicación para publicar el aviso Realtime.")
+                    }
                     Log.i(TAG, "MESSAGE_RECEIVED_BY_RECIPIENT message_id=${event.messageId}")
                     refreshActiveConversation(store, accountId)
                     }
@@ -2891,6 +3543,33 @@ class AppViewModel : ViewModel() {
                     else -> Unit
                 }
             } catch (exception: Exception) {
+                val transferId = when (event) {
+                    is RealtimeInboundEvent.FileTransferOffer -> event.transferId
+                    is RealtimeInboundEvent.FileTransferAccept -> event.transferId
+                    is RealtimeInboundEvent.FileChunkAck -> event.transferId
+                    is RealtimeInboundEvent.FileTransferComplete -> event.transferId
+                    is RealtimeInboundEvent.FileTransferStatus -> event.transferId
+                    is RealtimeInboundEvent.FileTransferCancelled -> event.transferId
+                    is RealtimeInboundEvent.FileTransferError -> event.transferId
+                    is RealtimeInboundEvent.BinaryFrame ->
+                        FileTransferProtocol.transferIdOrNull(event.bytes)
+                    else -> null
+                }
+                transferId?.let { id ->
+                    val transfer = eventStore?.let { store ->
+                        eventAccountId?.let { accountId ->
+                            findCurrentTransfer(store, accountId, id)
+                        }
+                    }
+                    recordFileTransferDiagnostic(
+                        transfer = transfer,
+                        transferId = id,
+                        stage = "REALTIME_EVENT_FAILED",
+                        detail = "Falló el procesamiento de un evento Realtime.",
+                        state = transfer?.state ?: "ERROR",
+                        exception = exception
+                    )
+                }
                 Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
             }
         }
@@ -3814,6 +4493,12 @@ class AppViewModel : ViewModel() {
         const val TAG = "JChatMessaging"
         const val MAX_MESSAGE_DELETION_DIAGNOSTICS = 20
         const val MAX_MESSAGE_DELETION_DIAGNOSTIC_LENGTH = 180
+        const val MAX_FILE_TRANSFER_DIAGNOSTICS = 10
+        const val MAX_FILE_TRANSFER_RECENT_EVENTS = 12
+        const val MAX_FILE_TRANSFER_EVENT_LENGTH = 600
+        const val MAX_FILE_TRANSFER_DETAIL_LENGTH = 6_000
+        const val MAX_FILE_TRANSFER_STACK_TRACE_LENGTH = 4_000
+        const val MAX_FILE_TRANSFER_REALTIME_DIAGNOSTIC_LENGTH = 6_000
         const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"

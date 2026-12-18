@@ -64,6 +64,12 @@ unset DATABASE_PASSWORD
 
 ## Realtime administration
 
+En esta etapa Rust admite eventos de señalización de llamadas de voz y video,
+pero Quarkus todavía no expone credenciales TURN ni endpoints específicos para
+llamadas. Quarkus continúa reutilizando el mismo JWT Realtime RS256 y sus claims
+existentes; no se agregaron tablas, migraciones, historial ni credenciales de
+llamada persistentes.
+
 ## Push notifications
 
 FCM is optional. Configure `FIREBASE_CREDENTIALS_PATH` with a protected

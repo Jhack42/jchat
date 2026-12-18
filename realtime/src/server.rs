@@ -1,5 +1,6 @@
 use crate::{
     auth::{Principal, TokenValidator},
+    call_registry::{CallOutcome, CallRegistry, ExpiredCall},
     config::{MessagePersistenceMode, Settings},
     connection::{
         ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker, PresenceNotifier,
@@ -11,7 +12,10 @@ use crate::{
         TransferError, is_lower_sha256, raw_sha256_hex,
     },
     profile::{MAX_AVATAR_BYTES, PendingProfileSync, ProfileMetadataRegistry},
-    protocol::{ClientEvent, ServerEvent},
+    protocol::{
+        CALL_MAX_PAYLOAD_BYTES, CALL_PROTOCOL_VERSION, CallClientEnvelope, CallServerEnvelope,
+        ClientEvent, ServerEvent,
+    },
 };
 use axum::{
     Router,
@@ -43,6 +47,7 @@ struct AppState {
     settings: Arc<Settings>,
     validator: TokenValidator,
     connections: Arc<ConnectionManager>,
+    calls: Arc<CallRegistry>,
     deduplicator: Arc<Deduplicator>,
     deliveries: Arc<DeliveryTracker>,
     presence: Arc<PresenceNotifier>,
@@ -65,10 +70,16 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         MessagePersistenceMode::None => Arc::new(NoPersistenceStore),
         MessagePersistenceMode::Ram => Arc::new(RamMessageStore::from_settings(&settings)),
     };
+    let calls = Arc::new(CallRegistry::new(
+        settings.call_invitation_ttl_seconds,
+        settings.call_active_lease_seconds,
+        settings.call_recovery_grace_seconds,
+    ));
     let state = AppState {
         settings: Arc::new(settings),
         validator,
         connections: Arc::new(ConnectionManager::default()),
+        calls,
         deduplicator: Arc::new(Deduplicator::default()),
         deliveries: Arc::new(DeliveryTracker::default()),
         presence: Arc::new(PresenceNotifier::default()),
@@ -90,6 +101,26 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
                 .expire(tokio::time::Instant::now().into_std());
             if expired > 0 {
                 tracing::info!(event = "MESSAGE_EXPIRED", expired_messages = expired);
+            }
+        }
+    });
+    let call_cleanup_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            call_cleanup_state.settings.call_cleanup_interval_seconds,
+        ));
+        loop {
+            interval.tick().await;
+            let now = now_millis();
+            let expired_calls = call_cleanup_state.calls.expire(now);
+            for call in &expired_calls {
+                notify_expired_call(&call_cleanup_state, call, now);
+            }
+            if !expired_calls.is_empty() {
+                tracing::info!(
+                    event = "CALL_EXPIRED",
+                    expired_calls = expired_calls.len()
+                );
             }
         }
     });
@@ -200,6 +231,11 @@ async fn handle_socket(
         let _ = sink.send(Message::Close(None)).await;
         return;
     }
+    state.calls.participant_reconnected(
+        principal.identity_id,
+        principal.device_id,
+        now_millis(),
+    );
     state.presence.notify_online(
         principal.identity_id,
         principal.device_id,
@@ -258,7 +294,9 @@ async fn handle_socket(
                     Message::Ping(payload) => {
                         if sink.send(Message::Pong(payload)).await.is_err() { break; }
                     }
-                    Message::Pong(_) => last_pong = Instant::now(),
+                    Message::Pong(_) => {
+                        last_pong = Instant::now();
+                    }
                     Message::Close(_) => break,
                     Message::Binary(frame) => {
                         handle_binary_frame(&state, &principal, frame.as_ref(), &outbound);
@@ -282,9 +320,21 @@ async fn handle_socket(
         }
     }
 
-    state
+    let device_disconnected = state
         .connections
         .unregister(principal.identity_id, principal.device_id, connection_id);
+    if device_disconnected {
+        let affected_calls = state
+            .calls
+            .participant_disconnected(principal.identity_id, principal.device_id)
+            .len();
+        if affected_calls > 0 {
+            tracing::info!(
+                event = "CALL_PARTICIPANT_DISCONNECTED",
+                affected_calls
+            );
+        }
+    }
     let _ = sink.close().await;
 }
 
@@ -435,6 +485,610 @@ fn has_valid_admin_bearer(headers: &HeaderMap, secret: &str) -> bool {
     })
 }
 
+fn call_server_envelope(
+    principal: &Principal,
+    envelope: &CallClientEnvelope,
+    recipient_device_id: Option<Uuid>,
+) -> CallServerEnvelope {
+    CallServerEnvelope {
+        protocol_version: envelope.protocol_version,
+        call_id: envelope.call_id,
+        event_id: envelope.event_id,
+        sender_identity_id: principal.identity_id,
+        sender_device_id: principal.device_id,
+        recipient_identity_id: envelope.recipient_identity_id,
+        recipient_device_id,
+        kind: envelope.kind,
+        created_at: envelope.created_at,
+        expires_at: envelope.expires_at,
+    }
+}
+
+fn notify_expired_call(state: &AppState, call: &ExpiredCall, now: u64) {
+    let expiration = now.saturating_add(30_000);
+    if let Some(accepted_device_id) = call.accepted_device_id {
+        deliver_call_timeout(
+            state,
+            call.call_id,
+            call.kind,
+            call.recipient_identity_id,
+            accepted_device_id,
+            call.sender_identity_id,
+            call.sender_device_id,
+            now,
+            expiration,
+        );
+        deliver_call_timeout(
+            state,
+            call.call_id,
+            call.kind,
+            call.sender_identity_id,
+            call.sender_device_id,
+            call.recipient_identity_id,
+            accepted_device_id,
+            now,
+            expiration,
+        );
+        return;
+    }
+
+    if let Some(first_invited_device) = call.invited_devices.first().copied() {
+        deliver_call_timeout(
+            state,
+            call.call_id,
+            call.kind,
+            call.recipient_identity_id,
+            first_invited_device,
+            call.sender_identity_id,
+            call.sender_device_id,
+            now,
+            expiration,
+        );
+    }
+    for recipient_device_id in &call.invited_devices {
+        deliver_call_timeout(
+            state,
+            call.call_id,
+            call.kind,
+            call.sender_identity_id,
+            call.sender_device_id,
+            call.recipient_identity_id,
+            *recipient_device_id,
+            now,
+            expiration,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_call_timeout(
+    state: &AppState,
+    call_id: Uuid,
+    kind: crate::protocol::CallKind,
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    recipient_identity_id: Uuid,
+    recipient_device_id: Uuid,
+    created_at: u64,
+    expires_at: u64,
+) {
+    let event = ServerEvent::CallTimeout {
+        envelope: CallServerEnvelope {
+            protocol_version: CALL_PROTOCOL_VERSION,
+            call_id,
+            event_id: Uuid::new_v4(),
+            sender_identity_id,
+            sender_device_id,
+            recipient_identity_id,
+            recipient_device_id: Some(recipient_device_id),
+            kind,
+            created_at,
+            expires_at,
+        },
+        payload: None,
+    }
+    .json();
+    state
+        .connections
+        .deliver(recipient_identity_id, recipient_device_id, &event);
+}
+
+fn send_call_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'static str) {
+    send_error(outbound, code, message);
+}
+
+fn call_error_code(error: crate::call_registry::CallError) -> (&'static str, &'static str) {
+    match error {
+        crate::call_registry::CallError::CallNotFound => {
+            ("call_not_found", "La llamada no existe o ya finalizó")
+        }
+        crate::call_registry::CallError::InvalidParticipant => (
+            "call_invalid_participant",
+            "El participante no pertenece a la llamada",
+        ),
+        crate::call_registry::CallError::InvalidState => (
+            "call_invalid_state",
+            "El evento no es válido en el estado actual",
+        ),
+        crate::call_registry::CallError::CallAlreadyAccepted => (
+            "call_already_accepted",
+            "La llamada ya fue aceptada por otro dispositivo",
+        ),
+        crate::call_registry::CallError::DuplicateEvent => {
+            ("call_duplicate_event", "El evento ya fue procesado")
+        }
+        crate::call_registry::CallError::CapacityExceeded => (
+            "call_capacity_exceeded",
+            "Se alcanzó el límite temporal de llamadas",
+        ),
+        crate::call_registry::CallError::RateLimited => (
+            "call_rate_limited",
+            "Espere antes de enviar otro evento de mantenimiento",
+        ),
+    }
+}
+
+fn handle_call_event(
+    state: &AppState,
+    principal: &Principal,
+    event_name: &'static str,
+    envelope: CallClientEnvelope,
+    payload: Option<serde_json::Value>,
+    outbound: &mpsc::Sender<String>,
+) {
+    let now = now_millis();
+    if envelope.protocol_version != CALL_PROTOCOL_VERSION
+        || envelope.call_id.is_nil()
+        || envelope.event_id.is_nil()
+        || envelope.recipient_identity_id.is_nil()
+        || envelope.created_at > now.saturating_add(5 * 60 * 1000)
+        || envelope.expires_at <= envelope.created_at
+        || envelope.expires_at.saturating_sub(envelope.created_at) > 5 * 60 * 1000
+        || (event_name == "call_invite" && envelope.expires_at <= now)
+    {
+        send_call_error(
+            outbound,
+            "call_protocol_invalid",
+            "El evento de llamada no contiene datos válidos",
+        );
+        return;
+    }
+    if !principal.can_send {
+        send_call_error(
+            outbound,
+            "call_permission_denied",
+            "El token no permite señalización de llamadas",
+        );
+        return;
+    }
+    if let Some(value) = payload.as_ref() {
+        if serde_json::to_vec(value)
+            .map(|bytes| bytes.len())
+            .unwrap_or(CALL_MAX_PAYLOAD_BYTES + 1)
+            > CALL_MAX_PAYLOAD_BYTES
+        {
+            send_call_error(
+                outbound,
+                "call_protocol_invalid",
+                "El payload de señalización supera el límite permitido",
+            );
+            return;
+        }
+    }
+
+    match event_name {
+        "call_invite" => {
+            let recipient_devices = if let Some(device_id) = envelope.recipient_device_id {
+                if state
+                    .connections
+                    .connections_for_device(envelope.recipient_identity_id, device_id)
+                    == 0
+                {
+                    Vec::new()
+                } else {
+                    vec![device_id]
+                }
+            } else {
+                state
+                    .connections
+                    .device_ids_for_identity(envelope.recipient_identity_id)
+            };
+            if recipient_devices.is_empty() {
+                send_call_error(
+                    outbound,
+                    "call_recipient_offline",
+                    "El destinatario no tiene dispositivos conectados",
+                );
+                return;
+            }
+            match state.calls.invite(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+                recipient_devices.clone(),
+            ) {
+                Ok(CallOutcome::Invited {
+                    recipient_devices,
+                    created_at,
+                    expires_at,
+                }) => {
+                    let mut routed_envelope = envelope.clone();
+                    routed_envelope.created_at = created_at;
+                    routed_envelope.expires_at = expires_at;
+                    for recipient_device_id in recipient_devices {
+                        let event = ServerEvent::CallInvite {
+                            envelope: call_server_envelope(
+                                principal,
+                                &routed_envelope,
+                                Some(recipient_device_id),
+                            ),
+                            payload: payload.clone(),
+                        }
+                        .json();
+                        state.connections.deliver(
+                            routed_envelope.recipient_identity_id,
+                            recipient_device_id,
+                            &event,
+                        );
+                    }
+                    tracing::info!(
+                        event = "CALL_INVITE_RELAYED",
+                        call_id = %envelope.call_id,
+                        recipient_identity_id = %routed_envelope.recipient_identity_id
+                    );
+                }
+                Ok(_) => send_call_error(
+                    outbound,
+                    "call_invalid_state",
+                    "No se pudo crear la invitación",
+                ),
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_ringing" => {
+            match state
+                .calls
+                .ringing(&envelope, principal.identity_id, principal.device_id)
+            {
+                Ok(_) => {
+                    let mut outgoing = envelope.clone();
+                    outgoing.recipient_identity_id = state
+                        .calls
+                        .sender_for_call(envelope.call_id)
+                        .map(|s| s.0)
+                        .unwrap_or(envelope.recipient_identity_id);
+                    let event = ServerEvent::CallRinging {
+                        envelope: call_server_envelope(
+                            principal,
+                            &outgoing,
+                            Some(principal.device_id),
+                        ),
+                        payload,
+                    }
+                    .json();
+                    if let Some(sender) = state.calls.sender_for_call(envelope.call_id) {
+                        state.connections.deliver(sender.0, sender.1, &event);
+                    }
+                }
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_accept" => {
+            match state
+                .calls
+                .accept(&envelope, principal.identity_id, principal.device_id)
+            {
+                Ok(CallOutcome::Accepted {
+                    recipient_device_id,
+                    cancelled_devices,
+                }) => {
+                    let mut outgoing = envelope.clone();
+                    if let Some((sender_identity_id, _)) =
+                        state.calls.sender_for_call(envelope.call_id)
+                    {
+                        outgoing.recipient_identity_id = sender_identity_id;
+                    }
+                    let accept = ServerEvent::CallAccept {
+                        envelope: call_server_envelope(
+                            principal,
+                            &outgoing,
+                            Some(recipient_device_id),
+                        ),
+                        payload: payload.clone(),
+                    }
+                    .json();
+                    if let Some(call_sender) = state.calls.sender_for_call(envelope.call_id) {
+                        state
+                            .connections
+                            .deliver(call_sender.0, call_sender.1, &accept);
+                    }
+                    for cancelled_device in cancelled_devices {
+                        let cancelled = ServerEvent::CallInvitationCancelled {
+                            envelope: call_server_envelope(
+                                principal,
+                                &envelope,
+                                Some(cancelled_device),
+                            ),
+                            payload: None,
+                        }
+                        .json();
+                        state.connections.deliver(
+                            envelope.recipient_identity_id,
+                            cancelled_device,
+                            &cancelled,
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_reject" => {
+            match state
+                .calls
+                .reject(&envelope, principal.identity_id, principal.device_id)
+            {
+                Ok(CallOutcome::Rejected {
+                    sender_identity_id,
+                    sender_device_id,
+                }) => {
+                    let mut outgoing = envelope.clone();
+                    outgoing.recipient_identity_id = sender_identity_id;
+                    outgoing.recipient_device_id = Some(sender_device_id);
+                    let event = ServerEvent::CallReject {
+                        envelope: call_server_envelope(
+                            principal,
+                            &outgoing,
+                            Some(sender_device_id),
+                        ),
+                        payload,
+                    }
+                    .json();
+                    state
+                        .connections
+                        .deliver(sender_identity_id, sender_device_id, &event);
+                }
+                Ok(CallOutcome::RejectedPending) => {}
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_busy" => match state
+            .calls
+            .busy(&envelope, principal.identity_id, principal.device_id)
+        {
+            Ok(CallOutcome::Busy {
+                sender_identity_id,
+                sender_device_id,
+            }) => {
+                let mut outgoing = envelope.clone();
+                outgoing.recipient_identity_id = sender_identity_id;
+                outgoing.recipient_device_id = Some(sender_device_id);
+                let event = ServerEvent::CallBusy {
+                    envelope: call_server_envelope(
+                        principal,
+                        &outgoing,
+                        Some(sender_device_id),
+                    ),
+                    payload,
+                }
+                .json();
+                state
+                    .connections
+                    .deliver(sender_identity_id, sender_device_id, &event);
+            }
+            Ok(CallOutcome::BusyPending) => {}
+            Ok(_) => {}
+            Err(error) => {
+                let (code, message) = call_error_code(error);
+                send_call_error(outbound, code, message);
+            }
+        },
+        "call_offer" | "call_answer" | "ice_candidate" => {
+            match state.calls.relay(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+                payload.clone(),
+            ) {
+                Ok(CallOutcome::Relayed {
+                    recipient_identity_id,
+                    recipient_device_id,
+                    payload,
+                }) => {
+                    let event = match event_name {
+                        "call_offer" => ServerEvent::CallOffer {
+                            envelope: call_server_envelope(
+                                principal,
+                                &envelope,
+                                Some(recipient_device_id),
+                            ),
+                            payload,
+                        }
+                        .json(),
+                        "call_answer" => ServerEvent::CallAnswer {
+                            envelope: call_server_envelope(
+                                principal,
+                                &envelope,
+                                Some(recipient_device_id),
+                            ),
+                            payload,
+                        }
+                        .json(),
+                        _ => ServerEvent::IceCandidate {
+                            envelope: call_server_envelope(
+                                principal,
+                                &envelope,
+                                Some(recipient_device_id),
+                            ),
+                            payload,
+                        }
+                        .json(),
+                    };
+                    state
+                        .connections
+                        .deliver(recipient_identity_id, recipient_device_id, &event);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_heartbeat" => {
+            match state.calls.heartbeat(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+                now_millis(),
+            ) {
+                Ok(CallOutcome::Heartbeat) => {}
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_end" => {
+            match state
+                .calls
+                .end(&envelope, principal.identity_id, principal.device_id)
+            {
+                Ok(CallOutcome::Ended {
+                    recipient_identity_id,
+                    recipient_device_id,
+                }) => {
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = recipient_identity_id;
+                    routed.recipient_device_id = Some(recipient_device_id);
+                    let event = ServerEvent::CallEnd {
+                        envelope: call_server_envelope(
+                            principal,
+                            &routed,
+                            Some(recipient_device_id),
+                        ),
+                        payload,
+                    }
+                    .json();
+                    state
+                        .connections
+                        .deliver(recipient_identity_id, recipient_device_id, &event);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_cancel" => {
+            match state
+                .calls
+                .cancel(&envelope, principal.identity_id, principal.device_id)
+            {
+                Ok(CallOutcome::Cancelled {
+                    recipient_identity_id,
+                    recipient_devices,
+                }) => {
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = recipient_identity_id;
+                    let event = ServerEvent::CallCancel {
+                        envelope: call_server_envelope(principal, &routed, None),
+                        payload: payload.clone(),
+                    }
+                    .json();
+                    for recipient_device_id in recipient_devices {
+                        state.connections.deliver(
+                            recipient_identity_id,
+                            recipient_device_id,
+                            &event,
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        "call_timeout" => {
+            match state
+                .calls
+                .timeout(
+                    &envelope,
+                    principal.identity_id,
+                    principal.device_id,
+                    now_millis(),
+                )
+            {
+                Ok(CallOutcome::TimedOut {
+                    sender_identity_id,
+                    sender_device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                }) => {
+                    let (target_identity_id, target_device_id) =
+                        if principal.identity_id == sender_identity_id
+                            && principal.device_id == sender_device_id
+                        {
+                            (recipient_identity_id, recipient_device_id)
+                        } else {
+                            (sender_identity_id, Some(sender_device_id))
+                        };
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = target_identity_id;
+                    routed.recipient_device_id = target_device_id;
+                    let event = ServerEvent::CallTimeout {
+                        envelope: call_server_envelope(
+                            principal,
+                            &routed,
+                            target_device_id,
+                        ),
+                        payload,
+                    }
+                    .json();
+                    if let Some(target_device_id) = target_device_id {
+                        state.connections.deliver(
+                            target_identity_id,
+                            target_device_id,
+                            &event,
+                        );
+                    } else {
+                        state
+                            .connections
+                            .deliver_identity(target_identity_id, &event);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
+        _ => send_call_error(
+            outbound,
+            "call_protocol_invalid",
+            "El evento de llamada no está soportado",
+        ),
+    }
+}
+
 fn handle_client_event(
     state: &AppState,
     principal: &Principal,
@@ -454,6 +1108,63 @@ fn handle_client_event(
         return Err(());
     }
     match event {
+        ClientEvent::CallInvite { envelope, payload } => {
+            handle_call_event(state, principal, "call_invite", envelope, payload, outbound);
+        }
+        ClientEvent::CallRinging { envelope, payload } => {
+            handle_call_event(
+                state,
+                principal,
+                "call_ringing",
+                envelope,
+                payload,
+                outbound,
+            );
+        }
+        ClientEvent::CallAccept { envelope, payload } => {
+            handle_call_event(state, principal, "call_accept", envelope, payload, outbound);
+        }
+        ClientEvent::CallReject { envelope, payload } => {
+            handle_call_event(state, principal, "call_reject", envelope, payload, outbound);
+        }
+        ClientEvent::CallBusy { envelope, payload } => {
+            handle_call_event(state, principal, "call_busy", envelope, payload, outbound);
+        }
+        ClientEvent::CallOffer { envelope, payload } => {
+            handle_call_event(state, principal, "call_offer", envelope, payload, outbound);
+        }
+        ClientEvent::CallAnswer { envelope, payload } => {
+            handle_call_event(state, principal, "call_answer", envelope, payload, outbound);
+        }
+        ClientEvent::IceCandidate { envelope, payload } => {
+            handle_call_event(
+                state,
+                principal,
+                "ice_candidate",
+                envelope,
+                payload,
+                outbound,
+            );
+        }
+        ClientEvent::CallEnd { envelope, payload } => {
+            handle_call_event(state, principal, "call_end", envelope, payload, outbound);
+        }
+        ClientEvent::CallCancel { envelope, payload } => {
+            handle_call_event(state, principal, "call_cancel", envelope, payload, outbound);
+        }
+        ClientEvent::CallTimeout { envelope, payload } => {
+            handle_call_event(
+                state,
+                principal,
+                "call_timeout",
+                envelope,
+                payload,
+                outbound,
+            );
+        }
+        ClientEvent::CallHeartbeat { envelope } => {
+            handle_call_event(state, principal, "call_heartbeat", envelope, None, outbound);
+        }
         ClientEvent::DeleteMessage {
             message_id,
             conversation_id,
@@ -943,6 +1654,7 @@ fn handle_client_event(
             total_chunks,
             chunk_size,
             file_sha256,
+            client_created_at,
         } => handle_file_transfer_offer(
             state,
             principal,
@@ -957,6 +1669,7 @@ fn handle_client_event(
                 total_chunks,
                 chunk_size,
                 file_sha256,
+                client_created_at,
             },
             false,
             outbound,
@@ -972,6 +1685,7 @@ fn handle_client_event(
             total_chunks,
             chunk_size,
             file_sha256,
+            client_created_at,
         } => handle_file_transfer_offer(
             state,
             principal,
@@ -986,6 +1700,7 @@ fn handle_client_event(
                 total_chunks,
                 chunk_size,
                 file_sha256,
+                client_created_at,
             },
             true,
             outbound,
@@ -1697,6 +2412,7 @@ fn handle_file_transfer_offer(
             total_chunks: metadata.total_chunks,
             chunk_size: metadata.chunk_size,
             file_sha256: metadata.file_sha256,
+            client_created_at: metadata.client_created_at,
         }
     } else {
         ServerEvent::FileTransferOffer {
@@ -1712,6 +2428,7 @@ fn handle_file_transfer_offer(
             total_chunks: metadata.total_chunks,
             chunk_size: metadata.chunk_size,
             file_sha256: metadata.file_sha256,
+            client_created_at: metadata.client_created_at,
         }
     }
     .json();

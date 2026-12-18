@@ -71,11 +71,24 @@ fun ConversationMediaScreen(
     val context = LocalContext.current
     val messages by viewModel.messages.collectAsState()
     val transfers by viewModel.fileTransfers.collectAsState()
+    val conversations by viewModel.conversations.collectAsState()
     var selectedFilter by remember(id) { mutableStateOf("Fotos") }
     var selectedAudioIds by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
     var confirmAudioDeletion by remember(id) { mutableStateOf(false) }
+    var mediaViewerSession by remember(id) {
+        mutableStateOf<ConversationMediaViewerSession?>(null)
+    }
+    val conversationTitle = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
+    val openMediaViewer: (String) -> Unit = { selectedItemId ->
+        val mediaItems = buildConversationMediaContents(
+            messages = messages,
+            transfers = transfers,
+            isVideoAvailable = { viewModel.videoFileFor(it) != null }
+        )
+        mediaViewerSession = conversationMediaViewerSession(mediaItems, selectedItemId)
+    }
     val photos = messages
-        .filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
+        .filter(::isViewableVisualMessage)
         .sortedByDescending { it.createdAt }
     val links = remember(messages) { conversationMessageLinks(messages) }
     val now = remember(messages) { System.currentTimeMillis() }
@@ -158,7 +171,8 @@ fun ConversationMediaScreen(
                                 ConversationMediaThumbnail(
                                     message = message,
                                     viewModel = viewModel,
-                                    modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+                                    onClick = { openMediaViewer(message.id) }
                                 )
                             }
                         }
@@ -199,12 +213,13 @@ fun ConversationMediaScreen(
             }
             "Videos" -> FileTransferMediaList(
                 transfers.filter {
-                    it.direction == "RECEIVE" && it.state == "COMPLETE" &&
-                        it.mimeType.startsWith("video/")
+                    it.state == "COMPLETE" &&
+                        it.mimeType.startsWith("video/", ignoreCase = true) &&
+                        viewModel.videoFileFor(it) != null
                 },
                 emptyTitle = "Aún no hay videos",
                 emptyDescription = "Los videos recibidos aparecerán aquí.",
-                onOpen = { viewModel.openReceivedFile(context, it) }
+                onOpen = { openMediaViewer(it.transferId) }
             )
             "Audio" -> AudioGalleryList(
                 files = audioFiles,
@@ -254,6 +269,14 @@ fun ConversationMediaScreen(
             dismissButton = {
                 TextButton(onClick = { confirmAudioDeletion = false }) { Text("Cancelar") }
             }
+        )
+    }
+    mediaViewerSession?.let { session ->
+        ConversationMediaViewer(
+            session = session,
+            conversationTitle = conversationTitle,
+            viewModel = viewModel,
+            onDismiss = { mediaViewerSession = null }
         )
     }
 }
@@ -381,7 +404,7 @@ fun ConversationMediaPreview(
 ) {
     val transfers by viewModel.fileTransfers.collectAsState()
     val photos = remember(messages) {
-        messages.filter { it.plaintext == ChatMessagePayload.IMAGE_PLACEHOLDER }
+        messages.filter(::isViewableVisualMessage)
             .sortedByDescending { it.createdAt }
     }
     val previewPhotos = photos.take(4)
@@ -440,16 +463,23 @@ fun ConversationMediaPreview(
 fun ConversationMediaThumbnail(
     message: LocalMessage,
     viewModel: AppViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
 ) {
     val bitmap by produceState<ImageBitmap?>(null, message.id) {
-        val bytes = viewModel.loadImageAttachment(message.id)
+        val bytes = when (message.plaintext) {
+            ChatMessagePayload.IMAGE_PLACEHOLDER -> viewModel.loadImageAttachment(message.id)
+            ChatMessagePayload.STICKER_PLACEHOLDER -> viewModel.loadStickerAttachment(message.id)
+            ChatMessagePayload.GIF_PLACEHOLDER -> viewModel.loadGifAttachment(message.id)
+            else -> null
+        }
         value = withContext(Dispatchers.IO) {
             bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
         }
     }
     Box(
         modifier.clip(RoundedCornerShape(4.dp))
+            .clickable(enabled = onClick != null) { onClick?.invoke() }
             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         contentAlignment = Alignment.Center
     ) {

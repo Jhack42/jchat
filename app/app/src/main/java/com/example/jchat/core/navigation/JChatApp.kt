@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.jchat.BuildConfig
 import com.example.jchat.JChatApplication
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -370,6 +371,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     LaunchedEffect(gate, serverUrl, activeAccountId) {
         if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
         PushTokenRegistrar.registerCurrent(context)
+        if (!BuildConfig.FCM_ENABLED) return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && ContextCompat.checkSelfPermission(
                 context,
@@ -592,6 +594,7 @@ private fun AuthenticatedJChatApp(
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
     val profilePhotoRevision by appViewModel.profilePhotoRevision.collectAsState()
     val messageDeletionDiagnostics by appViewModel.messageDeletionDiagnostics.collectAsState()
+    val fileTransferDiagnostics by appViewModel.fileTransferDiagnostics.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
@@ -746,7 +749,10 @@ private fun AuthenticatedJChatApp(
                     onBack = { navController.popBackStack() },
                     messageDeletionDiagnostics = messageDeletionDiagnostics,
                     onClearMessageDeletionDiagnostics =
-                        appViewModel::clearMessageDeletionDiagnostics
+                        appViewModel::clearMessageDeletionDiagnostics,
+                    fileTransferDiagnostics = fileTransferDiagnostics,
+                    onClearFileTransferDiagnostics =
+                        appViewModel::clearFileTransferDiagnostics
                 )
             }
             composable("accounts") {

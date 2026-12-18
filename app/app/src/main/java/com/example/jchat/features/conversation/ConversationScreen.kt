@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.background
@@ -101,6 +102,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
+import android.widget.Toast
 
 @Composable
 fun ConversationScreen(
@@ -117,6 +119,7 @@ fun ConversationScreen(
     onMediaPickerTabChange: (Int) -> Unit
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val messages by viewModel.messages.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val fileTransfers by viewModel.fileTransfers.collectAsState()
@@ -141,7 +144,12 @@ fun ConversationScreen(
     var stickerPreparationError by remember(id) { mutableStateOf<String?>(null) }
     var gifPreparationError by remember(id) { mutableStateOf<String?>(null) }
     var preparingImage by remember(id) { mutableStateOf(false) }
-    var messageToDelete by remember(id) { mutableStateOf<LocalMessage?>(null) }
+    var selectedMessageIds by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
+    var mediaViewerSession by remember(id) {
+        mutableStateOf<ConversationMediaViewerSession?>(null)
+    }
+    var showBulkDeleteDialog by remember(id) { mutableStateOf(false) }
+    var deletingSelectedMessages by remember(id) { mutableStateOf(false) }
     var messageDeleteActionError by remember(id) { mutableStateOf<String?>(null) }
     var menuExpanded by remember(id) { mutableStateOf(false) }
     var attachmentPanelOpen by remember(id) { mutableStateOf(false) }
@@ -195,7 +203,10 @@ fun ConversationScreen(
                 }
             } catch (exception: Exception) {
                 viewModel.reportFileSendError(
-                    exception.message ?: "No se pudo validar el archivo seleccionado."
+                    message = exception.message ?: "No se pudo validar el archivo seleccionado.",
+                    conversationId = id,
+                    uri = uri,
+                    exception = exception
                 )
             }
         }
@@ -330,86 +341,220 @@ fun ConversationScreen(
         viewModel.markVisibleMessagesRead(context, serverOrigin, id)
     }
 
+    LaunchedEffect(messages, id) {
+        val selectableIds = messages.filterNot { it.isDeletedForEveryone }.map { it.id }.toSet()
+        selectedMessageIds = selectedMessageIds.intersect(selectableIds)
+    }
+
     val showDevelopmentTools = developmentSettings.enabled
+    val selectedMessages = messages.filter { it.id in selectedMessageIds }
+    val now = System.currentTimeMillis()
+    val canDeleteSelectedForEveryone =
+        selectedMessages.isNotEmpty() &&
+            selectedMessages.size == selectedMessageIds.size &&
+            selectedMessages.all { message ->
+                message.isMine &&
+                    !message.isDeletedForEveryone &&
+                    now >= message.clientCreatedAt &&
+                    now - message.clientCreatedAt <= 60L * 60L * 60L * 1_000L
+            }
+    val deleteSelectedMessages: (Boolean) -> Unit = { forEveryone ->
+        val requestedIds = selectedMessageIds.toList()
+        showBulkDeleteDialog = false
+        if (requestedIds.isNotEmpty() && !deletingSelectedMessages) {
+            scope.launch {
+                deletingSelectedMessages = true
+                val deletedIds = mutableSetOf<String>()
+                val errors = mutableListOf<String>()
+                try {
+                    requestedIds.forEach { messageId ->
+                        try {
+                            if (forEveryone) {
+                                viewModel.deleteMessageForEveryone(id, messageId)
+                            } else {
+                                viewModel.deleteMessageLocally(id, messageId)
+                            }
+                            deletedIds += messageId
+                        } catch (exception: CancellationException) {
+                            throw exception
+                        } catch (exception: Exception) {
+                            errors += exception.message
+                                ?: "No se pudo procesar un mensaje seleccionado."
+                        }
+                    }
+                    selectedMessageIds = selectedMessageIds - deletedIds
+                    messageDeleteActionError = if (errors.isEmpty()) {
+                        null
+                    } else {
+                        "Se procesaron ${deletedIds.size} de ${requestedIds.size}; " +
+                            "fallaron ${errors.size}. ${errors.first()}"
+                    }
+                    if (errors.isEmpty()) {
+                        val result = if (forEveryone) {
+                            "Se enviaron ${deletedIds.size} solicitudes de eliminación."
+                        } else {
+                            "Se eliminaron ${deletedIds.size} mensajes de este dispositivo."
+                        }
+                        Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+                    }
+                } finally {
+                    deletingSelectedMessages = false
+                }
+            }
+        }
+    }
+    val openMediaViewer: (String) -> Unit = { selectedItemId ->
+        val mediaItems = buildConversationMediaContents(
+            messages = messages,
+            transfers = fileTransfers,
+            isVideoAvailable = { viewModel.videoFileFor(it) != null }
+        )
+        mediaViewerSession = conversationMediaViewerSession(mediaItems, selectedItemId)
+    }
+    val copySelectedMessages = {
+        val selectedText = messages
+            .filter { it.id in selectedMessageIds }
+            .sortedBy { it.createdAt }
+            .joinToString("\n") { message ->
+                when (message.plaintext) {
+                    ChatMessagePayload.IMAGE_PLACEHOLDER -> "[Imagen]"
+                    ChatMessagePayload.STICKER_PLACEHOLDER -> "[Sticker]"
+                    ChatMessagePayload.GIF_PLACEHOLDER -> "[GIF]"
+                    else -> message.plaintext
+                }
+            }
+        if (selectedText.isNotBlank()) {
+            clipboardManager.setText(AnnotatedString(selectedText))
+            Toast.makeText(context, "Mensajes copiados", Toast.LENGTH_SHORT).show()
+        }
+    }
+    BackHandler(enabled = selectedMessageIds.isNotEmpty()) {
+        selectedMessageIds = emptySet()
+    }
     Column(
         Modifier.fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
             .imePadding()
     ) {
-        Row(
-            Modifier.fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainer)
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                MaterialSymbol("arrow_back", color = MaterialTheme.colorScheme.primary)
-            }
+        if (selectedMessageIds.isNotEmpty()) {
             Row(
-                Modifier.weight(1f).clickable(onClick = onOpenInfo).padding(vertical = 4.dp),
+                Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ContactAvatar(title.take(2).uppercase(), 0xFFD1F2E8, size = 42)
-                Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        "Toca aquí para ver la información",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
-                }
-            }
-            IconButton(
-                onClick = { onStartCall(true) },
-                modifier = Modifier.semantics { contentDescription = "Videollamada" }
-            ) {
-                MaterialSymbol("videocam", color = MaterialTheme.colorScheme.primary)
-            }
-            IconButton(
-                onClick = { onStartCall(false) },
-                modifier = Modifier.semantics { contentDescription = "Llamada de voz" }
-            ) {
-                MaterialSymbol("call", color = MaterialTheme.colorScheme.primary)
-            }
-            Box {
                 IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.semantics { contentDescription = "Más opciones del chat" }
+                    onClick = { selectedMessageIds = emptySet() },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Cancelar selección de mensajes"
+                    }
                 ) {
-                    MaterialSymbol("more_vert", color = MaterialTheme.colorScheme.primary)
+                    MaterialSymbol("arrow_back", color = MaterialTheme.colorScheme.primary)
                 }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
+                Text(
+                    selectedMessageIds.size.toString(),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge
+                )
+                IconButton(
+                    onClick = copySelectedMessages,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Copiar mensajes seleccionados"
+                    }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("Información del chat") },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenInfo()
+                    MaterialSymbol("content_copy", color = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(
+                    onClick = { showBulkDeleteDialog = true },
+                    enabled = !deletingSelectedMessages,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Eliminar mensajes seleccionados"
+                    }
+                ) {
+                    MaterialSymbol("delete", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        if (selectedMessageIds.isEmpty()) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBack
+                ) {
+                    MaterialSymbol("arrow_back", color = MaterialTheme.colorScheme.primary)
+                }
+                Row(
+                    Modifier.weight(1f).clickable(onClick = onOpenInfo).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ContactAvatar(title.take(2).uppercase(), 0xFFD1F2E8, size = 42)
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(
+                            title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "Toca aquí para ver la información",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { onStartCall(true) },
+                    modifier = Modifier.semantics { contentDescription = "Videollamada" }
+                ) {
+                    MaterialSymbol("videocam", color = MaterialTheme.colorScheme.primary)
+                }
+                IconButton(
+                    onClick = { onStartCall(false) },
+                    modifier = Modifier.semantics { contentDescription = "Llamada de voz" }
+                ) {
+                    MaterialSymbol("call", color = MaterialTheme.colorScheme.primary)
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Más opciones del chat"
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Archivos multimedia, enlaces y documentos") },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenMedia()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Administrar almacenamiento") },
-                        onClick = {
-                            menuExpanded = false
-                            onManageStorage()
-                        }
-                    )
+                    ) {
+                        MaterialSymbol("more_vert", color = MaterialTheme.colorScheme.primary)
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Información del chat") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenInfo()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Archivos multimedia, enlaces y documentos") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenMedia()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Administrar almacenamiento") },
+                            onClick = {
+                                menuExpanded = false
+                                onManageStorage()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -450,7 +595,13 @@ fun ConversationScreen(
                                 viewModel = viewModel,
                                 onCancel = { viewModel.cancelFileTransfer(transfer) },
                                 onResume = { viewModel.resumeFileTransfer(transfer) },
-                                onOpen = { viewModel.openReceivedFile(context, transfer) }
+                                onOpen = {
+                                    if (transfer.mimeType.startsWith("video/")) {
+                                        openMediaViewer(transfer.transferId)
+                                    } else {
+                                        viewModel.openReceivedFile(context, transfer)
+                                    }
+                                }
                             )
                         }
                     }
@@ -459,17 +610,29 @@ fun ConversationScreen(
                         MessageRow(
                             message = message,
                             viewModel = viewModel,
+                            isSelected = message.id in selectedMessageIds,
                             showCopyButton = showDevelopmentTools &&
                                 developmentSettings.showMessageCopy,
                             showEncryptionStatus = showDevelopmentTools &&
                                 developmentSettings.showEncryptionStatus,
+                            onClick = {
+                                if (selectedMessageIds.isNotEmpty()) {
+                                    selectedMessageIds = if (message.id in selectedMessageIds) {
+                                        selectedMessageIds - message.id
+                                    } else {
+                                        selectedMessageIds + message.id
+                                    }
+                                } else if (isViewableVisualMessage(message)) {
+                                    openMediaViewer(message.id)
+                                }
+                            },
                             onLongPress = {
                                 if (conversations.firstOrNull { conversation ->
                                         conversation.id == id
                                     }?.group == false
                                 ) {
                                     messageDeleteActionError = null
-                                    messageToDelete = message
+                                    selectedMessageIds = selectedMessageIds + message.id
                                 }
                             }
                         )
@@ -715,49 +878,28 @@ fun ConversationScreen(
             }
         )
     }
-    messageToDelete?.let { message ->
-        val now = System.currentTimeMillis()
-        val canDeleteForEveryone = message.isMine &&
-            !message.isDeletedForEveryone &&
-            now >= message.clientCreatedAt &&
-            now - message.clientCreatedAt <= 60L * 60L * 60L * 1_000L
-        DeleteMessageDialog(
-            canDeleteForEveryone = canDeleteForEveryone,
-            onDismiss = { messageToDelete = null },
-            onDeleteForMe = {
-                scope.launch {
-                    try {
-                        viewModel.deleteMessageLocally(id, message.id)
-                    } catch (exception: CancellationException) {
-                        throw exception
-                    } catch (exception: Exception) {
-                        messageDeleteActionError =
-                            exception.message ?: "No se pudo eliminar el mensaje de este dispositivo."
-                    } finally {
-                        messageToDelete = null
-                    }
-                }
-            },
-            onDeleteForEveryone = {
-                scope.launch {
-                    try {
-                        viewModel.deleteMessageForEveryone(id, message.id)
-                    } catch (exception: CancellationException) {
-                        throw exception
-                    } catch (exception: Exception) {
-                        messageDeleteActionError =
-                            exception.message ?: "No se pudo eliminar el mensaje para todos."
-                    } finally {
-                        messageToDelete = null
-                    }
-                }
-            }
+    if (showBulkDeleteDialog && selectedMessageIds.isNotEmpty()) {
+        DeleteSelectedMessagesDialog(
+            count = selectedMessageIds.size,
+            canDeleteForEveryone = canDeleteSelectedForEveryone,
+            onDismiss = { showBulkDeleteDialog = false },
+            onDeleteForMe = { deleteSelectedMessages(false) },
+            onDeleteForEveryone = { deleteSelectedMessages(true) }
+        )
+    }
+    mediaViewerSession?.let { session ->
+        ConversationMediaViewer(
+            session = session,
+            conversationTitle = title,
+            viewModel = viewModel,
+            onDismiss = { mediaViewerSession = null }
         )
     }
 }
 
 @Composable
-private fun DeleteMessageDialog(
+private fun DeleteSelectedMessagesDialog(
+    count: Int,
     canDeleteForEveryone: Boolean,
     onDismiss: () -> Unit,
     onDeleteForMe: () -> Unit,
@@ -769,7 +911,7 @@ private fun DeleteMessageDialog(
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         title = {
             Text(
-                "¿Quieres eliminar este mensaje?",
+                "¿Eliminar $count ${if (count == 1) "mensaje" else "mensajes"}?",
                 style = MaterialTheme.typography.titleMedium
             )
         },
@@ -778,6 +920,12 @@ private fun DeleteMessageDialog(
                 Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End
             ) {
+                Text(
+                    "Eliminar para mí solo quita los mensajes de este dispositivo.",
+                    Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (canDeleteForEveryone) {
                     TextButton(onClick = onDeleteForEveryone) {
                         Text("Eliminar para todos", color = actionColor)
@@ -800,8 +948,10 @@ private fun DeleteMessageDialog(
 private fun MessageRow(
     message: LocalMessage,
     viewModel: AppViewModel,
+    isSelected: Boolean,
     showCopyButton: Boolean,
     showEncryptionStatus: Boolean,
+    onClick: () -> Unit,
     onLongPress: () -> Unit
 ) {
     val context = LocalContext.current
@@ -846,7 +996,11 @@ private fun MessageRow(
         }
     }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        Modifier.fillMaxWidth()
+            .background(
+                if (isSelected) Color(0xFF25D366).copy(alpha = 0.16f) else Color.Transparent
+            )
+            .padding(horizontal = 4.dp),
         horizontalArrangement = if (message.isMine) Arrangement.End else Arrangement.Start
     ) {
         Column(
@@ -861,7 +1015,7 @@ private fun MessageRow(
             ).widthIn(max = 340.dp)
                 .combinedClickable(
                     enabled = !message.isDeletedForEveryone,
-                    onClick = {},
+                    onClick = onClick,
                     onLongClick = onLongPress
                 )
                 .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1043,6 +1197,16 @@ private fun FileTransferRow(
         value = viewModel.loadFileTransferThumbnail(transfer)?.asImageBitmap()
     }
     val isVideo = transfer.mimeType.startsWith("video/")
+    val canOpen = remember(
+        transfer.transferId,
+        transfer.state,
+        transfer.direction,
+        transfer.mimeType
+    ) {
+        transfer.state == "COMPLETE" &&
+            if (isVideo) viewModel.videoFileFor(transfer) != null
+            else transfer.direction == "RECEIVE"
+    }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 3.dp),
         horizontalArrangement = if (transfer.direction == "SEND") {
@@ -1063,8 +1227,7 @@ private fun FileTransferRow(
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
                             .clickable(
-                                enabled = transfer.direction == "RECEIVE" &&
-                                    transfer.state == "COMPLETE",
+                                enabled = canOpen,
                                 onClick = onOpen
                             ),
                         contentAlignment = Alignment.Center

@@ -683,6 +683,262 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun authorizeCallPeer(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ) {
+        validateCallRuleScope(localAccountId, ownerIdentityId, peerIdentityId)
+        val normalizedServer = serverOrigin.trimEnd('/')
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            check(
+                readCallAccessRule(
+                    database,
+                    normalizedServer,
+                    localAccountId,
+                    ownerIdentityId,
+                    peerIdentityId
+                )?.blocked != true
+            ) { "Desbloquea la identidad antes de autorizarla para llamar." }
+            writeCallAccessRule(
+                database,
+                normalizedServer,
+                localAccountId,
+                ownerIdentityId,
+                peerIdentityId,
+                allowed = true,
+                blocked = false
+            )
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun blockCallPeer(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ) {
+        validateCallRuleScope(localAccountId, ownerIdentityId, peerIdentityId)
+        val normalizedServer = serverOrigin.trimEnd('/')
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            writeCallAccessRule(
+                database,
+                normalizedServer,
+                localAccountId,
+                ownerIdentityId,
+                peerIdentityId,
+                allowed = false,
+                blocked = true
+            )
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun unblockCallPeer(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ) {
+        validateCallRuleScope(localAccountId, ownerIdentityId, peerIdentityId)
+        val normalizedServer = serverOrigin.trimEnd('/')
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            database.update(
+                "call_access_rules",
+                ContentValues().apply {
+                    put("allowed", 0)
+                    put("blocked", 0)
+                    put("updated_at", System.currentTimeMillis())
+                },
+                CALL_ACCESS_RULE_WHERE,
+                arrayOf(normalizedServer, localAccountId, ownerIdentityId, peerIdentityId)
+            )
+            database.delete(
+                "call_access_rules",
+                "$CALL_ACCESS_RULE_WHERE AND allowed = 0 AND blocked = 0",
+                arrayOf(normalizedServer, localAccountId, ownerIdentityId, peerIdentityId)
+            )
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun revokeCallPermission(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ) {
+        validateCallRuleScope(localAccountId, ownerIdentityId, peerIdentityId)
+        val normalizedServer = serverOrigin.trimEnd('/')
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val rule = readCallAccessRule(
+                database,
+                normalizedServer,
+                localAccountId,
+                ownerIdentityId,
+                peerIdentityId
+            )
+            if (rule?.blocked == true) {
+                database.update(
+                    "call_access_rules",
+                    ContentValues().apply {
+                        put("allowed", 0)
+                        put("updated_at", System.currentTimeMillis())
+                    },
+                    CALL_ACCESS_RULE_WHERE,
+                    arrayOf(normalizedServer, localAccountId, ownerIdentityId, peerIdentityId)
+                )
+            } else {
+                database.delete(
+                    "call_access_rules",
+                    CALL_ACCESS_RULE_WHERE,
+                    arrayOf(normalizedServer, localAccountId, ownerIdentityId, peerIdentityId)
+                )
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun callAccessRule(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ): CallAccessRule? {
+        validateCallRuleScope(localAccountId, ownerIdentityId, peerIdentityId)
+        return readCallAccessRule(
+            requireDatabase(),
+            serverOrigin.trimEnd('/'),
+            localAccountId,
+            ownerIdentityId,
+            peerIdentityId
+        )
+    }
+
+    fun callAccessRules(
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String
+    ): List<CallAccessRule> {
+        require(localAccountId.isNotBlank() && ownerIdentityId.isNotBlank()) {
+            "La cuenta local y la identidad propietaria son requeridas."
+        }
+        val normalizedServer = serverOrigin.trimEnd('/')
+        return requireDatabase().rawQuery(
+            """
+            SELECT peer_identity_id, allowed, blocked, updated_at
+            FROM call_access_rules
+            WHERE server_origin = ? AND local_account_id = ? AND owner_identity_id = ?
+            ORDER BY updated_at DESC, peer_identity_id
+            """.trimIndent(),
+            arrayOf(normalizedServer, localAccountId, ownerIdentityId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        CallAccessRule(
+                            serverOrigin = normalizedServer,
+                            localAccountId = localAccountId,
+                            ownerIdentityId = ownerIdentityId,
+                            peerIdentityId = cursor.getString(0),
+                            allowed = cursor.getInt(1) != 0,
+                            blocked = cursor.getInt(2) != 0,
+                            updatedAt = cursor.getLong(3)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun writeCallAccessRule(
+        database: SQLiteDatabase,
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String,
+        allowed: Boolean,
+        blocked: Boolean
+    ) {
+        val values = ContentValues().apply {
+            put("server_origin", serverOrigin)
+            put("local_account_id", localAccountId)
+            put("owner_identity_id", ownerIdentityId)
+            put("peer_identity_id", peerIdentityId)
+            put("allowed", if (allowed) 1 else 0)
+            put("blocked", if (blocked) 1 else 0)
+            put("updated_at", System.currentTimeMillis())
+        }
+        database.insertWithOnConflict(
+            "call_access_rules",
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    private fun readCallAccessRule(
+        database: SQLiteDatabase,
+        serverOrigin: String,
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ): CallAccessRule? = database.rawQuery(
+        """
+        SELECT allowed, blocked, updated_at
+        FROM call_access_rules
+        WHERE server_origin = ? AND local_account_id = ?
+          AND owner_identity_id = ? AND peer_identity_id = ?
+        """.trimIndent(),
+        arrayOf(serverOrigin, localAccountId, ownerIdentityId, peerIdentityId)
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) {
+            null
+        } else {
+            CallAccessRule(
+                serverOrigin = serverOrigin,
+                localAccountId = localAccountId,
+                ownerIdentityId = ownerIdentityId,
+                peerIdentityId = peerIdentityId,
+                allowed = cursor.getInt(0) != 0,
+                blocked = cursor.getInt(1) != 0,
+                updatedAt = cursor.getLong(2)
+            )
+        }
+    }
+
+    private fun validateCallRuleScope(
+        localAccountId: String,
+        ownerIdentityId: String,
+        peerIdentityId: String
+    ) {
+        require(localAccountId.isNotBlank()) { "La cuenta local es requerida." }
+        require(ownerIdentityId.isNotBlank() && peerIdentityId.isNotBlank()) {
+            "Las identidades de la regla son requeridas."
+        }
+        require(ownerIdentityId != peerIdentityId) {
+            "Una identidad no puede autorizarse o bloquearse a sí misma."
+        }
+    }
+
     fun saveProfileAvatarContact(
         ownerIdentityRef: String,
         contactIdentityRef: String,
@@ -2396,6 +2652,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            18 -> {
+                database.beginTransaction()
+                try {
+                    createCallAccessRules(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -2405,6 +2671,32 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createProfileAvatarTables(database)
         addMessageDeletionColumns(database)
         createFileTransferTables(database)
+        createCallAccessRules(database)
+    }
+
+    private fun createCallAccessRules(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS call_access_rules (
+                server_origin TEXT NOT NULL
+                    REFERENCES servers(server_origin) ON DELETE CASCADE,
+                local_account_id TEXT NOT NULL,
+                owner_identity_id TEXT NOT NULL,
+                peer_identity_id TEXT NOT NULL,
+                allowed INTEGER NOT NULL DEFAULT 0 CHECK (allowed IN (0, 1)),
+                blocked INTEGER NOT NULL DEFAULT 0 CHECK (blocked IN (0, 1)),
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (
+                    server_origin,
+                    local_account_id,
+                    owner_identity_id,
+                    peer_identity_id
+                ),
+                CHECK (owner_identity_id <> peer_identity_id),
+                CHECK (NOT (allowed = 1 AND blocked = 1))
+            )
+            """.trimIndent()
+        )
     }
 
     private fun addMessageDeletionColumns(database: SQLiteDatabase) {
@@ -2913,7 +3205,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 18
+        const val DATABASE_VERSION = 19
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
@@ -2926,6 +3218,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         const val TAG_LENGTH_BITS = 128
         val DELIVERY_STATES =
             setOf("PENDING", "SENDING", "QUEUED", "SENT", "DELIVERED", "FAILED")
+        private const val CALL_ACCESS_RULE_WHERE =
+            "server_origin = ? AND local_account_id = ? AND owner_identity_id = ? AND peer_identity_id = ?"
         val RECOVERY_STATES = setOf("UNCONFIGURED", "PENDING", "REGISTERED", "REVOKED", "ERROR")
 
         val SCHEMA = listOf(

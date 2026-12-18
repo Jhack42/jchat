@@ -21,16 +21,48 @@ class RealtimeRecoveryWorker(
     override suspend fun doWork(): Result {
         Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
         val appContext = applicationContext
+        NotificationDiagnosticStore.record(
+            appContext,
+            "MESSAGE_RECOVERY",
+            "STARTED",
+            "WorkManager inició la recuperación de mensajes pendientes."
+        )
         val serverStore = ServerConfigStore(appContext)
         val tokenStore = SecureTokenStore(appContext)
         val serverUrl = serverStore.readUrl()
-        val account = tokenStore.activeAccount(serverUrl) ?: return Result.success()
-        val sessionToken = tokenStore.readToken(account) ?: return Result.success()
+        val account = tokenStore.activeAccount(serverUrl)
+        if (account == null) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "MESSAGE_RECOVERY",
+                "BLOCKED",
+                "No hay una cuenta activa para recuperar mensajes."
+            )
+            return Result.success()
+        }
+        val sessionToken = tokenStore.readToken(account)
+        if (sessionToken == null) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "MESSAGE_RECOVERY",
+                "BLOCKED",
+                "La cuenta activa no tiene una sesión válida."
+            )
+            return Result.success()
+        }
         val client = RealtimePresenceClient()
         return try {
             val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
             val deviceId = identity.sessionDeviceId
-                ?: return Result.retry()
+            if (deviceId == null) {
+                NotificationDiagnosticStore.record(
+                    appContext,
+                    "MESSAGE_RECOVERY",
+                    "RETRY",
+                    "El servidor no devolvió el identificador de dispositivo de la sesión."
+                )
+                return Result.retry()
+            }
             val accessToken = JChatApi.realtimeAccessToken(serverUrl, sessionToken, deviceId)
             val store = (appContext as JChatApplication).localChatStore
             val recovered = client.recoverOnce(serverUrl, accessToken) { event ->
@@ -40,11 +72,29 @@ class RealtimeRecoveryWorker(
             }
             if (recovered) {
                 Log.i(TAG, "ANDROID_MESSAGE_SYNC_COMPLETED")
+                NotificationDiagnosticStore.record(
+                    appContext,
+                    "MESSAGE_RECOVERY",
+                    "COMPLETED",
+                    "La sesión de recuperación terminó correctamente."
+                )
                 Result.success()
             } else {
+                NotificationDiagnosticStore.record(
+                    appContext,
+                    "MESSAGE_RECOVERY",
+                    "RETRY",
+                    "La sesión de recuperación no terminó; WorkManager volverá a intentarlo."
+                )
                 Result.retry()
             }
         } catch (exception: Exception) {
+            NotificationDiagnosticStore.record(
+                appContext,
+                "MESSAGE_RECOVERY",
+                "ERROR",
+                "Falló la recuperación: ${exception.javaClass.simpleName}."
+            )
             Log.w(TAG, "No se pudo recuperar mensajes pendientes.", exception)
             Result.retry()
         } finally {
@@ -60,10 +110,24 @@ class RealtimeRecoveryWorker(
         client: RealtimePresenceClient
     ) {
         val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
-            ?: return
+        if (conversation == null) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "MESSAGE_RECOVERY",
+                "BLOCKED",
+                "No se encontró una conversación local para la identidad remitente."
+            )
+            return
+        }
         val payload = try {
             Base64.getUrlDecoder().decode(event.encryptedPayload)
-        } catch (_: Exception) {
+        } catch (exception: IllegalArgumentException) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "MESSAGE_RECOVERY",
+                "ERROR",
+                "El payload recuperado no es Base64URL válido."
+            )
             return
         }
         val plaintext = ChatMessagePayload.displayText(payload)
@@ -83,13 +147,33 @@ class RealtimeRecoveryWorker(
             acceptedAt = event.acceptedAt,
             deliveredAt = now
         )
-        Log.i(TAG, "ANDROID_MESSAGE_STORED message_id_present=true")
-        client.acknowledge(
+        NotificationDiagnosticStore.record(
+            applicationContext,
+            "MESSAGE_STORAGE",
+            if (inserted) "STORED" else "DUPLICATE",
+            if (inserted) {
+                "El mensaje se guardó localmente."
+            } else {
+                "El mensaje ya existía localmente y no se insertó de nuevo."
+            }
+        )
+        Log.i(TAG, "ANDROID_MESSAGE_STORED inserted=$inserted")
+        val acknowledged = client.acknowledge(
             event.messageId,
             event.senderIdentityId,
             event.senderDeviceId
         )
-        Log.i(TAG, "ANDROID_MESSAGE_ACKNOWLEDGED")
+        NotificationDiagnosticStore.record(
+            applicationContext,
+            "MESSAGE_ACKNOWLEDGMENT",
+            if (acknowledged) "SENT" else "FAILED",
+            if (acknowledged) {
+                "El ACK de recepción se envió por Realtime."
+            } else {
+                "No se pudo enviar el ACK de recepción por Realtime."
+            }
+        )
+        Log.i(TAG, "ANDROID_MESSAGE_ACKNOWLEDGED sent=$acknowledged")
         if (inserted) {
             ChatNotificationPublisher.showRecovered(
                 applicationContext,
@@ -98,7 +182,7 @@ class RealtimeRecoveryWorker(
                 accountId,
                 conversation.id
             )
-            Log.i(TAG, "ANDROID_NOTIFICATION_SHOWN")
+            Log.i(TAG, "ANDROID_NOTIFICATION_PUBLISH_ATTEMPTED")
         }
     }
 

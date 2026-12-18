@@ -29,6 +29,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.ConcurrentHashMap
@@ -94,6 +95,8 @@ sealed interface RealtimeInboundEvent {
         val recipientDeviceId: String
     ) : RealtimeInboundEvent
 
+    data class CallEvent(val signal: CallSignal) : RealtimeInboundEvent
+
     data class FileTransferOffer(
         val transferId: String,
         val conversationId: String,
@@ -107,6 +110,7 @@ sealed interface RealtimeInboundEvent {
         val totalChunks: Int,
         val chunkSize: Int,
         val fileSha256: String,
+        val clientCreatedAt: Long?,
         val resume: Boolean
     ) : RealtimeInboundEvent
     data class FileTransferStatus(val transferId: String, val status: String) : RealtimeInboundEvent
@@ -470,6 +474,68 @@ class RealtimePresenceClient {
             .toString()
     ) ?: false
 
+    fun sendCallSignal(
+        type: CallEventType,
+        callId: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String?,
+        kind: CallKind,
+        createdAt: Long,
+        expiresAt: Long,
+        payload: JSONObject? = null
+    ): Boolean {
+        require(type.clientSendable) { "El evento de llamada solo puede enviarlo el servidor." }
+        UUID.fromString(callId)
+        UUID.fromString(recipientIdentityId)
+        recipientDeviceId?.let(UUID::fromString)
+        require(createdAt > 0 && expiresAt > createdAt) {
+            "El intervalo temporal de la llamada no es válido."
+        }
+        val event = JSONObject()
+            .put("type", type.wireValue)
+            .put("protocol_version", CALL_PROTOCOL_VERSION)
+            .put("call_id", callId)
+            .put("event_id", UUID.randomUUID().toString())
+            .put("recipient_identity_id", recipientIdentityId)
+            .put("kind", kind.wireValue)
+            .put("created_at", createdAt)
+            .put("expires_at", expiresAt)
+        recipientDeviceId?.let { event.put("recipient_device_id", it) }
+        payload?.let { event.put("payload", it) }
+        return socket?.send(event.toString()) ?: false
+    }
+
+    fun sendCallResponse(
+        type: CallEventType,
+        invite: CallSignal,
+        payload: JSONObject? = null
+    ): Boolean {
+        require(
+            type in setOf(
+                CallEventType.RINGING,
+                CallEventType.ACCEPT,
+                CallEventType.REJECT,
+                CallEventType.BUSY,
+                CallEventType.OFFER,
+                CallEventType.ANSWER,
+                CallEventType.ICE_CANDIDATE,
+                CallEventType.END,
+                CallEventType.CANCEL,
+                CallEventType.TIMEOUT
+            )
+        ) { "El evento no es una respuesta válida para esta llamada." }
+        return sendCallSignal(
+            type = type,
+            callId = invite.callId,
+            recipientIdentityId = invite.senderIdentityId,
+            recipientDeviceId = invite.senderDeviceId,
+            kind = invite.kind,
+            createdAt = invite.createdAt,
+            expiresAt = invite.expiresAt,
+            payload = payload
+        )
+    }
+
     fun markRead(
         messageId: String,
         senderIdentityId: String,
@@ -733,6 +799,8 @@ class RealtimePresenceClient {
                 totalChunks = event.getInt("total_chunks"),
                 chunkSize = event.getInt("chunk_size"),
                 fileSha256 = event.getString("file_sha256"),
+                clientCreatedAt = event.optLong("client_created_at")
+                    .takeIf { event.has("client_created_at") },
                 resume = event.getString("type") == "file_transfer_resume"
             )
             "file_transfer_status" -> RealtimeInboundEvent.FileTransferStatus(
@@ -804,6 +872,53 @@ class RealtimePresenceClient {
                 event.getString("policy_signature"),
                 event.optString("image_bytes").takeIf(String::isNotBlank)
             )
+            "call_invite",
+            "call_ringing",
+            "call_accept",
+            "call_reject",
+            "call_busy",
+            "call_offer",
+            "call_answer",
+            "ice_candidate",
+            "call_end",
+            "call_cancel",
+            "call_timeout",
+            "call_invitation_cancelled" -> {
+                val type = CallEventType.fromWire(event.getString("type"))
+                val protocolVersion = event.getInt("protocol_version")
+                require(protocolVersion == CALL_PROTOCOL_VERSION) {
+                    "Versión del protocolo de llamadas no admitida."
+                }
+                val payload = if (event.has("payload") && !event.isNull("payload")) {
+                    event.get("payload") as? JSONObject
+                        ?: throw IllegalArgumentException("Payload de llamada no válido.")
+                } else {
+                    null
+                }
+                val signal = CallSignal(
+                    type = type,
+                    protocolVersion = protocolVersion,
+                    callId = event.getString("call_id").also(UUID::fromString),
+                    eventId = event.getString("event_id").also(UUID::fromString),
+                    senderIdentityId = event.getString("sender_identity_id")
+                        .also(UUID::fromString),
+                    senderDeviceId = event.getString("sender_device_id")
+                        .also(UUID::fromString),
+                    recipientIdentityId = event.getString("recipient_identity_id")
+                        .also(UUID::fromString),
+                    recipientDeviceId = event.optString("recipient_device_id")
+                        .takeIf(String::isNotBlank)
+                        ?.also(UUID::fromString),
+                    kind = CallKind.fromWire(event.getString("kind")),
+                    createdAt = event.getLong("created_at"),
+                    expiresAt = event.getLong("expires_at"),
+                    payload = payload
+                )
+                require(signal.createdAt > 0 && signal.expiresAt > signal.createdAt) {
+                    "Fechas del evento de llamada no válidas."
+                }
+                RealtimeInboundEvent.CallEvent(signal)
+            }
             else -> null
         }
     } catch (exception: Exception) {
