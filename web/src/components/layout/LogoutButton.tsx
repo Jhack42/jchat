@@ -3,7 +3,7 @@
 import { sileo } from "sileo";
 import { useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
-import { getWebRealtimeClient } from "../../lib/realtime/WebRealtimeClient";
+import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;

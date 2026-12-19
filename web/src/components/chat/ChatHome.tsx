@@ -4,10 +4,10 @@ import Link from "next/link";
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
-import type { AuthenticatedUser } from "../../types/auth";
-import { LogoutButton } from "../layout/LogoutButton";
-import { ThemeToggle } from "../theme/ThemeToggle";
-import { getWebRealtimeClient } from "../../lib/realtime/WebRealtimeClient";
+import type { AuthenticatedUser } from "@/types/auth";
+import { LogoutButton } from "@/components/layout/LogoutButton";
+import { ThemeToggle } from "@/components/theme/ThemeToggle";
+import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
 
 type IconName =
   | "archive"
