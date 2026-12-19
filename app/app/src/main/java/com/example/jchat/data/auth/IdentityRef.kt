@@ -6,6 +6,32 @@ import java.util.Base64
 object IdentityRef {
     private const val PREFIX = "jchat:identity:v1:ed25519-sha256:"
 
+    fun directConversationId(
+        serverOrigin: String,
+        identityRefA: String,
+        identityRefB: String
+    ): String {
+        validate(identityRefA)
+        validate(identityRefB)
+        val normalizedOrigin = serverOrigin.trim().trimEnd('/')
+        require(normalizedOrigin.isNotBlank()) { "El servidor de la conversación es requerido." }
+        val principalA = "server=${normalizedOrigin.lowercase()}\nidentity_ref=$identityRefA"
+        val principalB = "server=${normalizedOrigin.lowercase()}\nidentity_ref=$identityRefB"
+        val principals = listOf(principalA, principalB).sorted()
+        val digest = try {
+            MessageDigest.getInstance("SHA-256").digest(
+                "${principals[0]}\n${principals[1]}".toByteArray(Charsets.UTF_8)
+            )
+        } finally {
+            Unit
+        }
+        return try {
+            "direct:v1:" + Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        } finally {
+            digest.fill(0)
+        }
+    }
+
     fun fromPublicKey(publicKey: ByteArray): String {
         require(publicKey.size == 32) { "La clave pública Ed25519 debe tener 32 bytes." }
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(publicKey)

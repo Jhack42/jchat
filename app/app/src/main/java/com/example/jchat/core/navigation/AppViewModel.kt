@@ -495,7 +495,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 title = title,
                 localAccountId = localAccountId,
                 peerIdentityId = route?.identityId,
-                peerDeviceId = route?.deviceId
+                peerDeviceId = route?.deviceId,
+                peerIdentityRef = route?.identityRef,
+                localIdentityRef = localIdentityRef
             )
             if (route?.identityRef != null && !localIdentityRef.isNullOrBlank()) {
                 store.saveContact(
@@ -3359,10 +3361,12 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         val selfConversationId = store.startDirectConversation(
                             serverOrigin = realtimeServerUrl.orEmpty(),
                             remoteUserId = realtimeRemoteUserId.orEmpty(),
-                            title = "JChat Web",
+                            title = "Mis dispositivos",
                             localAccountId = accountId,
                             peerIdentityId = event.senderIdentityId,
-                            peerDeviceId = event.senderDeviceId
+                            peerDeviceId = event.senderDeviceId,
+                            peerIdentityRef = localIdentityRef,
+                            localIdentityRef = localIdentityRef
                         )
                         conversation = store.conversations(accountId)
                             .firstOrNull { it.id == selfConversationId }
@@ -3383,7 +3387,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         realtimeClient?.acknowledge(
                             event.messageId,
                             event.senderIdentityId,
-                            event.senderDeviceId
+                            event.senderDeviceId,
+                            event.operationId
                         )
                         refreshActiveConversation(store, accountId)
                         return@launch
@@ -3557,7 +3562,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     realtimeClient?.acknowledge(
                         event.messageId,
                         event.senderIdentityId,
-                        event.senderDeviceId
+                        event.senderDeviceId,
+                        event.operationId
                     )
                     val notificationContext = appContext
                     if (notificationContext != null) {

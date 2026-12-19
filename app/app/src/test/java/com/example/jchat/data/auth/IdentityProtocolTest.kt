@@ -1,9 +1,30 @@
 package com.example.jchat.data.auth
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class IdentityProtocolTest {
+    @Test
+    fun directConversationIdIsDeterministicAndStableAcrossDeviceOrder() {
+        val identityA = IdentityRef.fromPublicKey(ByteArray(32) { 1 })
+        val identityB = IdentityRef.fromPublicKey(ByteArray(32) { 2 })
+
+        val first = IdentityRef.directConversationId(
+            "https://JCHAT.example/",
+            identityA,
+            identityB,
+        )
+        val second = IdentityRef.directConversationId(
+            "https://jchat.example",
+            identityB,
+            identityA,
+        )
+
+        assertEquals(first, second)
+        assertTrue(first.startsWith("direct:v1:"))
+    }
     @Test
     fun encodesTheSameCanonicalBootstrapMessageAsQuarkus() {
         val publicKey = hex("2ce0635315a7907573d65329369491129e4e20cea234f08c4ce300c82cf6cf95")

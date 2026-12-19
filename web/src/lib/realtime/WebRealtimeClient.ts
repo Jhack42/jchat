@@ -117,10 +117,13 @@ export class WebRealtimeClient {
   ): boolean {
     if (!text.trim() || this.socket?.readyState !== WebSocket.OPEN) return false;
     const messageId = crypto.randomUUID();
+    const operationId = messageId;
     const payload = base64Url(new TextEncoder().encode(text));
     this.socket.send(JSON.stringify({
       type: "send",
       message_id: messageId,
+      operation_id: operationId,
+      kind: "MESSAGE_CREATED",
       conversation_id: conversationId,
       recipient_identity_id: recipientIdentityId,
       recipient_device_id: recipientDeviceId,
@@ -131,11 +134,17 @@ export class WebRealtimeClient {
     return true;
   }
 
-  acknowledge(messageId: string, senderIdentityId: string, senderDeviceId: string): boolean {
+  acknowledge(
+    messageId: string,
+    senderIdentityId: string,
+    senderDeviceId: string,
+    operationId: string = messageId,
+  ): boolean {
     if (this.socket?.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify({
       type: "acknowledgment",
       message_id: messageId,
+      operation_id: operationId,
       sender_identity_id: senderIdentityId,
       sender_device_id: senderDeviceId,
     }));
@@ -301,6 +310,7 @@ export class WebRealtimeClient {
         if (parsed.type === "delivery") {
           const delivery = parsed as {
             message_id?: string;
+            operation_id?: string;
             conversation_id?: string;
             sender_identity_id?: string;
             sender_device_id?: string;
@@ -317,6 +327,7 @@ export class WebRealtimeClient {
               delivery.message_id,
               delivery.sender_identity_id,
               delivery.sender_device_id,
+              delivery.operation_id,
             );
             if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
               window.dispatchEvent(new CustomEvent("jchat:realtime-message", {

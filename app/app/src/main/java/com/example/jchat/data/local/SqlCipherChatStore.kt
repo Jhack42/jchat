@@ -555,7 +555,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         title: String,
         localAccountId: String = "",
         peerIdentityId: String? = null,
-        peerDeviceId: String? = null
+        peerDeviceId: String? = null,
+        peerIdentityRef: String? = null,
+        localIdentityRef: String? = null
     ): String {
         val normalizedOrigin = serverOrigin.trimEnd('/')
         require(normalizedOrigin.isNotBlank()) { "El servidor de la conversación es requerido." }
@@ -576,13 +578,21 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         val existingId = existingCursor.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         }
-        val conversationKey = if (localAccountId.isBlank()) {
-            "$normalizedOrigin\n$remoteUserId"
+        val canonicalId = if (!localIdentityRef.isNullOrBlank() && !peerIdentityRef.isNullOrBlank()) {
+            IdentityRef.directConversationId(
+                normalizedOrigin,
+                localIdentityRef,
+                peerIdentityRef
+            )
         } else {
-            "$normalizedOrigin\n$localAccountId\n$remoteUserId"
+            null
         }
-        val conversationId = existingId ?: UUID.nameUUIDFromBytes(
-            conversationKey.toByteArray(Charsets.UTF_8)
+        val conversationId = existingId ?: canonicalId ?: UUID.nameUUIDFromBytes(
+            if (localAccountId.isBlank()) {
+                "$normalizedOrigin\n$remoteUserId"
+            } else {
+                "$normalizedOrigin\n$localAccountId\n$remoteUserId"
+            }.toByteArray(Charsets.UTF_8)
         ).toString()
         saveConversation(
             conversationId = conversationId,
@@ -594,6 +604,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             peerIdentityId = peerIdentityId,
             peerDeviceId = peerDeviceId
         )
+        if (!localIdentityRef.isNullOrBlank()) {
+            saveConversationMember(conversationId, localIdentityRef, normalizedOrigin)
+        }
+        if (!peerIdentityRef.isNullOrBlank()) {
+            saveConversationMember(conversationId, peerIdentityRef, normalizedOrigin)
+        }
         return conversationId
     }
 

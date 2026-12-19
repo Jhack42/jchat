@@ -33,6 +33,7 @@ class RealtimePresenceClientTest {
         assertEquals(
             RealtimeInboundEvent.Delivery(
                 "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000001",
                 "conversation-1",
                 "00000000-0000-4000-8000-000000000002",
                 "00000000-0000-4000-8000-000000000003",
@@ -45,11 +46,14 @@ class RealtimePresenceClientTest {
         )
 
         val acknowledgment = client.parseInboundEvent(
-            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"delivered","accepted_at":1700000000100}"""
+            """{"type":"acknowledgment","message_id":"00000000-0000-4000-8000-000000000001","operation_id":"00000000-0000-4000-8000-000000000001","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000002","recipient_device_id":"00000000-0000-4000-8000-000000000003","status":"delivered","accepted_at":1700000000100}"""
         )
         assertEquals(
             RealtimeInboundEvent.Acknowledgment(
                 "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003",
                 "00000000-0000-4000-8000-000000000002",
                 "00000000-0000-4000-8000-000000000003",
                 "delivered",
@@ -63,6 +67,7 @@ class RealtimePresenceClientTest {
         )
         assertEquals(
             RealtimeInboundEvent.Read(
+                "00000000-0000-4000-8000-000000000001",
                 "00000000-0000-4000-8000-000000000001",
                 "00000000-0000-4000-8000-000000000002",
                 "00000000-0000-4000-8000-000000000003"

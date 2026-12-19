@@ -659,7 +659,9 @@ public class IdentityResource {
                 || request.identityId() == null
                 || request.deviceId() == null
                 || request.sessionId() == null
-                || request.sessionId().isBlank()) {
+                || request.sessionId().isBlank()
+                || request.deviceSigningPublicKey() == null
+                || request.deviceSigningPublicKey().isBlank()) {
             return authorizationResult(400, "invalid_request");
         }
 
@@ -683,6 +685,14 @@ public class IdentityResource {
         }
         if (!"ACTIVE".equals(device.status)) {
             return authorizationResult(403, "device_inactive");
+        }
+        try {
+            byte[] requestedSigningKey = IdentityCrypto.decodeKey(request.deviceSigningPublicKey());
+            if (!MessageDigest.isEqual(device.signingPublicKey, requestedSigningKey)) {
+                return authorizationResult(403, "device_signing_key_mismatch");
+            }
+        } catch (IllegalArgumentException exception) {
+            return authorizationResult(400, "invalid_device_signing_key");
         }
         if (session == null) {
             return authorizationResult(404, "session_not_found");
@@ -708,7 +718,8 @@ public class IdentityResource {
     public record RealtimeAuthorizationRequest(
             UUID identityId,
             UUID deviceId,
-            String sessionId) {
+            String sessionId,
+            String deviceSigningPublicKey) {
     }
 
     private static boolean constantTimeEquals(String left, String right) {

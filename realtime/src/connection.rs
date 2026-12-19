@@ -266,7 +266,7 @@ impl Deduplicator {
 }
 
 pub struct DeliveryTracker {
-    entries: DashMap<(Uuid, Uuid, Uuid, Uuid), Instant>,
+    entries: DashMap<(Uuid, Uuid, Uuid, Uuid, Uuid), Instant>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -426,11 +426,17 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        _recipient_device_id: Uuid,
-        message_id: Uuid,
+        recipient_device_id: Uuid,
+        operation_id: Uuid,
     ) -> bool {
         let now = Instant::now();
-        let key = (sender_id, sender_device_id, recipient_id, message_id);
+        let key = (
+            sender_id,
+            sender_device_id,
+            recipient_id,
+            recipient_device_id,
+            operation_id,
+        );
         if self.entries.len() >= self.max_entries {
             self.entries
                 .retain(|_, stored| now.duration_since(*stored) < self.ttl);
@@ -459,11 +465,17 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        _recipient_device_id: Uuid,
-        message_id: Uuid,
+        recipient_device_id: Uuid,
+        operation_id: Uuid,
     ) -> bool {
         self.entries
-            .get(&(sender_id, sender_device_id, recipient_id, message_id))
+            .get(&(
+                sender_id,
+                sender_device_id,
+                recipient_id,
+                recipient_device_id,
+                operation_id,
+            ))
             .map(|created_at| created_at.elapsed() < self.ttl)
             .unwrap_or(false)
     }
@@ -473,11 +485,17 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        _recipient_device_id: Uuid,
-        message_id: Uuid,
+        recipient_device_id: Uuid,
+        operation_id: Uuid,
     ) {
         self.entries
-            .remove(&(sender_id, sender_device_id, recipient_id, message_id));
+            .remove(&(
+                sender_id,
+                sender_device_id,
+                recipient_id,
+                recipient_device_id,
+                operation_id,
+            ));
     }
 
     pub fn contains(
@@ -485,11 +503,17 @@ impl DeliveryTracker {
         sender_id: Uuid,
         sender_device_id: Uuid,
         recipient_id: Uuid,
-        _recipient_device_id: Uuid,
-        message_id: Uuid,
+        recipient_device_id: Uuid,
+        operation_id: Uuid,
     ) -> bool {
         self.entries
-            .contains_key(&(sender_id, sender_device_id, recipient_id, message_id))
+            .contains_key(&(
+                sender_id,
+                sender_device_id,
+                recipient_id,
+                recipient_device_id,
+                operation_id,
+            ))
     }
 }
 
@@ -650,27 +674,175 @@ mod tests {
     }
 
     #[test]
-    fn delivery_acknowledgment_must_match_identity_and_message() {
+    fn delivery_acknowledgment_must_match_exact_device_and_operation() {
         let tracker = DeliveryTracker::default();
         let sender = Uuid::new_v4();
         let sender_device = Uuid::new_v4();
         let recipient = Uuid::new_v4();
         let recipient_device = Uuid::new_v4();
-        let message = Uuid::new_v4();
+        let operation = Uuid::new_v4();
 
-        assert!(tracker.record(sender, sender_device, recipient, recipient_device, message));
+        assert!(tracker.record(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation,
+        ));
         assert!(!tracker.acknowledge(
             sender,
             sender_device,
             Uuid::new_v4(),
             recipient_device,
-            message
+            operation
         ));
-        assert!(tracker.acknowledge(sender, sender_device, recipient, recipient_device, message));
-        assert!(tracker.acknowledge(sender, sender_device, recipient, Uuid::new_v4(), message));
-        assert!(tracker.contains(sender, sender_device, recipient, recipient_device, message));
-        tracker.release(sender, sender_device, recipient, recipient_device, message);
-        assert!(!tracker.contains(sender, sender_device, recipient, recipient_device, message));
+        assert!(!tracker.acknowledge(
+            sender,
+            sender_device,
+            recipient,
+            Uuid::new_v4(),
+            operation
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation
+        ));
+        assert!(tracker.contains(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation
+        ));
+        tracker.release(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation
+        );
+        assert!(!tracker.contains(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation
+        ));
+    }
+
+    #[test]
+    fn two_browsers_share_identity_but_do_not_confirm_each_other() {
+        let tracker = DeliveryTracker::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let shared_identity = Uuid::new_v4();
+        let web_a = Uuid::new_v4();
+        let web_b = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+
+        assert!(tracker.record(
+            sender,
+            sender_device,
+            shared_identity,
+            web_a,
+            operation,
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            shared_identity,
+            web_a,
+            operation,
+        ));
+        assert!(!tracker.acknowledge(
+            sender,
+            sender_device,
+            shared_identity,
+            web_b,
+            operation,
+        ));
+    }
+
+    #[test]
+    fn android_and_web_destination_devices_are_distinct() {
+        let tracker = DeliveryTracker::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let identity = Uuid::new_v4();
+        let android = Uuid::new_v4();
+        let web = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+
+        assert!(tracker.record(
+            sender,
+            sender_device,
+            identity,
+            android,
+            operation,
+        ));
+        assert!(tracker.record(
+            sender,
+            sender_device,
+            identity,
+            web,
+            operation,
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            identity,
+            android,
+            operation,
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            identity,
+            web,
+            operation,
+        ));
+    }
+
+    #[test]
+    fn operation_retransmission_is_duplicate_safe() {
+        let tracker = DeliveryTracker::default();
+        let sender = Uuid::new_v4();
+        let sender_device = Uuid::new_v4();
+        let recipient = Uuid::new_v4();
+        let recipient_device = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+
+        assert!(tracker.record(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation,
+        ));
+        assert!(!tracker.record(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation,
+        ));
+        assert!(tracker.acknowledge(
+            sender,
+            sender_device,
+            recipient,
+            recipient_device,
+            operation,
+        ));
     }
 
     #[test]

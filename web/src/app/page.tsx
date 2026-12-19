@@ -1,6 +1,6 @@
-import { ChatHome } from "../components/chat/ChatHome";
-import { getSetupStatus } from "../lib/auth/setupStatus";
-import { requireSession } from "../lib/auth/requireSession";
+import { ChatHome } from "@/components/chat/ChatHome";
+import { getSetupStatus } from "@/lib/auth/setupStatus";
+import { requireSession } from "@/lib/auth/requireSession";
 import { redirect } from "next/navigation";
 
 export const instant = false;

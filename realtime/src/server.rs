@@ -47,6 +47,8 @@ struct RealtimeAuthorizationRequest {
     identity_id: Uuid,
     device_id: Uuid,
     session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_signing_public_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +258,10 @@ async fn authorize_realtime_principal(
         identity_id: principal.identity_id,
         device_id: principal.device_id,
         session_id: principal.session_id.clone(),
+        device_signing_public_key: principal
+            .device_signing_public_key
+            .as_deref()
+            .map(|key| URL_SAFE_NO_PAD.encode(key)),
     };
     let response = state
         .notification_client
@@ -2232,6 +2238,8 @@ fn handle_client_event(
         }
         ClientEvent::Send {
             message_id,
+            operation_id,
+            kind: _,
             conversation_id,
             recipient_identity_id,
             recipient_device_id,
@@ -2239,6 +2247,7 @@ fn handle_client_event(
             client_created_at,
             sender_sequence,
         } => {
+            let operation_id = operation_id.unwrap_or(message_id);
             if !principal.can_send {
                 send_error(outbound, "forbidden", "El token no permite enviar paquetes");
                 return Ok(());
@@ -2246,12 +2255,23 @@ fn handle_client_event(
             if encrypted_payload.is_empty()
                 || encrypted_payload.len() > state.settings.max_message_bytes
             {
-                send_ack(outbound, message_id, principal, "rejected_invalid", None);
+                send_ack(
+                    outbound,
+                    operation_id,
+                    message_id,
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    "rejected_invalid",
+                    None,
+                );
                 return Ok(());
             }
             let accepted_at = now_millis();
             let pending = PendingMessage {
                 message_id,
+                operation_id,
                 conversation_id: conversation_id.clone(),
                 sender_identity_id: principal.identity_id,
                 sender_device_id: principal.device_id,
@@ -2262,15 +2282,20 @@ fn handle_client_event(
                 encrypted_payload: encrypted_payload.clone(),
                 accepted_at,
             };
-            if !state.deduplicator.claim(principal.identity_id, message_id) {
+            if !state.deduplicator.claim(principal.identity_id, operation_id) {
                 tracing::info!(
                     event = "MESSAGE_DUPLICATE_ACCEPTED",
-                    message_id = %message_id
+                    message_id = %message_id,
+                    operation_id = %operation_id
                 );
                 send_ack(
                     outbound,
+                    operation_id,
                     message_id,
-                    principal,
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
                     "duplicate_accepted",
                     Some(accepted_at),
                 );
@@ -2284,9 +2309,12 @@ fn handle_client_event(
             );
             let delivery = ServerEvent::Delivery {
                 message_id,
+                operation_id,
                 conversation_id: conversation_id.clone(),
                 sender_identity_id: principal.identity_id,
                 sender_device_id: principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
                 encrypted_payload,
                 client_created_at,
                 sender_sequence,
@@ -2298,7 +2326,7 @@ fn handle_client_event(
                 principal.device_id,
                 recipient_identity_id,
                 recipient_device_id,
-                message_id,
+                operation_id,
                 outbound.clone(),
             );
             if !state.deliveries.record(
@@ -2306,22 +2334,26 @@ fn handle_client_event(
                 principal.device_id,
                 recipient_identity_id,
                 recipient_device_id,
-                message_id,
+                operation_id,
             ) {
                 state.presence.release(
                     principal.identity_id,
                     principal.device_id,
                     recipient_identity_id,
                     recipient_device_id,
-                    message_id,
+                    operation_id,
                 );
                 state
                     .deduplicator
-                    .release(principal.identity_id, message_id);
+                    .release(principal.identity_id, operation_id);
                 send_ack(
                     outbound,
+                    operation_id,
                     message_id,
-                    principal,
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
                     "rejected_invalid",
                     Some(accepted_at),
                 );
@@ -2349,16 +2381,20 @@ fn handle_client_event(
                     principal.device_id,
                     recipient_identity_id,
                     recipient_device_id,
-                    message_id,
+                    operation_id,
                 );
                 state
                     .deduplicator
-                    .release(principal.identity_id, message_id);
+                    .release(principal.identity_id, operation_id);
                 if state.settings.message_persistence_mode == MessagePersistenceMode::None {
                     send_ack(
                         outbound,
+                        operation_id,
                         message_id,
-                        principal,
+                        principal.identity_id,
+                        principal.device_id,
+                        recipient_identity_id,
+                        recipient_device_id,
                         "recipient_offline",
                         Some(accepted_at),
                     );
@@ -2372,8 +2408,12 @@ fn handle_client_event(
                             );
                             send_ack(
                                 outbound,
+                                operation_id,
                                 message_id,
-                                principal,
+                                principal.identity_id,
+                                principal.device_id,
+                                recipient_identity_id,
+                                recipient_device_id,
                                 "accepted_queued",
                                 Some(accepted_at),
                             );
@@ -2393,8 +2433,12 @@ fn handle_client_event(
                             );
                             send_ack(
                                 outbound,
+                                operation_id,
                                 message_id,
-                                principal,
+                                principal.identity_id,
+                                principal.device_id,
+                                recipient_identity_id,
+                                recipient_device_id,
                                 "duplicate_accepted",
                                 Some(accepted_at),
                             );
@@ -2408,8 +2452,12 @@ fn handle_client_event(
                             );
                             send_ack(
                                 outbound,
+                                operation_id,
                                 message_id,
-                                principal,
+                                principal.identity_id,
+                                principal.device_id,
+                                recipient_identity_id,
+                                recipient_device_id,
                                 "rejected_capacity",
                                 Some(accepted_at),
                             );
@@ -2427,12 +2475,16 @@ fn handle_client_event(
                     principal.device_id,
                     recipient_identity_id,
                     recipient_device_id,
-                    message_id,
+                    operation_id,
                 );
                 send_ack(
                     outbound,
+                    operation_id,
                     message_id,
-                    principal,
+                    principal.identity_id,
+                    principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
                     "accepted_forwarded",
                     Some(accepted_at),
                 );
@@ -2451,15 +2503,17 @@ fn handle_client_event(
         }
         ClientEvent::Acknowledgment {
             message_id,
+            operation_id,
             sender_identity_id,
             sender_device_id,
         } => {
+            let operation_id = operation_id.unwrap_or(message_id);
             if !state.deliveries.acknowledge(
                 sender_identity_id,
                 sender_device_id,
                 principal.identity_id,
                 principal.device_id,
-                message_id,
+                operation_id,
             ) {
                 send_error(
                     outbound,
@@ -2470,7 +2524,7 @@ fn handle_client_event(
             }
             state
                 .delivery_store
-                .confirm(message_id, principal.identity_id, principal.device_id);
+                .confirm(message_id, operation_id, principal.identity_id, principal.device_id);
             tracing::info!(
                 event = "MESSAGE_DELIVERED_ACK",
                 message_id = %message_id,
@@ -2484,6 +2538,9 @@ fn handle_client_event(
             );
             let ack = ServerEvent::Acknowledgment {
                 message_id,
+                operation_id,
+                sender_identity_id,
+                sender_device_id,
                 recipient_identity_id: principal.identity_id,
                 recipient_device_id: principal.device_id,
                 status: "delivered",
@@ -2494,20 +2551,32 @@ fn handle_client_event(
                 .connections
                 .deliver(sender_identity_id, sender_device_id, &ack);
             if delivered == 0 {
-                send_ack(outbound, message_id, principal, "sender_offline", None);
+                send_ack(
+                    outbound,
+                    operation_id,
+                    message_id,
+                    sender_identity_id,
+                    sender_device_id,
+                    principal.identity_id,
+                    principal.device_id,
+                    "sender_offline",
+                    None,
+                );
             }
         }
         ClientEvent::Read {
             message_id,
+            operation_id,
             sender_identity_id,
             sender_device_id,
         } => {
+            let operation_id = operation_id.unwrap_or(message_id);
             if !state.deliveries.contains(
                 sender_identity_id,
                 sender_device_id,
                 principal.identity_id,
                 principal.device_id,
-                message_id,
+                operation_id,
             ) {
                 send_error(
                     outbound,
@@ -2518,8 +2587,11 @@ fn handle_client_event(
             }
             let read = ServerEvent::Read {
                 message_id,
+                operation_id,
                 sender_identity_id,
                 sender_device_id,
+                recipient_identity_id: principal.identity_id,
+                recipient_device_id: principal.device_id,
             }
             .json();
             if state
@@ -2534,7 +2606,7 @@ fn handle_client_event(
                     sender_device_id,
                     principal.identity_id,
                     principal.device_id,
-                    message_id,
+                    operation_id,
                 );
                 tracing::info!(
                     event = "MESSAGE_RECEIVED_BY_RECIPIENT",
@@ -2841,16 +2913,23 @@ fn notify_pending(
 
 fn send_ack(
     outbound: &mpsc::Sender<String>,
+    operation_id: Uuid,
     message_id: Uuid,
-    principal: &Principal,
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    recipient_identity_id: Uuid,
+    recipient_device_id: Uuid,
     status: &'static str,
     accepted_at: Option<u64>,
 ) {
     let _ = outbound.try_send(
         ServerEvent::Acknowledgment {
             message_id,
-            recipient_identity_id: principal.identity_id,
-            recipient_device_id: principal.device_id,
+            operation_id,
+            sender_identity_id,
+            sender_device_id,
+            recipient_identity_id,
+            recipient_device_id,
             status,
             accepted_at,
         }
@@ -2861,9 +2940,12 @@ fn send_ack(
 fn pending_delivery_event(message: &PendingMessage) -> String {
     ServerEvent::Delivery {
         message_id: message.message_id,
+        operation_id: message.operation_id,
         conversation_id: message.conversation_id.clone(),
         sender_identity_id: message.sender_identity_id,
         sender_device_id: message.sender_device_id,
+        recipient_identity_id: message.recipient_identity_id,
+        recipient_device_id: message.recipient_device_id,
         encrypted_payload: message.encrypted_payload.clone(),
         client_created_at: message.client_created_at,
         sender_sequence: message.sender_sequence,
@@ -2930,6 +3012,7 @@ mod tests {
             identity_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: Some("session-1".to_owned()),
+            device_signing_public_key: Some("A".repeat(43)),
         };
         let value = serde_json::to_value(request).expect("serialize authorization request");
         assert_eq!(value["identity_id"], "00000000-0000-0000-0000-000000000001");

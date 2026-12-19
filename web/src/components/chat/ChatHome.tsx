@@ -8,6 +8,7 @@ import type { AuthenticatedUser } from "@/types/auth";
 import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
+import { directConversationId } from "@/lib/conversation/ConversationIdentity";
 
 type IconName =
   | "archive"
@@ -75,6 +76,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }>>([]);
   const [targetDeviceId, setTargetDeviceId] = useState("");
   const [identityId, setIdentityId] = useState("");
+  const [identityRef, setIdentityRef] = useState("");
+  const [conversationId, setConversationId] = useState("");
   const [messages, setMessages] = useState<Array<{
     id: string;
     text: string;
@@ -126,7 +129,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           fetch("/api/identities/current", { cache: "no-store" }),
           fetch("/api/identities/devices", { cache: "no-store" }),
         ]);
-        const identity = await identityResponse.json() as { identityId?: string };
+        const identity = await identityResponse.json() as {
+          identityId?: string;
+          identityRef?: string;
+        };
         const devices = await devicesResponse.json() as Array<{
           deviceId: string;
           name?: string;
@@ -135,6 +141,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         }>;
         if (identityResponse.ok && typeof identity.identityId === "string") {
           setIdentityId(identity.identityId);
+        }
+        if (identityResponse.ok && typeof identity.identityRef === "string") {
+          setIdentityRef(identity.identityRef);
         }
         if (devicesResponse.ok) {
           const android = devices
@@ -185,10 +194,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     messagesEndRef.current?.scrollIntoView({ block: "end" });
   }, [messages]);
 
-  const sendDraft = () => {
-    if (!identityId || !targetDeviceId || !draft.trim()) return;
+  useEffect(() => {
+    if (!identityRef || typeof window === "undefined") return;
+    void directConversationId(window.location.origin, identityRef, identityRef)
+      .then(setConversationId)
+      .catch(() => setConversationId(""));
+  }, [identityRef]);
+
+  const sendDraft = async () => {
+    if (!identityId || !targetDeviceId || !draft.trim() || !conversationId) return;
     const realtime = getWebRealtimeClient();
-    const conversationId = `web-device:${targetDeviceId}`;
     if (!realtime.sendText(identityId, targetDeviceId, conversationId, draft.trim())) return;
     const text = draft.trim();
     setMessages((current) => [...current, {

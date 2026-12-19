@@ -161,7 +161,8 @@ class RealtimeRecoveryWorker(
         val acknowledged = client.acknowledge(
             event.messageId,
             event.senderIdentityId,
-            event.senderDeviceId
+            event.senderDeviceId,
+            event.operationId
         )
         NotificationDiagnosticStore.record(
             applicationContext,

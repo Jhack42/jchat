@@ -92,6 +92,8 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(frame.recipient_identity_id).toBe("identity-2");
     expect(frame.recipient_device_id).toBe("device-android");
     expect(frame.conversation_id).toBe("conversation-1");
+    expect(frame.operation_id).toBe("00000000-0000-4000-8000-000000000001");
+    expect(frame.kind).toBe("MESSAGE_CREATED");
   });
 
   it("close cancela timers y desconecta la instancia activa", () => {

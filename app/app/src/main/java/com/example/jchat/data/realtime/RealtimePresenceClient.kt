@@ -42,6 +42,7 @@ sealed interface RealtimeInboundEvent {
 
     data class Delivery(
         val messageId: String,
+        val operationId: String,
         val conversationId: String?,
         val senderIdentityId: String,
         val senderDeviceId: String,
@@ -53,6 +54,9 @@ sealed interface RealtimeInboundEvent {
 
     data class Acknowledgment(
         val messageId: String,
+        val operationId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
         val recipientIdentityId: String,
         val recipientDeviceId: String,
         val status: String,
@@ -61,8 +65,11 @@ sealed interface RealtimeInboundEvent {
 
     data class Read(
         val messageId: String,
+        val operationId: String,
         val senderIdentityId: String,
-        val senderDeviceId: String
+        val senderDeviceId: String,
+        val recipientIdentityId: String = "",
+        val recipientDeviceId: String = ""
     ) : RealtimeInboundEvent
 
     data class MessageDeleted(
@@ -352,7 +359,8 @@ class RealtimePresenceClient {
         recipientDeviceId: String,
         encryptedPayload: String,
         clientCreatedAt: Long,
-        senderSequence: Long
+        senderSequence: Long,
+        operationId: String = messageId
     ): Boolean = sendFrame(
         messageId,
         conversationId,
@@ -360,7 +368,8 @@ class RealtimePresenceClient {
         recipientDeviceId,
         encryptedPayload,
         clientCreatedAt,
-        senderSequence
+        senderSequence,
+        operationId
     )
 
     fun sendFileTransferControl(event: JSONObject): Boolean =
@@ -376,10 +385,11 @@ class RealtimePresenceClient {
         recipientDeviceId: String,
         encryptedPayload: String,
         clientCreatedAt: Long,
-        senderSequence: Long
+        senderSequence: Long,
+        operationId: String = messageId,
     ): RealtimeSendResult {
         val acknowledgment = CompletableDeferred<RealtimeInboundEvent.Acknowledgment>()
-        val previous = pendingAcknowledgments.putIfAbsent(messageId, acknowledgment)
+        val previous = pendingAcknowledgments.putIfAbsent(operationId, acknowledgment)
         check(previous == null) { "Ya existe una confirmación pendiente para este mensaje." }
         if (!sendFrame(
                 messageId,
@@ -388,10 +398,11 @@ class RealtimePresenceClient {
                 recipientDeviceId,
                 encryptedPayload,
                 clientCreatedAt,
-                senderSequence
+                senderSequence,
+                operationId
             )
         ) {
-            pendingAcknowledgments.remove(messageId, acknowledgment)
+            pendingAcknowledgments.remove(operationId, acknowledgment)
             return RealtimeSendResult.NotConnected
         }
 
@@ -406,7 +417,7 @@ class RealtimePresenceClient {
             }
                 ?: RealtimeSendResult.Timeout
         } finally {
-            pendingAcknowledgments.remove(messageId, acknowledgment)
+            pendingAcknowledgments.remove(operationId, acknowledgment)
         }
 
     }
@@ -447,11 +458,14 @@ class RealtimePresenceClient {
         recipientDeviceId: String,
         encryptedPayload: String,
         clientCreatedAt: Long,
-        senderSequence: Long
+        senderSequence: Long,
+        operationId: String
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "send")
             .put("message_id", messageId)
+            .put("operation_id", operationId)
+            .put("kind", "MESSAGE_CREATED")
             .put("conversation_id", conversationId)
             .put("recipient_identity_id", recipientIdentityId)
             .put("recipient_device_id", recipientDeviceId)
@@ -464,11 +478,13 @@ class RealtimePresenceClient {
     fun acknowledge(
         messageId: String,
         senderIdentityId: String,
-        senderDeviceId: String
+        senderDeviceId: String,
+        operationId: String = messageId
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "acknowledgment")
             .put("message_id", messageId)
+            .put("operation_id", operationId)
             .put("sender_identity_id", senderIdentityId)
             .put("sender_device_id", senderDeviceId)
             .toString()
@@ -539,11 +555,13 @@ class RealtimePresenceClient {
     fun markRead(
         messageId: String,
         senderIdentityId: String,
-        senderDeviceId: String
+        senderDeviceId: String,
+        operationId: String = messageId
     ): Boolean = socket?.send(
         JSONObject()
             .put("type", "read")
             .put("message_id", messageId)
+            .put("operation_id", operationId)
             .put("sender_identity_id", senderIdentityId)
             .put("sender_device_id", senderDeviceId)
             .toString()
@@ -677,7 +695,7 @@ class RealtimePresenceClient {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val event = parseInboundEvent(text)
                 if (event is RealtimeInboundEvent.Acknowledgment) {
-                    pendingAcknowledgments.remove(event.messageId)?.complete(event)
+                    pendingAcknowledgments.remove(event.operationId)?.complete(event)
                 }
                 event?.let(onInboundEvent)
             }
@@ -740,6 +758,8 @@ class RealtimePresenceClient {
             )
             "delivery" -> RealtimeInboundEvent.Delivery(
                 event.getString("message_id"),
+                event.optString("operation_id").takeIf(String::isNotBlank)
+                    ?: event.getString("message_id"),
                 event.optString("conversation_id").takeIf(String::isNotBlank),
                 event.getString("sender_identity_id"),
                 event.getString("sender_device_id"),
@@ -750,6 +770,10 @@ class RealtimePresenceClient {
             )
             "acknowledgment" -> RealtimeInboundEvent.Acknowledgment(
                 event.getString("message_id"),
+                event.optString("operation_id").takeIf(String::isNotBlank)
+                    ?: event.getString("message_id"),
+                event.optString("sender_identity_id"),
+                event.optString("sender_device_id"),
                 event.getString("recipient_identity_id"),
                 event.getString("recipient_device_id"),
                 event.getString("status"),
@@ -757,8 +781,12 @@ class RealtimePresenceClient {
             )
             "read" -> RealtimeInboundEvent.Read(
                 event.getString("message_id"),
+                event.optString("operation_id").takeIf(String::isNotBlank)
+                    ?: event.getString("message_id"),
                 event.getString("sender_identity_id"),
-                event.getString("sender_device_id")
+                event.getString("sender_device_id"),
+                event.optString("recipient_identity_id"),
+                event.optString("recipient_device_id")
             )
             "message_deleted" -> RealtimeInboundEvent.MessageDeleted(
                 event.getString("message_id"),

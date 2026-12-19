@@ -10,6 +10,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug)]
 pub struct PendingMessage {
     pub message_id: Uuid,
+    pub operation_id: Uuid,
     pub conversation_id: Option<String>,
     pub sender_identity_id: Uuid,
     pub sender_device_id: Uuid,
@@ -38,6 +39,7 @@ pub trait MessageDeliveryStore: Send + Sync {
     fn confirm(
         &self,
         message_id: Uuid,
+        operation_id: Uuid,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
     ) -> bool;
@@ -73,6 +75,7 @@ impl MessageDeliveryStore for NoPersistenceStore {
     fn confirm(
         &self,
         _message_id: Uuid,
+        _operation_id: Uuid,
         _recipient_identity_id: Uuid,
         _recipient_device_id: Uuid,
     ) -> bool {
@@ -135,7 +138,9 @@ impl RamMessageStore {
     fn remove_entry(&self, recipient_key: (Uuid, Uuid), message_id: Uuid) -> Option<QueueEntry> {
         let mut queue = self.queues.get_mut(&recipient_key)?;
         let entry = queue.iter().find_map(|(order_key, entry)| {
-            (entry.message.message_id == message_id).then(|| order_key.clone())
+            (entry.message.message_id == message_id
+                || entry.message.operation_id == message_id)
+                .then(|| order_key.clone())
         })?;
         let removed = queue.remove(&entry)?;
         if queue.is_empty() {
@@ -202,10 +207,14 @@ impl MessageDeliveryStore for RamMessageStore {
     fn confirm(
         &self,
         message_id: Uuid,
+        operation_id: Uuid,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
     ) -> bool {
         self.remove_entry((recipient_identity_id, recipient_device_id), message_id)
+            .or_else(|| {
+                self.remove_entry((recipient_identity_id, recipient_device_id), operation_id)
+            })
             .is_some()
     }
 
@@ -292,6 +301,7 @@ mod tests {
     fn message(id: Uuid, payload: &str) -> super::PendingMessage {
         super::PendingMessage {
             message_id: id,
+            operation_id: id,
             conversation_id: Some("conversation".to_owned()),
             sender_identity_id: Uuid::from_u128(1),
             sender_device_id: Uuid::from_u128(2),
@@ -310,8 +320,8 @@ mod tests {
         let id = Uuid::new_v4();
         assert_eq!(store.accept(message(id, "one")), AcceptOutcome::Accepted);
         assert_eq!(store.accept(message(id, "one")), AcceptOutcome::Duplicate);
-        assert!(store.confirm(id, Uuid::from_u128(3), Uuid::from_u128(4)));
-        assert!(!store.confirm(id, Uuid::from_u128(3), Uuid::from_u128(4)));
+        assert!(store.confirm(id, id, Uuid::from_u128(3), Uuid::from_u128(4)));
+        assert!(!store.confirm(id, id, Uuid::from_u128(3), Uuid::from_u128(4)));
     }
 
     #[test]

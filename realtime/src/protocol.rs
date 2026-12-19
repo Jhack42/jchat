@@ -46,6 +46,10 @@ pub enum ClientEvent {
     Send {
         message_id: Uuid,
         #[serde(default)]
+        operation_id: Option<Uuid>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
         conversation_id: Option<String>,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
@@ -57,11 +61,15 @@ pub enum ClientEvent {
     },
     Acknowledgment {
         message_id: Uuid,
+        #[serde(default)]
+        operation_id: Option<Uuid>,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
     },
     Read {
         message_id: Uuid,
+        #[serde(default)]
+        operation_id: Option<Uuid>,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
     },
@@ -241,10 +249,13 @@ pub enum ServerEvent {
     },
     Delivery {
         message_id: Uuid,
+        operation_id: Uuid,
         #[serde(skip_serializing_if = "Option::is_none")]
         conversation_id: Option<String>,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
         encrypted_payload: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_created_at: Option<u64>,
@@ -254,6 +265,9 @@ pub enum ServerEvent {
     },
     Acknowledgment {
         message_id: Uuid,
+        operation_id: Uuid,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
         recipient_identity_id: Uuid,
         recipient_device_id: Uuid,
         status: &'static str,
@@ -261,8 +275,11 @@ pub enum ServerEvent {
     },
     Read {
         message_id: Uuid,
+        operation_id: Uuid,
         sender_identity_id: Uuid,
         sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
     },
     MessageDeleted {
         message_id: Uuid,
@@ -496,9 +513,12 @@ mod tests {
         let ciphertext = "mls-envelope-base64url-example";
         let payload = ServerEvent::Delivery {
             message_id: Uuid::from_u128(1),
+            operation_id: Uuid::from_u128(1),
             conversation_id: Some("conversation-1".to_owned()),
             sender_identity_id: Uuid::from_u128(2),
             sender_device_id: Uuid::from_u128(3),
+            recipient_identity_id: Uuid::from_u128(4),
+            recipient_device_id: Uuid::from_u128(5),
             encrypted_payload: ciphertext.to_owned(),
             client_created_at: Some(1_700_000_000_000),
             sender_sequence: Some(7),
@@ -520,8 +540,11 @@ mod tests {
         let sender_device_id = Uuid::from_u128(3);
         let payload = ServerEvent::Read {
             message_id,
+            operation_id: message_id,
             sender_identity_id,
             sender_device_id,
+            recipient_identity_id: Uuid::from_u128(4),
+            recipient_device_id: Uuid::from_u128(5),
         }
         .json();
         let decoded: Value = serde_json::from_str(&payload).unwrap();
