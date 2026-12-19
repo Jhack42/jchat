@@ -3,7 +3,7 @@ import { getSetupStatus } from "../lib/auth/setupStatus";
 import { requireSession } from "../lib/auth/requireSession";
 import { redirect } from "next/navigation";
 
-export const dynamic = "force-dynamic";
+export const instant = false;
 
 export default async function HomePage() {
   const setupResult = await getSetupStatus();
