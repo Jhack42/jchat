@@ -111,8 +111,8 @@ pnpm install
 pnpm dev
 ```
 
-Next.js escucha por separado en `http://localhost:3016/web`; NGINX expone la web
-mediante `http://localhost:8080/web/`.
+Next.js escucha por separado en `http://localhost:3016/`; NGINX expone la web
+mediante `http://localhost:8080/`.
 NGINX en `http://localhost:8080/nginx/` muestra el panel de diagnóstico y recibe las
 llamadas backend desde Next.js en `/bak/api/...`; elimina `/bak` y conserva las
 rutas actuales de Quarkus. También mantiene `/api/...` para los clientes
