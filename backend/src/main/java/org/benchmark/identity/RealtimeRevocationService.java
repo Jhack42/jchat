@@ -69,31 +69,24 @@ public class RealtimeRevocationService {
                         deviceId,
                         uri,
                         response.statusCode());
-            } else {
-                LOG.infof(
-                        "Realtime revocation sent: identityId=%s deviceId=%s endpoint=%s httpStatus=%d response=%s",
-                        identityId,
-                        deviceId,
-                        uri,
-                        response.statusCode(),
-                        response.body());
-                if (response.statusCode() >= 300) {
-                    return new RevocationResult(true, 0, response.statusCode(), response.body());
-                }
-                try {
-                    java.util.regex.Matcher matcher = java.util.regex.Pattern
-                            .compile("\\\"disconnected\\\"\\s*:\\s*(\\d+)")
-                            .matcher(response.body());
-                    int disconnected = matcher.find() ? Integer.parseInt(matcher.group(1)) : 0;
-                    return new RevocationResult(
-                            true,
-                            disconnected,
-                            response.statusCode(),
-                            response.body());
-                } catch (Exception parseError) {
-                    return new RevocationResult(true, 0, response.statusCode(), response.body());
-                }
+                return new RevocationResult(true, 0, response.statusCode(), response.body());
             }
+            LOG.infof(
+                    "Realtime revocation sent: identityId=%s deviceId=%s endpoint=%s httpStatus=%d response=%s",
+                    identityId,
+                    deviceId,
+                    uri,
+                    response.statusCode(),
+                    response.body());
+            java.util.regex.Matcher matcher = java.util.regex.Pattern
+                    .compile("\\\"disconnected\\\"\\s*:\\s*(\\d+)")
+                    .matcher(response.body());
+            int disconnected = matcher.find() ? Integer.parseInt(matcher.group(1)) : 0;
+            return new RevocationResult(
+                    true,
+                    disconnected,
+                    response.statusCode(),
+                    response.body());
         } catch (Exception exception) {
             LOG.warnf(
                     exception,
@@ -103,6 +96,5 @@ public class RealtimeRevocationService {
                     uri);
             return new RevocationResult(false, 0, 0, exception.getClass().getSimpleName() + ": " + exception.getMessage());
         }
-        return RevocationResult.skipped();
     }
 }

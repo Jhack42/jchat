@@ -61,6 +61,43 @@ struct Backup {
     backup: PathBuf,
 }
 
+pub fn recover_public_key(paths: &KeyPaths) -> Result<PathBuf, io::Error> {
+    use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
+
+    let private_path = paths.private_key.as_ref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "la clave privada no está configurada")
+    })?;
+    if paths.public_key.exists() {
+        return Ok(paths.public_key.clone());
+    }
+
+    let private_pem = fs::read_to_string(private_path).map_err(|source| io::Error::new(
+        source.kind(),
+        format!("no se pudo leer la clave privada {}: {source}", private_path.display()),
+    ))?;
+    let private_key = RsaPrivateKey::from_pkcs8_pem(&private_pem).map_err(|error| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("clave privada inválida: {error}"))
+    })?;
+    if private_key.n().bits() < MINIMUM_RSA_BITS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("la clave privada tiene menos de {MINIMUM_RSA_BITS} bits"),
+        ));
+    }
+
+    let public_pem = private_key
+        .to_public_key()
+        .to_public_key_pem(LineEnding::LF)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if let Some(parent) = paths.public_key.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_public_file(&paths.public_key, public_pem.as_bytes()).map_err(|error| {
+        io::Error::new(io::ErrorKind::Other, error.to_string())
+    })?;
+    Ok(paths.public_key.clone())
+}
+
 pub fn generate(paths: &KeyPaths, rotate: bool) -> Result<GeneratedKeyPaths, KeyGenerationError> {
     let private_key_path = paths
         .private_key

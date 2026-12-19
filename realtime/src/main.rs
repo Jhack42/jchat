@@ -25,6 +25,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             generate_keys(&KeyPaths::from_env(), rotate)?;
             Ok(())
         }
+        Command::RecoverPublicKey => {
+            let paths = KeyPaths::from_env();
+            let public_key = jchat_realtime::keys::recover_public_key(&paths)?;
+            println!("Clave pública Realtime disponible en {}", public_key.display());
+            Ok(())
+        }
         Command::Help => {
             print_usage();
             Ok(())
@@ -35,6 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 enum Command {
     Run,
     GenerateKeys { rotate: bool },
+    RecoverPublicKey,
     Help,
 }
 
@@ -45,6 +52,7 @@ fn command() -> Result<Command, io::Error> {
         [] | ["run"] => Ok(Command::Run),
         ["keys", "generate"] => Ok(Command::GenerateKeys { rotate: false }),
         ["keys", "generate", "--rotate"] => Ok(Command::GenerateKeys { rotate: true }),
+        ["keys", "recover-public"] => Ok(Command::RecoverPublicKey),
         ["--help"] | ["-h"] => Ok(Command::Help),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -213,4 +221,5 @@ fn print_usage() {
     println!("  cargo run -- run");
     println!("  cargo run -- keys generate");
     println!("  cargo run -- keys generate --rotate");
+    println!("  cargo run -- keys recover-public");
 }

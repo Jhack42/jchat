@@ -499,20 +499,6 @@ fun LinkedDevicesScreen(
                                                         closingStatus = "Sesión cerrada correctamente"
                                                         closingDevice = null
                                                         closingDiagnostic = null
-                                                    } else if (!gatewayReached) {
-                                                        closingStatus = null
-                                                        closingDiagnostic = buildString {
-                                                            append("DELETE ")
-                                                            append("/api/mobile/auth/linked-devices/")
-                                                            append(device.sessionId)
-                                                            append('\n')
-                                                            append("Realtime gateway no alcanzable")
-                                                            append('\n')
-                                                            append("HTTP ")
-                                                            append(realtimeStatus)
-                                                            append('\n')
-                                                            append(unlinkResponse.optString("realtimeResponse"))
-                                                        }
                                                     } else {
                                                         feedback = "Sesión cerrada correctamente"
                                                         closingStatus = "Sesión cerrada correctamente"

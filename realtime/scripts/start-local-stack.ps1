@@ -8,9 +8,6 @@ $publicKeyPath = Join-Path $keyDirectory 'realtime-public.pem'
 $privateKeyPath = Join-Path $keyDirectory 'realtime-private.pem'
 $gradleWrapper = Join-Path $backendDirectory 'gradlew.bat'
 
-if (-not (Test-Path -LiteralPath $publicKeyPath -PathType Leaf)) {
-    throw "Falta la clave publica Rust en '$publicKeyPath'. Ejecuta primero 'cargo run -- keys generate' desde realtime."
-}
 if (-not (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) {
     throw "Falta la clave privada de Quarkus en '$privateKeyPath'. Ejecuta primero 'cargo run -- keys generate' desde realtime."
 }
@@ -19,6 +16,21 @@ if (-not (Test-Path -LiteralPath $gradleWrapper -PathType Leaf)) {
 }
 
 $cargo = Get-Command cargo -ErrorAction Stop
+$env:REALTIME_JWT_PUBLIC_KEY_PATH = $publicKeyPath
+$env:REALTIME_JWT_PRIVATE_KEY_PATH = $privateKeyPath
+if ((-not (Test-Path -LiteralPath $publicKeyPath -PathType Leaf)) `
+        -and (Test-Path -LiteralPath $privateKeyPath -PathType Leaf)) {
+    Push-Location $realtimeDirectory
+    try {
+        & $cargo.Source run --release -- keys recover-public
+        if ($LASTEXITCODE -ne 0) {
+            throw "No se pudo recuperar la clave publica Realtime desde la clave privada."
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
 foreach ($port in @(9016, 9020)) {
     $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
     if ($listeners.Count -gt 0) {
