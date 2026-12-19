@@ -4,21 +4,52 @@ import Link from "next/link";
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
-import {
-  Archive,
-  LockKeyhole,
-  MessageCircle,
-  MoreHorizontal,
-  Plus,
-  Search,
-  Send,
-  ShieldCheck,
-  Users,
-} from "lucide-react";
 import type { AuthenticatedUser } from "../../types/auth";
 import { LogoutButton } from "../layout/LogoutButton";
 import { ThemeToggle } from "../theme/ThemeToggle";
 import { getWebRealtimeClient } from "../../lib/realtime/WebRealtimeClient";
+
+type IconName =
+  | "archive"
+  | "lock"
+  | "message"
+  | "more"
+  | "plus"
+  | "search"
+  | "send"
+  | "shield"
+  | "users";
+
+function Icon({
+  name,
+  className,
+}: Readonly<{ name: IconName; className?: string }>) {
+  const paths: Record<IconName, React.ReactNode> = {
+    archive: <><rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11h16V8M8 12h8" /></>,
+    lock: <><rect width="16" height="11" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
+    message: <><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z" /></>,
+    more: <><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>,
+    plus: <path d="M12 5v14M5 12h14" />,
+    search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></>,
+    send: <><path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" /></>,
+    shield: <><path d="M20 13c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V5l8-3 8 3Z" /><path d="m9 12 2 2 4-4" /></>,
+    users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  };
+  return (
+    <svg
+      aria-hidden="true"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2"
+      viewBox="0 0 24 24"
+    >
+      {paths[name]}
+    </svg>
+  );
+}
 
 function getDisplayName(user: AuthenticatedUser) {
   return (
@@ -198,7 +229,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             href="/"
             title="Chats"
           >
-            <MessageCircle aria-hidden="true" className="size-5" />
+            <Icon name="message" className="size-5" />
           </Link>
           <Link
             aria-label="Contactos"
@@ -206,7 +237,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             href="/dashboard/contacts"
             title="Contactos"
           >
-            <Users aria-hidden="true" className="size-5" />
+            <Icon name="users" className="size-5" />
           </Link>
           <Link
             aria-label="Archivos"
@@ -214,7 +245,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             href="/dashboard/files"
             title="Archivos"
           >
-            <Archive aria-hidden="true" className="size-5" />
+            <Icon name="archive" className="size-5" />
           </Link>
         </nav>
 
@@ -226,7 +257,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               href="/admin"
               title="Administración"
             >
-              <ShieldCheck aria-hidden="true" className="size-5" />
+              <Icon name="shield" className="size-5" />
             </Link>
           )}
           <div
@@ -265,7 +296,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   className="inline-flex h-9 items-center gap-1.5 rounded-full bg-slate-100 px-3 text-xs font-medium text-slate-700 transition hover:bg-slate-200 hover:text-slate-950 dark:bg-[#202c33] dark:text-[#d1d7db] dark:hover:bg-[#2a3942] dark:hover:text-white"
                   href="/admin"
                 >
-                  <ShieldCheck aria-hidden="true" className="size-4 text-emerald-600 dark:text-[#00a884]" />
+                  <Icon name="shield" className="size-4 text-emerald-600 dark:text-[#00a884]" />
                   <span className="hidden md:inline">Admin</span>
                 </Link>
               )}
@@ -276,20 +307,20 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 href="/dashboard/contacts"
                 title="Iniciar un chat"
               >
-                <Plus aria-hidden="true" className="size-5" />
+                <Icon name="plus" className="size-5" />
               </Link>
               <span
                 aria-hidden="true"
                 className="flex size-9 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1]"
               >
-                <MoreHorizontal aria-hidden="true" className="size-5" />
+                <Icon name="more" className="size-5" />
               </span>
             </div>
           </header>
 
           <div className="px-3 pb-3">
             <label className="flex h-[38px] items-center gap-3 rounded-lg bg-slate-100 px-3.5 text-slate-500 dark:bg-[#202c33] dark:text-[#8696a0]">
-              <Search aria-hidden="true" className="size-4 shrink-0" />
+              <Icon name="search" className="size-4 shrink-0" />
               <input
                 aria-label="Buscar conversación"
                 className="w-full bg-transparent text-[13px] text-slate-800 outline-none placeholder:text-slate-500 disabled:cursor-not-allowed dark:text-[#e9edef] dark:placeholder:text-[#8696a0]"
@@ -314,7 +345,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
           <div className="flex min-h-0 flex-1 flex-col items-center justify-center border-t border-slate-200 px-7 text-center dark:border-[#26343b]">
             <div className="mb-4 flex size-14 items-center justify-center rounded-full bg-emerald-50 text-emerald-700 dark:bg-[#202c33] dark:text-[#00a884]">
-              <MessageCircle aria-hidden="true" className="size-6" strokeWidth={1.7} />
+              <Icon name="message" className="size-6" />
             </div>
             <h1 className="text-sm font-medium text-slate-900 dark:text-[#e9edef]">
               Tus chats aparecerán aquí
@@ -326,13 +357,13 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               className="mt-4 inline-flex h-9 items-center gap-2 rounded-full bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-700 dark:bg-[#00a884] dark:text-[#062e25] dark:hover:bg-[#06cf9c]"
               href="/dashboard/contacts"
             >
-              <Users aria-hidden="true" className="size-4" />
+              <Icon name="users" className="size-4" />
               Ver contactos
             </Link>
           </div>
 
           <div className="hidden items-center justify-center gap-2 border-t border-slate-200 px-3 py-3 text-[11px] text-slate-500 dark:border-[#26343b] dark:text-[#8696a0] lg:flex">
-            <LockKeyhole aria-hidden="true" className="size-3.5" />
+            <Icon name="lock" className="size-3.5" />
             Tus mensajes personales son privados
           </div>
 
@@ -341,20 +372,20 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             className="flex shrink-0 items-center justify-around border-t border-slate-200 bg-slate-50 px-2 py-2 dark:border-[#26343b] dark:bg-[#202c33] sm:hidden"
           >
             <Link className="flex flex-col items-center gap-1 px-4 py-1 text-emerald-700 dark:text-[#00a884]" href="/">
-              <MessageCircle aria-hidden="true" className="size-5" />
+              <Icon name="message" className="size-5" />
               <span className="text-[10px] font-medium">Chats</span>
             </Link>
             <Link className="flex flex-col items-center gap-1 px-4 py-1 text-slate-500 dark:text-[#aebac1]" href="/dashboard/contacts">
-              <Users aria-hidden="true" className="size-5" />
+              <Icon name="users" className="size-5" />
               <span className="text-[10px] font-medium">Contactos</span>
             </Link>
             <Link className="flex flex-col items-center gap-1 px-4 py-1 text-slate-500 dark:text-[#aebac1]" href="/dashboard/files">
-              <Archive aria-hidden="true" className="size-5" />
+              <Icon name="archive" className="size-5" />
               <span className="text-[10px] font-medium">Archivos</span>
             </Link>
             {isAdmin && (
               <Link className="flex flex-col items-center gap-1 px-4 py-1 text-slate-500 dark:text-[#aebac1]" href="/admin">
-                <ShieldCheck aria-hidden="true" className="size-5" />
+                <Icon name="shield" className="size-5" />
                 <span className="text-[10px] font-medium">Admin</span>
               </Link>
             )}
@@ -450,7 +481,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 disabled={!identityId || !targetDeviceId || !draft.trim()}
                 type="submit"
               >
-                <Send aria-hidden="true" className="size-5" />
+                <Icon name="send" className="size-5" />
               </button>
             </form>
           </div>
