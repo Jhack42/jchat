@@ -14,6 +14,11 @@ Esta configuracion independiente vive en `nginx/` y enruta:
   llegan a Quarkus sin el prefijo `/bak`.
 - `/api/{ruta}` a Quarkus sin cambiar la ruta, para mantener compatibilidad
   con clientes existentes. La web nueva usa `/bak/api/...`.
+- Las rutas implementadas por Next.js bajo `/api/status` y los prefijos
+  `/api/auth/`, `/api/admin/`, `/api/federation/`, `/api/identities/` y
+  `/api/public/` se enrutan a Next.js en `127.0.0.1:3016`. Esos Route Handlers
+  consumen Quarkus internamente mediante `/bak/api/...`; no deben reenviarse
+  directamente a Quarkus desde el navegador.
 - `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
   `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
 - Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
