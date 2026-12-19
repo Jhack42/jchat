@@ -41,8 +41,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,6 +52,7 @@ import com.example.jchat.R
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.ui.ScreenTitle
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.GoogleMobileSignIn
 import com.example.jchat.data.auth.LinkedDevice
 import com.example.jchat.data.auth.MobileAccountSession
@@ -270,6 +273,7 @@ fun LinkedDevicesScreen(
     onBack: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var devices by remember { mutableStateOf<List<LinkedDevice>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
@@ -277,6 +281,9 @@ fun LinkedDevicesScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var approval by remember { mutableStateOf<ApprovalPrompt?>(null) }
+    var closingDevice by remember { mutableStateOf<LinkedDevice?>(null) }
+    var closingDiagnostic by remember { mutableStateOf<String?>(null) }
+    var closingStatus by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableStateOf(0) }
 
     LaunchedEffect(token, refresh) {
@@ -465,13 +472,98 @@ fun LinkedDevicesScreen(
                             }
                         }
                         if (!device.current) {
-                            TextButton(onClick = {
+                            TextButton(
+                                enabled = closingDevice == null,
+                                onClick = {
+                                closingDevice = device
+                                closingDiagnostic = null
+                                closingStatus = "Enviando solicitud de cierre…"
                                 scope.launch {
                                     try {
-                                        feedback = JChatApi.unlinkDevice(serverUrl, token, device.sessionId)
-                                        refresh += 1
+                                        val unlinkResponse = JChatApi.unlinkDevice(serverUrl, token, device.sessionId)
+                                        feedback = unlinkResponse.optString("message")
+                                        val gatewayReached = unlinkResponse.optBoolean("realtimeGatewayReached", false)
+                                        val disconnected = unlinkResponse.optInt("realtimeDisconnected", 0)
+                                        val realtimeStatus = unlinkResponse.optInt("realtimeHttpStatus", 0)
+                                        closingStatus = "Esperando confirmación del servidor…"
+                                        var confirmed = false
+                                        repeat(20) { attempt ->
+                                            if (attempt > 0) delay(500)
+                                            try {
+                                                val refreshed = JChatApi.linkedDevices(serverUrl, token)
+                                                if (refreshed.none { it.sessionId == device.sessionId }) {
+                                                    devices = refreshed
+                                                    confirmed = true
+                                                    if (gatewayReached && disconnected >= 1) {
+                                                        feedback = "Sesión cerrada y frontend desconectado"
+                                                        closingStatus = "Sesión cerrada correctamente"
+                                                        closingDevice = null
+                                                        closingDiagnostic = null
+                                                    } else if (!gatewayReached) {
+                                                        closingStatus = null
+                                                        closingDiagnostic = buildString {
+                                                            append("DELETE ")
+                                                            append("/api/mobile/auth/linked-devices/")
+                                                            append(device.sessionId)
+                                                            append('\n')
+                                                            append("Realtime gateway no alcanzable")
+                                                            append('\n')
+                                                            append("HTTP ")
+                                                            append(realtimeStatus)
+                                                            append('\n')
+                                                            append(unlinkResponse.optString("realtimeResponse"))
+                                                        }
+                                                    } else {
+                                                        feedback = "Sesión cerrada correctamente"
+                                                        closingStatus = "Sesión cerrada correctamente"
+                                                        closingDevice = null
+                                                        closingDiagnostic = null
+                                                    }
+                                                    return@repeat
+                                                }
+                                            } catch (pollError: Exception) {
+                                                closingDiagnostic = buildString {
+                                                    append("GET /api/mobile/auth/linked-devices\n")
+                                                    append(pollError.javaClass.simpleName)
+                                                    append(": ")
+                                                    append(pollError.message ?: "Error desconocido")
+                                                }
+                                            }
+                                        }
+                                        if (!confirmed) {
+                                            closingStatus = null
+                                            closingDiagnostic = buildString {
+                                                append("DELETE /api/mobile/auth/linked-devices/")
+                                                append(device.sessionId)
+                                                append('\n')
+                                                append("La sesión no dejó de aparecer después de 10 segundos.")
+                                            }
+                                        }
                                     } catch (unlinkError: Exception) {
-                                        error = unlinkError.message ?: "No se pudo desvincular el dispositivo."
+                                        closingStatus = null
+                                        closingDiagnostic = if (unlinkError is JChatApiException) {
+                                            buildString {
+                                                append(unlinkError.method)
+                                                append(' ')
+                                                append(unlinkError.path)
+                                                append('\n')
+                                                append("HTTP ")
+                                                append(unlinkError.statusCode)
+                                                append('\n')
+                                                append(unlinkError.message ?: "Error desconocido")
+                                                if (unlinkError.responseBody.isNotBlank()) {
+                                                    append('\n')
+                                                    append("Respuesta: ")
+                                                    append(unlinkError.responseBody)
+                                                }
+                                            }
+                                        } else {
+                                            buildString {
+                                                append(unlinkError.javaClass.simpleName)
+                                                append(": ")
+                                                append(unlinkError.message ?: "No se pudo desvincular el dispositivo.")
+                                            }
+                                        }
                                     }
                                 }
                             }) { Text("Cerrar") }
@@ -481,6 +573,58 @@ fun LinkedDevicesScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (closingDevice != null) {
+        AlertDialog(
+            onDismissRequest = {
+                if (closingDiagnostic != null) {
+                    closingDevice = null
+                    closingDiagnostic = null
+                    closingStatus = null
+                }
+            },
+            title = {
+                Text(
+                    if (closingDiagnostic != null) "No se pudo confirmar el cierre"
+                    else "Cerrando sesión"
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (closingDiagnostic != null) {
+                        Text(closingDiagnostic ?: "Error desconocido.")
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text(
+                                closingStatus ?: "Esperando confirmación…",
+                                Modifier.padding(start = 10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (closingDiagnostic != null) {
+                    TextButton(onClick = {
+                        clipboardManager.setText(AnnotatedString(closingDiagnostic ?: ""))
+                        feedback = "Diagnóstico copiado"
+                    }) {
+                        Text("Copiar diagnóstico")
+                    }
+                }
+            },
+            dismissButton = {
+                if (closingDiagnostic != null) {
+                    TextButton(onClick = {
+                        closingDevice = null
+                        closingDiagnostic = null
+                        closingStatus = null
+                    }) { Text("Cerrar") }
+                }
+            }
+        )
     }
 
     approval?.let { prompt ->

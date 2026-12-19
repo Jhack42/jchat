@@ -109,6 +109,8 @@ public class MobileAuthController {
                     sessionId,
                     LockModeType.PESSIMISTIC_WRITE);
             auth.revokeLinkedDevice(token, UUID.fromString(sessionId).toString());
+            RealtimeRevocationService.RevocationResult revocation =
+                    RealtimeRevocationService.RevocationResult.skipped();
             if (session != null && session.deviceId != null) {
                 IdentityDevice device = entityManager.find(
                         IdentityDevice.class,
@@ -123,10 +125,16 @@ public class MobileAuthController {
                     device.status = "REVOKED";
                     device.revokedAt = Instant.now();
                     entityManager.merge(device);
-                    realtimeRevocationService.disconnect(device.identityId, device.id);
+                    revocation = realtimeRevocationService.disconnect(device.identityId, device.id);
                 }
             }
-            return Response.ok(Map.of("success", true, "message", "Dispositivo desvinculado")).build();
+            return Response.ok(Map.of(
+                    "success", true,
+                    "message", "Dispositivo desvinculado",
+                    "realtimeGatewayReached", revocation.gatewayReached(),
+                    "realtimeDisconnected", revocation.disconnected(),
+                    "realtimeHttpStatus", revocation.httpStatus(),
+                    "realtimeResponse", revocation.response())).build();
         } catch (IllegalArgumentException e) {
             return support.error(400, "Identificador de sesión inválido");
         } catch (AuthService.AuthException e) {

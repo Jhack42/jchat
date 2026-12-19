@@ -22,7 +22,13 @@ public class RealtimeRevocationService {
     @ConfigProperty(name = "realtime.admin.token")
     Optional<String> realtimeAdminToken = Optional.empty();
 
-    public void disconnect(UUID identityId, UUID deviceId) {
+    public record RevocationResult(boolean gatewayReached, int disconnected, int httpStatus, String response) {
+        public static RevocationResult skipped() {
+            return new RevocationResult(false, 0, 0, "gateway not configured");
+        }
+    }
+
+    public RevocationResult disconnect(UUID identityId, UUID deviceId) {
         if (identityId == null || deviceId == null
                 || realtimeAdminToken == null || realtimeAdminToken.isEmpty()) {
             LOG.warnf(
@@ -30,12 +36,12 @@ public class RealtimeRevocationService {
                     identityId,
                     deviceId,
                     realtimeAdminToken != null && !realtimeAdminToken.isEmpty());
-            return;
+            return RevocationResult.skipped();
         }
         String token = realtimeAdminToken.get();
         if (token.length() < 32) {
             LOG.warn("Realtime revocation skipped: admin token is too short");
-            return;
+            return RevocationResult.skipped();
         }
         URI uri;
         try {
@@ -43,7 +49,7 @@ public class RealtimeRevocationService {
                     "/admin/v1/devices/" + identityId + "/" + deviceId + "/disconnect");
         } catch (RuntimeException exception) {
             LOG.warnf("Realtime revocation URL is invalid: baseUrl=%s", realtimeBaseUrl);
-            return;
+            return RevocationResult.skipped();
         }
         try {
             HttpResponse<String> response = HttpClient.newBuilder()
@@ -71,6 +77,22 @@ public class RealtimeRevocationService {
                         uri,
                         response.statusCode(),
                         response.body());
+                if (response.statusCode() >= 300) {
+                    return new RevocationResult(true, 0, response.statusCode(), response.body());
+                }
+                try {
+                    java.util.regex.Matcher matcher = java.util.regex.Pattern
+                            .compile("\\\"disconnected\\\"\\s*:\\s*(\\d+)")
+                            .matcher(response.body());
+                    int disconnected = matcher.find() ? Integer.parseInt(matcher.group(1)) : 0;
+                    return new RevocationResult(
+                            true,
+                            disconnected,
+                            response.statusCode(),
+                            response.body());
+                } catch (Exception parseError) {
+                    return new RevocationResult(true, 0, response.statusCode(), response.body());
+                }
             }
         } catch (Exception exception) {
             LOG.warnf(
@@ -79,6 +101,8 @@ public class RealtimeRevocationService {
                     identityId,
                     deviceId,
                     uri);
+            return new RevocationResult(false, 0, 0, exception.getClass().getSimpleName() + ": " + exception.getMessage());
         }
+        return RevocationResult.skipped();
     }
 }

@@ -733,13 +733,13 @@ object JChatApi {
             revokedAt = response.optString("revokedAt").takeIf(String::isNotBlank)
         )
 
-    suspend fun unlinkDevice(serverUrl: String, token: String, sessionId: String): String {
+    suspend fun unlinkDevice(serverUrl: String, token: String, sessionId: String): JSONObject {
         return request(
             serverUrl = serverUrl,
             path = "/api/mobile/auth/linked-devices/${URLEncoder.encode(sessionId, "UTF-8")}",
             method = "DELETE",
             token = token
-        ).optString("message")
+        )
     }
 
     suspend fun qrDetails(
