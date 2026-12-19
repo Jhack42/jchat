@@ -782,7 +782,11 @@ private fun AuthenticatedJChatApp(
                 )
             }
             composable("linked-devices") {
-                LinkedDevicesScreen(serverUrl, token)
+                LinkedDevicesScreen(
+                    serverUrl = serverUrl,
+                    token = token,
+                    onBack = { navController.popBackStack() }
+                )
             }
             composable("development-mode") {
                 DevelopmentModeScreen(

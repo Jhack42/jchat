@@ -1,7 +1,10 @@
 package com.example.jchat.features.auth
 
 import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,8 +12,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,11 +37,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.jchat.R
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.ui.ScreenTitle
 import com.example.jchat.data.auth.JChatApi
@@ -45,6 +56,7 @@ import com.example.jchat.data.auth.MobileAccountSession
 import com.example.jchat.data.auth.QrDeviceDetails
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 @Composable
 fun MobileAccountScreen(
@@ -252,7 +264,11 @@ private data class ScannedQr(val challengeId: String, val secret: String)
 private data class ApprovalPrompt(val qr: ScannedQr, val details: QrDeviceDetails)
 
 @Composable
-fun LinkedDevicesScreen(serverUrl: String, token: String) {
+fun LinkedDevicesScreen(
+    serverUrl: String,
+    token: String,
+    onBack: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var devices by remember { mutableStateOf<List<LinkedDevice>>(emptyList()) }
@@ -307,12 +323,57 @@ fun LinkedDevicesScreen(serverUrl: String, token: String) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Dispositivos vinculados", "Administra dónde está abierta tu cuenta")
+        Row(
+            Modifier.fillMaxWidth().padding(start = 8.dp, end = 20.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(48.dp).clip(CircleShape).clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                MaterialSymbol("arrow_back", size = 28.sp)
+            }
+            Text(
+                "Dispositivos vinculados",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+        }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
+            Image(
+                painter = painterResource(R.drawable.dispositivos_conectados),
+                contentDescription = "Dispositivos vinculados",
+                modifier = Modifier.fillMaxWidth().height(190.dp),
+                contentScale = ContentScale.Fit
+            )
+            Text(
+                "Puedes vincular otros dispositivos a esta cuenta.",
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    "Más ",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
+                Text(
+                    "información",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Spacer(Modifier.height(2.dp))
             Button(
                 onClick = {
                     error = null
@@ -323,61 +384,98 @@ fun LinkedDevicesScreen(serverUrl: String, token: String) {
                             error = scanError.message ?: "No se pudo abrir el lector QR."
                         }
                 },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !scanning
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                enabled = !scanning,
+                shape = RoundedCornerShape(28.dp),
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF00C853),
+                    contentColor = Color(0xFF101820)
+                )
             ) {
                 if (scanning) {
-                    CircularProgressIndicator()
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = Color(0xFF101820)
+                    )
                     Spacer(Modifier.width(10.dp))
                 }
                 Text(if (scanning) "Comprobando código…" else "Vincular dispositivo")
             }
-            Text(
-                "Escanea únicamente códigos que estés viendo en la página de inicio de sesión de JChat.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             feedback?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-            Text("Sesiones activas", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Estado del dispositivo",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                "Toca un dispositivo para cambiar su nombre o cerrar sesión.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             if (loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
             } else if (devices.isEmpty()) {
                 Text("No hay sesiones activas.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 devices.forEach { device ->
-                    Column(
+                    Row(
                         Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(52.dp).clip(CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            MaterialSymbol(
+                                when {
+                                    device.deviceType.uppercase() == "MOBILE" -> "smartphone"
+                                    device.deviceName.contains("Windows", ignoreCase = true) -> "laptop_windows"
+                                    else -> "public"
+                                },
+                                size = 30.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column(
+                            Modifier.weight(1f).padding(start = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
                                 device.deviceName,
-                                Modifier.weight(1f),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold
                             )
                             if (device.current) {
-                                Text("Este dispositivo", color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall)
-                            } else {
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        try {
-                                            feedback = JChatApi.unlinkDevice(serverUrl, token, device.sessionId)
-                                            refresh += 1
-                                        } catch (unlinkError: Exception) {
-                                            error = unlinkError.message ?: "No se pudo desvincular el dispositivo."
-                                        }
-                                    }
-                                }) { Text("Desvincular") }
+                                Text(
+                                    "Este dispositivo · ${device.createdAt}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (!device.current) {
+                                Text(
+                                    "Última actividad ${device.createdAt}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
-                        Text(
-                            "${device.deviceType} · ${device.createdAt}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (!device.current) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        feedback = JChatApi.unlinkDevice(serverUrl, token, device.sessionId)
+                                        refresh += 1
+                                    } catch (unlinkError: Exception) {
+                                        error = unlinkError.message ?: "No se pudo desvincular el dispositivo."
+                                    }
+                                }
+                            }) { Text("Cerrar") }
+                        }
                     }
                 }
             }
@@ -400,6 +498,8 @@ fun LinkedDevicesScreen(serverUrl: String, token: String) {
                     approval = null
                     scanning = true
                     scope.launch {
+                        val previousSessionIds = devices.map { it.sessionId }.toSet()
+                        var approvalSucceeded = false
                         try {
                             feedback = JChatApi.approveQr(
                                 serverUrl,
@@ -407,11 +507,35 @@ fun LinkedDevicesScreen(serverUrl: String, token: String) {
                                 prompt.qr.challengeId,
                                 prompt.qr.secret
                             )
-                            refresh += 1
+                            approvalSucceeded = true
                         } catch (approvalError: Exception) {
                             error = approvalError.message ?: "No se pudo aprobar el acceso."
                         } finally {
                             scanning = false
+                        }
+
+                        if (!approvalSucceeded) return@launch
+                        scanning = true
+                        var linkedDeviceAdded = false
+                        repeat(30) { attempt ->
+                            if (attempt > 0) delay(500)
+                            try {
+                                val refreshedDevices = JChatApi.linkedDevices(serverUrl, token)
+                                linkedDeviceAdded = refreshedDevices.any {
+                                    it.sessionId !in previousSessionIds
+                                }
+                                if (linkedDeviceAdded) {
+                                    devices = refreshedDevices
+                                    feedback = "Dispositivo vinculado correctamente"
+                                    return@repeat
+                                }
+                            } catch (_: Exception) {
+                                // La sesión puede tardar unos momentos en aparecer.
+                            }
+                        }
+                        scanning = false
+                        if (!linkedDeviceAdded) {
+                            refresh += 1
                         }
                     }
                 }) { Text("Vincular dispositivo") }

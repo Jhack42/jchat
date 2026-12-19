@@ -4,6 +4,7 @@ import jakarta.inject.Inject;
 import io.smallrye.common.annotation.Blocking;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
+import jakarta.transaction.Transactional;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.POST;
@@ -93,6 +94,7 @@ public class MobileAuthController {
 
     @DELETE
     @Path("/linked-devices/{sessionId}")
+    @Transactional
     public Response revokeLinkedDevice(@Context HttpHeaders headers, @PathParam("sessionId") String sessionId) {
         String token = support.bearerToken(headers);
         if (token == null || !auth.isMobileSession(token)) {
