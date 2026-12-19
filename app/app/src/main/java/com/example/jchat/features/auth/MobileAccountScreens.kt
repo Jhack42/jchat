@@ -486,7 +486,36 @@ fun LinkedDevicesScreen(
                                         val disconnected = unlinkResponse.optInt("realtimeDisconnected", 0)
                                         val realtimeStatus = unlinkResponse.optInt("realtimeHttpStatus", 0)
                                         closingStatus = "Esperando confirmación del servidor…"
+                                        val frontendConfirmed = gatewayReached && disconnected >= 1
                                         var confirmed = false
+                                        if (!frontendConfirmed) {
+                                            closingStatus = null
+                                            closingDiagnostic = buildString {
+                                                append("DELETE /api/mobile/auth/linked-devices/")
+                                                append(device.sessionId)
+                                                append('\n')
+                                                append("El frontend no confirmó el cierre de la sesión.")
+                                                append('\n')
+                                                append("Realtime token configurado: ")
+                                                append(if (unlinkResponse.optBoolean("realtimeAdminTokenConfigured", false)) "sí" else "no")
+                                                append('\n')
+                                                append("Realtime base URL: ")
+                                                append(unlinkResponse.optString("realtimeBaseUrl"))
+                                                append('\n')
+                                                append("Realtime motivo: ")
+                                                append(unlinkResponse.optString("realtimeReason"))
+                                                append('\n')
+                                                append("Realtime gateway alcanzable: ")
+                                                append(if (gatewayReached) "sí" else "no")
+                                                append('\n')
+                                                append("Frontend desconectado: ")
+                                                append(disconnected)
+                                                append('\n')
+                                                append("Realtime HTTP: ")
+                                                append(realtimeStatus)
+                                            }
+                                            return@launch
+                                        }
                                         repeat(20) { attempt ->
                                             if (attempt > 0) delay(500)
                                             try {

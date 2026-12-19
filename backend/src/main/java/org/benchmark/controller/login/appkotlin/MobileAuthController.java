@@ -110,7 +110,7 @@ public class MobileAuthController {
                     LockModeType.PESSIMISTIC_WRITE);
             auth.revokeLinkedDevice(token, UUID.fromString(sessionId).toString());
             RealtimeRevocationService.RevocationResult revocation =
-                    RealtimeRevocationService.RevocationResult.skipped();
+                    realtimeRevocationService.notLinked();
             if (session != null && session.deviceId != null) {
                 IdentityDevice device = entityManager.find(
                         IdentityDevice.class,

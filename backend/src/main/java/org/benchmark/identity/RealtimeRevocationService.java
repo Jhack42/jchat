@@ -132,4 +132,18 @@ public class RealtimeRevocationService {
                     "gateway unreachable");
         }
     }
+
+    public RevocationResult notLinked() {
+        boolean configured = realtimeAdminToken != null
+                && realtimeAdminToken.isPresent()
+                && realtimeAdminToken.get().length() >= 32;
+        return new RevocationResult(
+                false,
+                0,
+                0,
+                "session has no linked web IdentityDevice",
+                configured,
+                realtimeBaseUrl,
+                "la sesión no tiene dispositivo Web vinculado");
+    }
 }
