@@ -31,7 +31,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
@@ -41,6 +41,18 @@ use uuid::Uuid;
 const MAX_PROFILE_AVATAR_FRAME_BYTES: usize = 768 * 1024;
 const MAX_BINARY_FRAME_BYTES: usize = BINARY_HEADER_BYTES + 256 * 1024;
 const BINARY_OUTBOUND_QUEUE_CAPACITY: usize = 4;
+
+#[derive(Serialize)]
+struct RealtimeAuthorizationRequest {
+    identity_id: Uuid,
+    device_id: Uuid,
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RealtimeAuthorizationResponse {
+    authorized: bool,
+}
 const MESSAGE_DELETE_WINDOW_MILLIS: u64 = 60 * 60 * 60 * 1_000;
 
 #[derive(Clone)]
@@ -155,6 +167,9 @@ async fn websocket(
         Ok(principal) => principal,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
+    if !authorize_realtime_principal(&state, &principal).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if state
         .revoked_devices
         .contains_key(&(principal.identity_id, principal.device_id))
@@ -204,6 +219,41 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
         .filter(|token| !token.is_empty())
         .map(str::to_owned)
+}
+
+async fn authorize_realtime_principal(
+    state: &AppState,
+    principal: &Principal,
+) -> bool {
+    let Some(admin_token) = state.settings.authorization_token.as_deref() else {
+        tracing::warn!(event = "REALTIME_AUTHORIZATION_UNAVAILABLE");
+        return false;
+    };
+    let url = format!(
+        "{}/api/identities/realtime/authorization",
+        state.settings.authorization_base_url.trim_end_matches('/'),
+    );
+    let request = RealtimeAuthorizationRequest {
+        identity_id: principal.identity_id,
+        device_id: principal.device_id,
+        session_id: principal.session_id.clone(),
+    };
+    let response = state
+        .notification_client
+        .post(url)
+        .bearer_auth(admin_token)
+        .json(&request)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    match response {
+        Ok(response) if response.status().is_success() => response
+            .json::<RealtimeAuthorizationResponse>()
+            .await
+            .is_ok_and(|body| body.authorized),
+        Ok(_) => false,
+        Err(_) => false,
+    }
 }
 
 async fn handle_socket(
@@ -321,6 +371,15 @@ async fn handle_socket(
             }
             _ = heartbeat.tick() => {
                 if last_pong.elapsed() > Duration::from_secs(state.settings.heartbeat_timeout_seconds) {
+                    break;
+                }
+                if !authorize_realtime_principal(&state, &principal).await {
+                    let event = ServerEvent::DeviceRevoked {
+                        identity_id: principal.identity_id,
+                        device_id: principal.device_id,
+                    }
+                    .json();
+                    let _ = outbound.try_send(event);
                     break;
                 }
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
@@ -2748,12 +2807,13 @@ fn valid_profile_hash(value: &str) -> bool {
 mod tests {
     use super::{
         MESSAGE_DELETE_WINDOW_MILLIS, admin_error, bearer_token, has_valid_admin_bearer,
-        is_within_message_delete_window,
+        is_within_message_delete_window, RealtimeAuthorizationRequest,
     };
     use axum::{
         body::to_bytes,
         http::{HeaderMap, HeaderValue, StatusCode, header},
     };
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn admin_auth_errors_include_a_copyable_json_reason() {
@@ -2763,6 +2823,19 @@ mod tests {
             .await
             .expect("admin error body");
         assert_eq!(body.as_ref(), br#"{"error":"invalid_admin_token"}"#);
+    }
+
+    #[test]
+    fn authorization_request_contains_only_authenticated_principal_ids() {
+        let request = RealtimeAuthorizationRequest {
+            identity_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: Some("session-1".to_owned()),
+        };
+        let value = serde_json::to_value(request).expect("serialize authorization request");
+        assert_eq!(value["identity_id"], "00000000-0000-0000-0000-000000000001");
+        assert_eq!(value["device_id"], "00000000-0000-0000-0000-000000000002");
+        assert_eq!(value["session_id"], "session-1");
     }
 
     #[test]

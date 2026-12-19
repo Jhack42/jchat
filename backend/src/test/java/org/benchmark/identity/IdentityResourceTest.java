@@ -12,12 +12,31 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IdentityResourceTest {
+    @Test
+    void realtimeAuthorizationRequiresAdminBearerAndRejectsMissingRequest() {
+        IdentityResource resource = new IdentityResource();
+        resource.realtimeAdminToken = Optional.of("a".repeat(32));
+        HttpHeaders headers = (HttpHeaders) Proxy.newProxyInstance(
+                HttpHeaders.class.getClassLoader(),
+                new Class<?>[]{HttpHeaders.class},
+                (proxy, method, args) -> {
+                    if ("getHeaderString".equals(method.getName())) return null;
+                    if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                    if ("equals".equals(method.getName())) return proxy == args[0];
+                    if ("toString".equals(method.getName())) return "HttpHeaders";
+                    return null;
+                });
+
+        assertEquals(403, resource.realtimeAuthorization(headers, null).getStatus());
+    }
+
     @Test
     void bootstrapChallengePersistsPendingDeviceBeforeChallengeForItsForeignKey() throws Exception {
         UserAccount user = new UserAccount();

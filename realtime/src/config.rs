@@ -63,6 +63,8 @@ pub struct Settings {
     pub ram_max_bytes_global: usize,
     pub ram_cleanup_interval_seconds: u64,
     pub notification_base_url: String,
+    pub authorization_base_url: String,
+    pub authorization_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +142,11 @@ impl Settings {
             ram_max_bytes_global: number("REALTIME_RAM_MAX_BYTES_GLOBAL", 128 * 1024 * 1024)?,
             ram_cleanup_interval_seconds: number("REALTIME_RAM_CLEANUP_INTERVAL_SECONDS", 60)?,
             notification_base_url: value("REALTIME_NOTIFICATION_BASE_URL", "http://127.0.0.1:9016"),
+            authorization_base_url: value(
+                "REALTIME_AUTHORIZATION_BASE_URL",
+                "http://127.0.0.1:9016",
+            ),
+            authorization_token: optional_admin_token()?,
         };
         if settings.max_connections_per_device == 0
             || settings.max_message_bytes == 0

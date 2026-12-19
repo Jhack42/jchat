@@ -6,7 +6,8 @@
     "dev": "next dev --hostname 0.0.0.0",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:realtime": "vitest run src/lib/realtime/WebRealtimeClient.test.ts"
   },
   "dependencies": {
     "lucide-react": "^1.90.0",
@@ -27,7 +28,8 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
     "tailwindcss": "4.3.3",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@10.18.1"
 }

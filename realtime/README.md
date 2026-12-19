@@ -135,6 +135,13 @@ para `localhost`/loopback. Restringe además el puerto Rust a la red privada de
 Quarkus. El secreto autentica esta llamada interna y no es una credencial de
 usuario.
 
+Para la comprobación persistente de autorización, Rust usa
+`REALTIME_AUTHORIZATION_BASE_URL` (predeterminado `http://127.0.0.1:9016`) y
+el mismo `REALTIME_ADMIN_TOKEN`. En el handshake y en el heartbeat consulta
+Quarkus por la identidad, el dispositivo y la sesión; si la consulta falla o
+declina la autorización, Rust rechaza o cierra la conexión. No se almacena
+contenido de mensajes ni un historial de revocaciones.
+
 En Windows PowerShell, genera un secreto para copiarlo de forma segura a las
 variables de entorno protegidas de ambos servicios:
 

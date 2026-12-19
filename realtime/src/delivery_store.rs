@@ -284,6 +284,8 @@ mod tests {
             ram_max_bytes_global: 200,
             ram_cleanup_interval_seconds: 1,
             notification_base_url: "http://127.0.0.1:9016".to_owned(),
+            authorization_base_url: "http://127.0.0.1:9016".to_owned(),
+            authorization_token: None,
         }
     }
 

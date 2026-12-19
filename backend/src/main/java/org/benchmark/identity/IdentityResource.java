@@ -20,6 +20,7 @@ import org.benchmark.auth.AuthService;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
 import java.security.MessageDigest;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.time.LocalDateTime;
 
 @Path("/api/identities")
 @Consumes(MediaType.APPLICATION_JSON)
@@ -52,6 +54,9 @@ public class IdentityResource {
 
     @Inject
     RealtimeRevocationService realtimeRevocationService;
+
+    @ConfigProperty(name = "realtime.admin.token")
+    java.util.Optional<String> realtimeAdminToken = java.util.Optional.empty();
 
     @GET
     @Path("/current")
@@ -635,6 +640,62 @@ public class IdentityResource {
                         accessToken,
                         AuthControllerSupport.TOKEN_TTL_SECONDS))
                 .build();
+    }
+
+    @POST
+    @Path("/realtime/authorization")
+    @Consumes(MediaType.APPLICATION_JSON)
+    public Response realtimeAuthorization(
+            @Context HttpHeaders headers,
+            RealtimeAuthorizationRequest request) {
+        String authorization = headers.getHeaderString(HttpHeaders.AUTHORIZATION);
+        if (realtimeAdminToken.isEmpty()
+                || authorization == null
+                || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)
+                || !constantTimeEquals(authorization.substring(7).trim(), realtimeAdminToken.get())) {
+            return Response.status(403).entity(Map.of("authorized", false)).build();
+        }
+        if (request == null
+                || request.identityId() == null
+                || request.deviceId() == null
+                || request.sessionId() == null
+                || request.sessionId().isBlank()) {
+            return Response.status(403).entity(Map.of("authorized", false)).build();
+        }
+
+        Identity identity = entityManager.find(Identity.class, request.identityId());
+        IdentityDevice device = entityManager.find(IdentityDevice.class, request.deviceId());
+        AuthSession session = entityManager.find(AuthSession.class, request.sessionId());
+        if (identity == null
+                || !"ACTIVE".equals(identity.status)
+                || device == null
+                || !"ACTIVE".equals(device.status)
+                || !request.identityId().equals(device.identityId)
+                || session == null
+                || session.revoked
+                || session.identityId == null
+                || session.deviceId == null
+                || !session.identityId.equals(request.identityId())
+                || !session.deviceId.equals(request.deviceId())
+                || !session.expiresAt.isAfter(LocalDateTime.now())) {
+            return Response.status(403).entity(Map.of("authorized", false)).build();
+        }
+        return Response.ok(Map.of("authorized", true)).build();
+    }
+
+    public record RealtimeAuthorizationRequest(
+            UUID identityId,
+            UUID deviceId,
+            String sessionId) {
+    }
+
+    private static boolean constantTimeEquals(String left, String right) {
+        if (left == null || right == null || left.length() != right.length()) return false;
+        int mismatch = 0;
+        for (int i = 0; i < left.length(); i++) {
+            mismatch |= left.charAt(i) ^ right.charAt(i);
+        }
+        return mismatch == 0;
     }
 
     @POST

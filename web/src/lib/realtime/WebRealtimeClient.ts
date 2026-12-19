@@ -88,8 +88,12 @@ async function publicKeyRaw(keyPair: CryptoKeyPair): Promise<string> {
 
 export class WebRealtimeClient {
   private socket: WebSocket | null = null;
+  private socketGeneration = 0;
   private tokenTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private renewalPromise: Promise<RealtimeToken & { accessToken: string }> | null = null;
+  private renewalController: AbortController | null = null;
+  private renewalInProgress = false;
   private reconnectAttempt = 0;
   private stopped = false;
   private deviceId: string | null = null;
@@ -106,10 +110,30 @@ export class WebRealtimeClient {
 
   close(): void {
     this.stopped = true;
+    this.socketGeneration += 1;
     if (this.tokenTimer) clearTimeout(this.tokenTimer);
+    this.tokenTimer = null;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.socket?.close();
+    this.reconnectTimer = null;
+    this.renewalController?.abort();
+    this.renewalController = null;
+    this.renewalPromise = null;
+    this.renewalInProgress = false;
+    this.detachAndCloseSocket();
     this.socket = null;
+  }
+
+  private detachAndCloseSocket(): void {
+    const socket = this.socket;
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    if (socket.readyState === WebSocket.OPEN
+      || socket.readyState === WebSocket.CONNECTING) {
+      socket.close();
+    }
   }
 
   private async registerDevice(): Promise<void> {
@@ -179,18 +203,16 @@ export class WebRealtimeClient {
 
   private async connect(): Promise<void> {
     if (!this.deviceId || this.stopped) return;
-    const tokenResponse = await fetch("/api/identities/web-device/realtime-token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ deviceId: this.deviceId }),
-      cache: "no-store",
-    });
-    const token = await tokenResponse.json() as RealtimeToken & { message?: string };
-    if (!tokenResponse.ok || typeof token.accessToken !== "string") {
-      throw new Error(token.message ?? "No se pudo obtener el token Realtime.");
+    if (this.socket?.readyState === WebSocket.OPEN
+      || this.socket?.readyState === WebSocket.CONNECTING) {
+      return;
     }
 
+    const token = await this.getRealtimeToken();
+    if (this.stopped) return;
+
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const generation = ++this.socketGeneration;
     const socket = new WebSocket(
       `${protocol}//${window.location.host}/ws`,
       ["jchat.v1", `jchat.auth.${token.accessToken}`],
@@ -198,14 +220,21 @@ export class WebRealtimeClient {
     this.socket = socket;
 
     socket.onopen = () => {
+      if (this.stopped || this.socket !== socket || generation !== this.socketGeneration) {
+        socket.close();
+        return;
+      }
       this.reconnectAttempt = 0;
       this.scheduleTokenRenewal(token.expiresAt);
     };
     socket.onmessage = (event) => {
+      if (this.socket !== socket || generation !== this.socketGeneration) return;
       try {
         const parsed = JSON.parse(event.data) as { type?: string };
         if (parsed.type === "device_revoked") {
           this.stopped = true;
+          this.socketGeneration += 1;
+          this.clearTimers();
           socket.close();
         }
       } catch {
@@ -213,22 +242,88 @@ export class WebRealtimeClient {
       }
     };
     socket.onclose = () => {
+      if (this.socket !== socket || generation !== this.socketGeneration) return;
+      this.socket = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
       if (this.stopped) return;
+      if (this.renewalInProgress) return;
       this.scheduleReconnect();
     };
     socket.onerror = () => socket.close();
   }
 
+  private clearTimers(): void {
+    if (this.tokenTimer) clearTimeout(this.tokenTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.tokenTimer = null;
+    this.reconnectTimer = null;
+  }
+
+  private getRealtimeToken(): Promise<RealtimeToken & { accessToken: string }> {
+    if (this.renewalPromise) return this.renewalPromise;
+
+    this.renewalController = new AbortController();
+    const controller = this.renewalController;
+    this.renewalPromise = (async () => {
+      const tokenResponse = await fetch(
+        "/api/identities/web-device/realtime-token",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceId: this.deviceId }),
+          cache: "no-store",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+        },
+      );
+      const token = await tokenResponse.json() as RealtimeToken & { message?: string };
+      if (!tokenResponse.ok || typeof token.accessToken !== "string") {
+        throw new Error(token.message ?? "No se pudo obtener el token Realtime.");
+      }
+      return token as RealtimeToken & { accessToken: string };
+    })();
+
+    void this.renewalPromise.finally(() => {
+      if (this.renewalController === controller) {
+        this.renewalController = null;
+      }
+      this.renewalPromise = null;
+      this.renewalInProgress = false;
+    });
+    return this.renewalPromise;
+  }
+
   private scheduleTokenRenewal(expiresAt?: number): void {
     if (this.tokenTimer) clearTimeout(this.tokenTimer);
+    this.tokenTimer = null;
     if (typeof expiresAt !== "number") return;
     const remainingSeconds = expiresAt - Math.floor(Date.now() / 1000);
     const delay = Math.max(5_000, (remainingSeconds - 30) * 1000);
     this.tokenTimer = setTimeout(() => {
       if (this.stopped) return;
-      this.socket?.close();
-      void this.connect();
+      void this.renewAndReplaceSocket();
     }, delay);
+  }
+
+  private async renewAndReplaceSocket(): Promise<void> {
+    if (this.stopped || this.renewalInProgress) return;
+    this.renewalInProgress = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.tokenTimer) clearTimeout(this.tokenTimer);
+    this.tokenTimer = null;
+
+    try {
+      await this.getRealtimeToken();
+      if (this.stopped) return;
+      this.detachAndCloseSocket();
+      this.socket = null;
+      await this.connect();
+    } catch {
+      this.renewalInProgress = false;
+      if (!this.stopped) this.scheduleReconnect();
+    }
   }
 
   private scheduleReconnect(): void {

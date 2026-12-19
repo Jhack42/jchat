@@ -1,0 +1,88 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebRealtimeClient } from "./WebRealtimeClient";
+
+class MockWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  readyState = MockWebSocket.CONNECTING;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  close = vi.fn(() => {
+    this.readyState = MockWebSocket.CLOSED;
+  });
+  constructor(url: string, protocols: string[]) {
+    void url;
+    void protocols;
+  }
+}
+
+type TestableClient = {
+  getRealtimeToken: () => Promise<{ accessToken: string; expiresAt: number }>;
+  renewalInProgress: boolean;
+  renewalPromise: Promise<{ accessToken: string; expiresAt: number }> | null;
+  close: () => void;
+  scheduleReconnect: () => void;
+};
+
+describe("WebRealtimeClient lifecycle", () => {
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("fetch", vi.fn());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("reutiliza una renovación JWT simultánea", async () => {
+    let resolveFetch: ((value: Response) => void) | undefined;
+    vi.mocked(fetch).mockImplementation(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    }));
+
+    const client = new WebRealtimeClient() as unknown as TestableClient;
+    Object.assign(client, { deviceId: "device-1" });
+
+    const first = client.getRealtimeToken();
+    const second = client.getRealtimeToken();
+    expect(first).toBe(second);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    resolveFetch?.(Response.json({
+      accessToken: "jwt",
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }));
+
+    await expect(first).resolves.toMatchObject({ accessToken: "jwt" });
+  });
+
+  it("close cancela timers y desconecta la instancia activa", () => {
+    vi.useFakeTimers();
+    const client = new WebRealtimeClient();
+    const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
+    Object.assign(client, { socket });
+
+    client.close();
+
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(socket.onopen).toBeNull();
+    expect(socket.onmessage).toBeNull();
+    expect(socket.onclose).toBeNull();
+  });
+
+  it("no crea una reconexión si el cliente fue cerrado", () => {
+    vi.useFakeTimers();
+    const client = new WebRealtimeClient() as unknown as TestableClient;
+    const scheduleReconnect = client.scheduleReconnect;
+
+    client.close();
+    scheduleReconnect.call(client);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

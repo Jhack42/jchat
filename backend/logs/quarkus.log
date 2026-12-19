@@ -1,0 +1,10 @@
+2026-12-18 22:04:39 [Test worker] INFO  org.benchmark.auth.QrLoginService - QR rejected challenge=c766eb0b
+2026-12-18 22:04:39 [Test worker] INFO  org.benchmark.auth.QrLoginService - QR exchange challenge=0ea9f26e status=APPROVED
+2026-12-18 22:04:39 [Test worker] INFO  org.benchmark.auth.QrLoginService - QR exchange challenge=0ea9f26e status=CONSUMED
+2026-12-18 22:04:39 [Test worker] DEBUG java.lang.Runtime - Runtime.exit() called with status: 0: java.lang.Throwable: Runtime.exit(0)
+	at java.base/java.lang.Shutdown.logRuntimeExit(Shutdown.java:179)
+	at java.base/java.lang.Shutdown.exit(Shutdown.java:160)
+	at java.base/java.lang.Runtime.exit(Runtime.java:188)
+	at java.base/java.lang.System.exit(System.java:1923)
+	at worker.org.gradle.process.internal.worker.GradleWorkerMain.main(GradleWorkerMain.java:75)
+
