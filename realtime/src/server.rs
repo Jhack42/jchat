@@ -52,6 +52,17 @@ struct RealtimeAuthorizationRequest {
 #[derive(Deserialize)]
 struct RealtimeAuthorizationResponse {
     authorized: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuthorizationOutcome {
+    Authorized,
+    Revoked,
+    Missing,
+    Forbidden,
+    Temporary,
 }
 const MESSAGE_DELETE_WINDOW_MILLIS: u64 = 60 * 60 * 60 * 1_000;
 
@@ -167,8 +178,16 @@ async fn websocket(
         Ok(principal) => principal,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
-    if !authorize_realtime_principal(&state, &principal).await {
-        return StatusCode::UNAUTHORIZED.into_response();
+    match authorize_realtime_principal(&state, &principal).await {
+        AuthorizationOutcome::Authorized => {}
+        AuthorizationOutcome::Revoked
+        | AuthorizationOutcome::Missing
+        | AuthorizationOutcome::Forbidden => {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        AuthorizationOutcome::Temporary => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     if state
         .revoked_devices
@@ -224,10 +243,10 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 async fn authorize_realtime_principal(
     state: &AppState,
     principal: &Principal,
-) -> bool {
+) -> AuthorizationOutcome {
     let Some(admin_token) = state.settings.authorization_token.as_deref() else {
         tracing::warn!(event = "REALTIME_AUTHORIZATION_UNAVAILABLE");
-        return false;
+        return AuthorizationOutcome::Temporary;
     };
     let url = format!(
         "{}/api/identities/realtime/authorization",
@@ -247,13 +266,71 @@ async fn authorize_realtime_principal(
         .send()
         .await;
     match response {
-        Ok(response) if response.status().is_success() => response
-            .json::<RealtimeAuthorizationResponse>()
-            .await
-            .is_ok_and(|body| body.authorized),
-        Ok(_) => false,
-        Err(_) => false,
+        Ok(response) => {
+            let status = response.status();
+            let status_code = status.as_u16();
+            let body = response
+                .json::<RealtimeAuthorizationResponse>()
+                .await
+                .ok();
+            classify_authorization_response(status_code, body.as_ref())
+        }
+        Err(error) => {
+            if error.is_timeout() {
+                tracing::warn!(event = "REALTIME_AUTHORIZATION_TIMEOUT");
+            } else {
+                tracing::warn!(event = "REALTIME_AUTHORIZATION_NETWORK_ERROR");
+            }
+            AuthorizationOutcome::Temporary
+        }
     }
+}
+
+fn classify_authorization_response(
+    status_code: u16,
+    body: Option<&RealtimeAuthorizationResponse>,
+) -> AuthorizationOutcome {
+    if status_code >= 500 || status_code == 408 || status_code == 429 {
+        return AuthorizationOutcome::Temporary;
+    }
+    if status_code == 401 || status_code == 403 {
+        let reason = body.and_then(|value| value.reason.as_deref()).unwrap_or("");
+        return match reason {
+            "device_revoked" | "session_revoked" | "identity_revoked" => {
+                AuthorizationOutcome::Revoked
+            }
+            "administrative_authentication_failed" => AuthorizationOutcome::Forbidden,
+            "device_not_found" | "identity_not_found" | "session_not_found" => {
+                AuthorizationOutcome::Missing
+            }
+            _ => AuthorizationOutcome::Forbidden,
+        };
+    }
+    if status_code == 404 {
+        return AuthorizationOutcome::Missing;
+    }
+    if status_code >= 400 {
+        return AuthorizationOutcome::Forbidden;
+    }
+    if status_code == 200 {
+        let Some(body) = body else {
+            return AuthorizationOutcome::Temporary;
+        };
+        if body.authorized {
+            return AuthorizationOutcome::Authorized;
+        }
+        let reason = body.reason.as_deref().unwrap_or("");
+        return match reason {
+            "device_revoked" | "session_revoked" | "identity_revoked" => {
+                AuthorizationOutcome::Revoked
+            }
+            "device_not_found" | "identity_not_found" | "session_not_found" => {
+                AuthorizationOutcome::Missing
+            }
+            _ => AuthorizationOutcome::Forbidden,
+        };
+    }
+    AuthorizationOutcome::Temporary
 }
 
 async fn handle_socket(
@@ -373,14 +450,22 @@ async fn handle_socket(
                 if last_pong.elapsed() > Duration::from_secs(state.settings.heartbeat_timeout_seconds) {
                     break;
                 }
-                if !authorize_realtime_principal(&state, &principal).await {
-                    let event = ServerEvent::DeviceRevoked {
-                        identity_id: principal.identity_id,
-                        device_id: principal.device_id,
+                match authorize_realtime_principal(&state, &principal).await {
+                    AuthorizationOutcome::Authorized => {}
+                    AuthorizationOutcome::Revoked => {
+                        let event = ServerEvent::DeviceRevoked {
+                            identity_id: principal.identity_id,
+                            device_id: principal.device_id,
+                        }
+                        .json();
+                        let _ = outbound.try_send(event);
+                        break;
                     }
-                    .json();
-                    let _ = outbound.try_send(event);
-                    break;
+                    AuthorizationOutcome::Temporary
+                    | AuthorizationOutcome::Missing
+                    | AuthorizationOutcome::Forbidden => {
+                        break;
+                    }
                 }
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
@@ -2807,7 +2892,8 @@ fn valid_profile_hash(value: &str) -> bool {
 mod tests {
     use super::{
         MESSAGE_DELETE_WINDOW_MILLIS, admin_error, bearer_token, has_valid_admin_bearer,
-        is_within_message_delete_window, RealtimeAuthorizationRequest,
+        is_within_message_delete_window, classify_authorization_response,
+        AuthorizationOutcome, RealtimeAuthorizationRequest, RealtimeAuthorizationResponse,
     };
     use axum::{
         body::to_bytes,
@@ -2836,6 +2922,67 @@ mod tests {
         assert_eq!(value["identity_id"], "00000000-0000-0000-0000-000000000001");
         assert_eq!(value["device_id"], "00000000-0000-0000-0000-000000000002");
         assert_eq!(value["session_id"], "session-1");
+    }
+
+    #[test]
+    fn confirmed_device_and_session_revocations_are_distinct() {
+        for reason in ["device_revoked", "session_revoked", "identity_revoked"] {
+            let body = RealtimeAuthorizationResponse {
+                authorized: false,
+                reason: Some(reason.to_owned()),
+            };
+            assert_eq!(
+                classify_authorization_response(403, Some(&body)),
+                AuthorizationOutcome::Revoked,
+            );
+        }
+    }
+
+    #[test]
+    fn missing_and_forbidden_authorizations_do_not_create_revocation() {
+        let missing = RealtimeAuthorizationResponse {
+            authorized: false,
+            reason: Some("device_not_found".to_owned()),
+        };
+        assert_eq!(
+            classify_authorization_response(404, Some(&missing)),
+            AuthorizationOutcome::Missing,
+        );
+
+        let forbidden = RealtimeAuthorizationResponse {
+            authorized: false,
+            reason: Some("device_identity_mismatch".to_owned()),
+        };
+        assert_eq!(
+            classify_authorization_response(403, Some(&forbidden)),
+            AuthorizationOutcome::Forbidden,
+        );
+    }
+
+    #[test]
+    fn network_http_and_timeout_failures_are_temporary() {
+        for status_code in [408, 429, 500, 502, 503, 504] {
+            assert_eq!(
+                classify_authorization_response(status_code, None),
+                AuthorizationOutcome::Temporary,
+            );
+        }
+    }
+
+    #[test]
+    fn valid_authorization_is_distinct_from_temporary_failure() {
+        let valid = RealtimeAuthorizationResponse {
+            authorized: true,
+            reason: Some("authorized".to_owned()),
+        };
+        assert_eq!(
+            classify_authorization_response(200, Some(&valid)),
+            AuthorizationOutcome::Authorized,
+        );
+        assert_eq!(
+            classify_authorization_response(200, None),
+            AuthorizationOutcome::Temporary,
+        );
     }
 
     #[test]

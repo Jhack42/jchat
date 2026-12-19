@@ -6,6 +6,7 @@ class MockWebSocket {
   static readonly OPEN = 1;
   static readonly CLOSING = 2;
   static readonly CLOSED = 3;
+  static instances: MockWebSocket[] = [];
   readyState = MockWebSocket.CONNECTING;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
@@ -17,6 +18,7 @@ class MockWebSocket {
   constructor(url: string, protocols: string[]) {
     void url;
     void protocols;
+    MockWebSocket.instances.push(this);
   }
 }
 
@@ -32,6 +34,12 @@ describe("WebRealtimeClient lifecycle", () => {
   beforeEach(() => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.stubGlobal("fetch", vi.fn());
+    vi.stubGlobal("window", {
+      location: {
+        protocol: "http:",
+        host: "localhost",
+      },
+    });
   });
 
   afterEach(() => {
@@ -84,5 +92,31 @@ describe("WebRealtimeClient lifecycle", () => {
     scheduleReconnect.call(client);
 
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("una revocación confirmada detiene reconexiones y cierre manual no reconecta", () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockResolvedValue(Response.json({
+      accessToken: "jwt",
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }));
+    MockWebSocket.instances = [];
+    const client = new WebRealtimeClient() as unknown as {
+      deviceId: string;
+      stopped: boolean;
+      connect: () => Promise<void>;
+      close: () => void;
+    };
+    client.deviceId = "device-1";
+
+    return client.connect().then(() => {
+      const socket = MockWebSocket.instances.at(-1);
+      expect(socket).toBeDefined();
+      socket?.onmessage?.({ data: JSON.stringify({ type: "device_revoked" }) });
+      expect(socket?.readyState).toBe(MockWebSocket.CLOSED);
+      expect(vi.getTimerCount()).toBe(0);
+      client.close();
+      expect(socket?.close).toHaveBeenCalled();
+    });
   });
 });

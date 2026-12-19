@@ -653,34 +653,56 @@ public class IdentityResource {
                 || authorization == null
                 || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)
                 || !constantTimeEquals(authorization.substring(7).trim(), realtimeAdminToken.get())) {
-            return Response.status(403).entity(Map.of("authorized", false)).build();
+            return authorizationResult(403, "administrative_authentication_failed");
         }
         if (request == null
                 || request.identityId() == null
                 || request.deviceId() == null
                 || request.sessionId() == null
                 || request.sessionId().isBlank()) {
-            return Response.status(403).entity(Map.of("authorized", false)).build();
+            return authorizationResult(400, "invalid_request");
         }
 
         Identity identity = entityManager.find(Identity.class, request.identityId());
         IdentityDevice device = entityManager.find(IdentityDevice.class, request.deviceId());
         AuthSession session = entityManager.find(AuthSession.class, request.sessionId());
-        if (identity == null
-                || !"ACTIVE".equals(identity.status)
-                || device == null
-                || !"ACTIVE".equals(device.status)
-                || !request.identityId().equals(device.identityId)
-                || session == null
-                || session.revoked
-                || session.identityId == null
-                || session.deviceId == null
-                || !session.identityId.equals(request.identityId())
-                || !session.deviceId.equals(request.deviceId())
-                || !session.expiresAt.isAfter(LocalDateTime.now())) {
-            return Response.status(403).entity(Map.of("authorized", false)).build();
+        if (identity == null) {
+            return authorizationResult(404, "identity_not_found");
         }
-        return Response.ok(Map.of("authorized", true)).build();
+        if (!"ACTIVE".equals(identity.status)) {
+            return authorizationResult(403, "identity_revoked");
+        }
+        if (device == null) {
+            return authorizationResult(404, "device_not_found");
+        }
+        if (!request.identityId().equals(device.identityId)) {
+            return authorizationResult(403, "device_identity_mismatch");
+        }
+        if ("REVOKED".equals(device.status)) {
+            return authorizationResult(403, "device_revoked");
+        }
+        if (!"ACTIVE".equals(device.status)) {
+            return authorizationResult(403, "device_inactive");
+        }
+        if (session == null) {
+            return authorizationResult(404, "session_not_found");
+        }
+        if (session.revoked) {
+            return authorizationResult(403, "session_revoked");
+        }
+        if (session.identityId == null || session.deviceId == null
+                || !session.identityId.equals(request.identityId())
+                || !session.deviceId.equals(request.deviceId())) {
+            return authorizationResult(403, "session_device_mismatch");
+        }
+        if (!session.expiresAt.isAfter(LocalDateTime.now())) {
+            return authorizationResult(403, "session_expired");
+        }
+        return Response.ok(Map.of("authorized", true, "reason", "authorized")).build();
+    }
+
+    private static Response authorizationResult(int status, String reason) {
+        return Response.status(status).entity(Map.of("authorized", false, "reason", reason)).build();
     }
 
     public record RealtimeAuthorizationRequest(
