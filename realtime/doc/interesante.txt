@@ -27,7 +27,7 @@ Terminal 1 (Rust):
 
 ```bash
 cd ~/Documentos/Proyecto/jchat/realtime
-export REALTIME_ADMIN_TOKEN='PEGA_AQUI_EL_SECRETO'
+export REALTIME_ADMIN_TOKEN='797df6a6f5c7bb39588e21e41cd2bbe6ba4d60256aa905e5df1a3a7191fec13c'
 cargo run --release -- run
 ```
 

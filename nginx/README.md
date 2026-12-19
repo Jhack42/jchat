@@ -37,7 +37,7 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 ## Requisitos y binarios
 
 - Inicia Quarkus en `9016` y Rust en `9020`. Next.js se ejecuta por separado;
-  NGINX no lo sirve ni lo reenvia.
+  NGINX publica la aplicación y sus recursos de desarrollo desde `3016`.
 - Configura Android con el origen de NGINX (por ejemplo
   `http://<IP-LAN>:8080`): `/api/...` llega a Quarkus y `/ws` se actualiza a
   WebSocket hacia Rust. No configures la app con los puertos directos `9016` o
@@ -190,3 +190,9 @@ Cloudflare Tunnel termina la conexion publica y reenvia HTTP a NGINX. No
 expongas directamente los puertos `9016` ni `9020` a Internet. La configuracion
 local no termina TLS; revisa que la politica SSL/TLS de Cloudflare corresponda
 al origen HTTP del tunel.
+
+Al usar `pnpm dev` a traves del tunel, crea en Cloudflare una regla de cache que
+omita la cache para `jchat.jakdev.com/_next/*`. Los chunks y el WebSocket de HMR
+cambian durante el desarrollo y no deben servirse desde una copia guardada.
+NGINX envía `Cache-Control: no-store` y `Cloudflare-CDN-Cache-Control: no-store`
+para esa ruta; una regla de Edge Cache TTL puede prevalecer sobre esos headers.
