@@ -1,4 +1,6 @@
 import { proxyAuthRequest } from "../../_backend";
+import { randomUUID } from "node:crypto";
+import type { NextRequest } from "next/server";
 
 type StartedChallenge = {
   challengeId: string;
@@ -22,11 +24,20 @@ function isStartedChallenge(value: unknown): value is StartedChallenge {
   );
 }
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   const browser = request.headers.get("user-agent") ?? "Navegador web";
   const deviceName = `${new URL(request.url).host} · ${browser}`;
+  const existingGeneration = request.cookies.get("jchat_qr_browser_generation")?.value;
+  let browserGeneration =
+    existingGeneration && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(existingGeneration)
+      ? existingGeneration
+      : undefined;
+  if (!browserGeneration) {
+    browserGeneration = randomUUID();
+  }
   const backendResponse = await proxyAuthRequest("qr/start", {}, {
     qrDeviceName: deviceName,
+    qrBrowserGeneration: browserGeneration,
   });
   if (!backendResponse.ok) return backendResponse;
 
@@ -46,6 +57,36 @@ export async function POST(request: Request) {
     );
   }
 
+  const statusResponse = await proxyAuthRequest(
+    "qr/status",
+    { challengeId: challenge.challengeId },
+    { qrPollSecret: challenge.browserSecret },
+  );
+  let statusResult: unknown;
+  try {
+    statusResult = await statusResponse.json();
+  } catch {
+    statusResult = null;
+  }
+  const isActive =
+    statusResponse.ok &&
+    typeof statusResult === "object" &&
+    statusResult !== null &&
+    "status" in statusResult &&
+    statusResult.status === "PENDING";
+
+  if (!isActive) {
+    const response = Response.json(
+      { success: false, message: "El código QR fue reemplazado por una solicitud más reciente." },
+      { status: 409, headers: { "Cache-Control": "no-store" } },
+    );
+    response.headers.append(
+      "Set-Cookie",
+      `jchat_qr_browser_generation=${browserGeneration}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
+    );
+    return response;
+  }
+
   const response = Response.json(
     {
       challengeId: challenge.challengeId,
@@ -57,6 +98,10 @@ export async function POST(request: Request) {
   response.headers.append(
     "Set-Cookie",
     `jchat_qr_poll=${challenge.browserSecret}; Path=/api/auth/qr; Max-Age=120; HttpOnly; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
+  );
+  response.headers.append(
+    "Set-Cookie",
+    `jchat_qr_browser_generation=${browserGeneration}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
   );
   return response;
 }

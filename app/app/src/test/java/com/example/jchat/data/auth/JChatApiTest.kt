@@ -15,19 +15,20 @@ import java.util.concurrent.atomic.AtomicReference
 
 class JChatApiTest {
     @Test
-    fun fallsBackToHttpWhenHttpsProbeFails() = runBlocking {
+    fun doesNotFallbackToHttpWhenHttpsProbeFails() = runBlocking {
         val attempted = mutableListOf<String>()
-        val resolved = JChatApi.findReachableServer("chat.example.com:9016") { candidate ->
-            attempted += candidate
-            if (candidate.startsWith("https://")) {
-                throw IOException("HTTPS is unavailable")
+        val exception = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                JChatApi.findReachableServer("chat.example.com:9016") { candidate ->
+                    attempted += candidate
+                    throw IOException("HTTPS is unavailable")
+                }
             }
-            true
         }
 
-        assertEquals("http://chat.example.com:9016", resolved)
+        assertTrue(exception.message?.contains("HTTPS") == true)
         assertEquals(
-            listOf("https://chat.example.com:9016", "http://chat.example.com:9016"),
+            listOf("https://chat.example.com:9016"),
             attempted
         )
     }

@@ -6,7 +6,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.UUID;
 
 @Entity
@@ -23,10 +23,10 @@ public class QrLoginChallenge extends PanacheEntityBase {
     public byte[] browserSecretHash;
 
     @Column(name = "expires_at", nullable = false)
-    public LocalDateTime expiresAt;
+    public Instant expiresAt;
 
     @Column(name = "created_at", nullable = false)
-    public LocalDateTime createdAt;
+    public Instant createdAt;
 
     @Column(nullable = false, length = 16)
     public String status;
@@ -38,10 +38,28 @@ public class QrLoginChallenge extends PanacheEntityBase {
     public Long approvedUserId;
 
     @Column(name = "approved_at")
-    public LocalDateTime approvedAt;
+    public Instant approvedAt;
 
     @Column(name = "consumed_at")
-    public LocalDateTime consumedAt;
+    public Instant consumedAt;
+
+    @Column(name = "rejected_user_id")
+    public Long rejectedUserId;
+
+    @Column(name = "rejected_at")
+    public Instant rejectedAt;
+
+    @Column(name = "approved_mobile_session_id", length = 36)
+    public String approvedMobileSessionId;
+
+    @Column(name = "rejected_mobile_session_id", length = 36)
+    public String rejectedMobileSessionId;
+
+    @Column(name = "exchange_session_id", length = 36)
+    public String exchangeSessionId;
+
+    @Column(name = "browser_generation_id", length = 36)
+    public String browserGenerationId;
 
     public QrLoginChallenge() {
     }

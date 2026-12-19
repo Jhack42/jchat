@@ -8,11 +8,11 @@ class ServerConfigStoreTest {
     @Test
     fun detectsProtocolAutomaticallyAndPrefersAnExplicitProtocol() {
         assertEquals(
-            listOf("https://192.168.1.50:9016", "http://192.168.1.50:9016"),
+            listOf("https://192.168.1.50:9016"),
             ServerConfigStore.serverCandidates("192.168.1.50:9016")
         )
         assertEquals(
-            listOf("http://chat.example.com:9016", "https://chat.example.com:9016"),
+            listOf("http://chat.example.com:9016"),
             ServerConfigStore.serverCandidates("http://chat.example.com:9016/")
         )
         assertEquals(
@@ -20,7 +20,7 @@ class ServerConfigStoreTest {
             ServerConfigStore.normalizeServerUrl("https://chat.example.com:9443/")
         )
         assertEquals(
-            listOf("https://chat.example.com", "http://chat.example.com"),
+            listOf("https://chat.example.com"),
             ServerConfigStore.serverCandidates("https://chat.example.com")
         )
     }

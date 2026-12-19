@@ -9,7 +9,7 @@ import jakarta.transaction.Transactional;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.time.LocalDateTime;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
@@ -36,15 +36,28 @@ public class QrLoginService {
 
     @Transactional
     public StartedChallenge start(String requestingDeviceName) {
+        return start(requestingDeviceName, null);
+    }
+
+    @Transactional
+    public StartedChallenge start(String requestingDeviceName, String browserGenerationId) {
         requireQrLoginEnabled();
         UUID id = UUID.randomUUID();
         String qrSecret = randomSecret();
         String browserSecret = randomSecret();
-        LocalDateTime now = LocalDateTime.now();
+        Instant now = Instant.now();
+        if (browserGenerationId != null && !browserGenerationId.isBlank()) {
+            entityManager.createQuery(
+                            "UPDATE QrLoginChallenge c SET c.status = 'EXPIRED' "
+                                    + "WHERE c.browserGenerationId = :generationId "
+                                    + "AND c.status = 'PENDING'")
+                    .setParameter("generationId", browserGenerationId)
+                    .executeUpdate();
+        }
         entityManager.createQuery(
                         "DELETE FROM QrLoginChallenge c WHERE c.expiresAt < :cutoff "
                                 + "OR (c.status = 'CONSUMED' AND c.consumedAt < :cutoff)")
-                .setParameter("cutoff", now.minusDays(1))
+                .setParameter("cutoff", now.minusSeconds(86400))
                 .executeUpdate();
         QrLoginChallenge challenge = QrLoginChallenge.create(id);
         challenge.qrSecretHash = hashSecret(qrSecret);
@@ -53,9 +66,10 @@ public class QrLoginService {
         challenge.expiresAt = now.plusSeconds(CHALLENGE_TTL_SECONDS);
         challenge.status = "PENDING";
         challenge.deviceName = boundedDeviceName(requestingDeviceName);
+        challenge.browserGenerationId = normalizedGenerationId(browserGenerationId);
         entityManager.persist(challenge);
         return new StartedChallenge(id.toString(), qrSecret, browserSecret,
-                challenge.expiresAt.toEpochSecond(java.time.ZoneOffset.UTC));
+                challenge.expiresAt.getEpochSecond());
     }
 
     @Transactional
@@ -66,7 +80,7 @@ public class QrLoginService {
         return Map.of(
                 "success", true,
                 "status", challenge.status,
-                "expiresAt", challenge.expiresAt.toEpochSecond(java.time.ZoneOffset.UTC));
+                "expiresAt", challenge.expiresAt.getEpochSecond());
     }
 
     @Transactional
@@ -74,15 +88,27 @@ public class QrLoginService {
         requireQrLoginEnabled();
         QrLoginChallenge challenge = findForBrowser(challengeId, browserSecret);
         expireIfNeeded(challenge);
+        if ("CONSUMED".equals(challenge.status)) {
+            require(challenge.exchangeSessionId != null,
+                    409, "La sesión QR ya fue consumida");
+            String existingToken = auth.reissueSessionToken(challenge.exchangeSessionId);
+            require(existingToken != null, 409,
+                    "La sesión creada por este QR ya no está disponible");
+            return existingToken;
+        }
         require("APPROVED".equals(challenge.status) && challenge.approvedUserId != null,
                 409, "El inicio de sesión todavía no ha sido aprobado");
         UserAccount user = entityManager.find(UserAccount.class, challenge.approvedUserId);
         require(user != null && user.enabled && !user.blocked && user.emailVerified,
                 403, "La cuenta ya no puede iniciar sesión");
+        String token = auth.createQrWebSession(user, challenge.deviceName);
+        String sessionId = auth.sessionIdFromToken(token);
+        require(sessionId != null, 500, "No se pudo identificar la sesión web creada");
         challenge.status = "CONSUMED";
-        challenge.consumedAt = LocalDateTime.now();
+        challenge.consumedAt = Instant.now();
+        challenge.exchangeSessionId = sessionId;
         entityManager.merge(challenge);
-        return auth.createQrWebSession(user, challenge.deviceName);
+        return token;
     }
 
     @Transactional
@@ -98,11 +124,37 @@ public class QrLoginService {
         expireIfNeeded(challenge);
         require("PENDING".equals(challenge.status), 409,
                 "Este código ya fue aprobado, consumido o expiró");
+        String mobileSessionId = auth.sessionIdFromToken(mobileToken);
+        require(mobileSessionId != null, 401, "Sesión móvil no válida");
         challenge.status = "APPROVED";
         challenge.approvedUserId = user.id;
-        challenge.approvedAt = LocalDateTime.now();
+        challenge.approvedAt = Instant.now();
+        challenge.approvedMobileSessionId = mobileSessionId;
         entityManager.merge(challenge);
         return Map.of("success", true, "message", "Inicio de sesión web aprobado");
+    }
+
+    @Transactional
+    public Map<String, Object> reject(String mobileToken, String challengeId, String secret) {
+        requireQrLoginEnabled();
+        require(auth.isMobileSession(mobileToken), 403,
+                "Rechaza el inicio únicamente desde una sesión de la app móvil");
+        UserAccount user = auth.currentUser(mobileToken)
+                .orElseThrow(() -> error(401, "Autenticación requerida"));
+        require(user.emailVerified, 403, "Verifica el correo antes de vincular dispositivos");
+        QrLoginChallenge challenge = find(challengeId);
+        verifySecret(challenge.qrSecretHash, secret);
+        expireIfNeeded(challenge);
+        require("PENDING".equals(challenge.status), 409,
+                "Este código ya fue aprobado, rechazado, consumido o expiró");
+        String mobileSessionId = auth.sessionIdFromToken(mobileToken);
+        require(mobileSessionId != null, 401, "Sesión móvil no válida");
+        challenge.status = "REJECTED";
+        challenge.rejectedUserId = user.id;
+        challenge.rejectedAt = Instant.now();
+        challenge.rejectedMobileSessionId = mobileSessionId;
+        entityManager.merge(challenge);
+        return Map.of("success", true, "message", "Inicio de sesión web rechazado");
     }
 
     @Transactional
@@ -121,7 +173,7 @@ public class QrLoginService {
         return Map.of(
                 "success", true,
                 "deviceName", challenge.deviceName == null ? "Navegador web" : challenge.deviceName,
-                "expiresAt", challenge.expiresAt.toEpochSecond(java.time.ZoneOffset.UTC));
+                "expiresAt", challenge.expiresAt.getEpochSecond());
     }
 
     public boolean isEnabled() {
@@ -171,9 +223,18 @@ public class QrLoginService {
 
     private void expireIfNeeded(QrLoginChallenge challenge) {
         if (("PENDING".equals(challenge.status) || "APPROVED".equals(challenge.status))
-                && !challenge.expiresAt.isAfter(LocalDateTime.now())) {
+                && !challenge.expiresAt.isAfter(Instant.now())) {
             challenge.status = "EXPIRED";
             entityManager.merge(challenge);
+        }
+    }
+
+    private static String normalizedGenerationId(String value) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return UUID.fromString(value.trim()).toString();
+        } catch (IllegalArgumentException exception) {
+            return null;
         }
     }
 

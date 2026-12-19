@@ -6,6 +6,7 @@ type ProxyOptions = {
   cookieHeader?: string;
   qrPollSecret?: string;
   qrDeviceName?: string;
+  qrBrowserGeneration?: string;
   timeoutMs?: number;
 };
 
@@ -123,6 +124,9 @@ export async function proxyAuthRequest(
     }
     if (options.qrDeviceName) {
       headers["X-QR-Device-Name"] = options.qrDeviceName;
+    }
+    if (options.qrBrowserGeneration) {
+      headers["X-QR-Browser-Generation"] = options.qrBrowserGeneration;
     }
 
     backendResponse = await fetch(backendUrl, {

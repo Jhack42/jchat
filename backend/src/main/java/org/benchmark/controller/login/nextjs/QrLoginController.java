@@ -26,7 +26,8 @@ public class QrLoginController {
     @Path("/start")
     public Response start(@Context HttpHeaders headers) {
         QrLoginService.StartedChallenge challenge = qrLoginService.start(
-                headers.getHeaderString("X-QR-Device-Name"));
+                headers.getHeaderString("X-QR-Device-Name"),
+                headers.getHeaderString("X-QR-Browser-Generation"));
         return Response.ok(challenge)
                 .header("Cache-Control", "no-store")
                 .build();

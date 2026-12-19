@@ -206,7 +206,7 @@ object JChatApi {
             ?.take(180)
             ?: "Comprueba el dominio, el puerto y que el servidor esté activo."
         throw IllegalStateException(
-            "No se pudo conectar con el backend por HTTPS ni HTTP. $detail",
+            "No se pudo conectar con el backend por HTTPS. HTTP no está permitido en producción. $detail",
             lastError
         )
     }
@@ -770,6 +770,21 @@ object JChatApi {
         return request(
             serverUrl = serverUrl,
             path = "/api/mobile/auth/qr/approve",
+            method = "POST",
+            token = token,
+            body = JSONObject().put("challengeId", challengeId).put("secret", secret)
+        ).optString("message")
+    }
+
+    suspend fun rejectQr(
+        serverUrl: String,
+        token: String,
+        challengeId: String,
+        secret: String
+    ): String {
+        return request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/qr/reject",
             method = "POST",
             token = token,
             body = JSONObject().put("challengeId", challengeId).put("secret", secret)

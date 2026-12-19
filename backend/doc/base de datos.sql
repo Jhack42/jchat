@@ -476,14 +476,23 @@ CREATE TABLE qr_login_challenges (
     challenge_id       VARCHAR(36) PRIMARY KEY,
     qr_secret_hash     BYTEA NOT NULL,
     browser_secret_hash BYTEA NOT NULL,
-    expires_at         TIMESTAMP NOT NULL,
-    created_at         TIMESTAMP NOT NULL DEFAULT now(),
+    expires_at         TIMESTAMPTZ NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     status             VARCHAR(16) NOT NULL
-                       CHECK (status IN ('PENDING', 'APPROVED', 'CONSUMED', 'EXPIRED')),
+                       CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CONSUMED', 'EXPIRED')),
     approved_user_id   BIGINT REFERENCES public."user"(id) ON DELETE CASCADE,
-    approved_at        TIMESTAMP,
-    consumed_at        TIMESTAMP,
-    device_name        VARCHAR(120)
+    approved_at        TIMESTAMPTZ,
+    consumed_at        TIMESTAMPTZ,
+    device_name        VARCHAR(120),
+    rejected_user_id   BIGINT REFERENCES public."user"(id) ON DELETE CASCADE,
+    rejected_at        TIMESTAMPTZ,
+    approved_mobile_session_id  VARCHAR(36)
+                         REFERENCES auth_sessions(jti) ON DELETE SET NULL,
+    rejected_mobile_session_id  VARCHAR(36)
+                         REFERENCES auth_sessions(jti) ON DELETE SET NULL,
+    exchange_session_id VARCHAR(36)
+                         REFERENCES auth_sessions(jti) ON DELETE SET NULL,
+    browser_generation_id VARCHAR(36)
 );
 
 CREATE INDEX idx_qr_login_challenges_expiration

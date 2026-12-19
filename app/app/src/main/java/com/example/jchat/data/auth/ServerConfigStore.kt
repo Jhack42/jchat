@@ -58,11 +58,15 @@ class ServerConfigStore(context: Context) {
                 "El servidor debe usar HTTP o HTTPS."
             }
             val address = if (explicitScheme == null) input else input.substringAfter("://")
-            val schemes = when (explicitScheme) {
-                "http" -> listOf("http", "https")
-                "https" -> listOf("https", "http")
-                else -> listOf("https", "http")
-            }
+            val schemes =
+                if (explicitScheme == "http") {
+                    require(BuildConfig.DEBUG) {
+                        "HTTP solo está permitido en compilaciones de desarrollo."
+                    }
+                    listOf("http")
+                } else {
+                    listOf("https")
+                }
 
             return schemes.map { scheme ->
                 val uri = try {
@@ -70,7 +74,12 @@ class ServerConfigStore(context: Context) {
                 } catch (exception: IllegalArgumentException) {
                     throw IllegalArgumentException("La dirección del servidor no es válida.", exception)
                 }
-                require(uri.host != null && uri.rawUserInfo == null) {
+                val hostIsValid =
+                    uri.host != null ||
+                        (!uri.rawAuthority.isNullOrBlank() &&
+                            uri.rawAuthority.contains('_') &&
+                            uri.rawUserInfo == null)
+                require(hostIsValid && uri.rawUserInfo == null) {
                     "Escribe un dominio válido sin usuario ni contraseña."
                 }
                 require(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") {

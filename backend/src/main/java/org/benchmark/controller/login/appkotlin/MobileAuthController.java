@@ -132,6 +132,24 @@ public class MobileAuthController {
         }
     }
 
+    @POST
+    @Path("/qr/reject")
+    public Response rejectQrLogin(@Context HttpHeaders headers, QrApprovalRequest request) {
+        String token = support.bearerToken(headers);
+        if (token == null) {
+            return support.error(401, "Autenticación requerida");
+        }
+        try {
+            return Response.ok(qrLoginService.reject(token,
+                    request == null ? null : request.challengeId(),
+                    request == null ? null : request.secret())).build();
+        } catch (jakarta.ws.rs.WebApplicationException e) {
+            return e.getResponse();
+        } catch (AuthService.AuthException e) {
+            return support.error(e.status(), e.getMessage());
+        }
+    }
+
     public record QrApprovalRequest(String challengeId, String secret) {
     }
 

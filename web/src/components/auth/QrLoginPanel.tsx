@@ -34,14 +34,16 @@ async function readResult(response: Response): Promise<ApiResult> {
 export function QrLoginPanel() {
   const router = useTransitionRouter();
   const qrContainerRef = useRef<HTMLDivElement>(null);
+  const startRequestRef = useRef(0);
   const [challenge, setChallenge] = useState<QrChallenge | null>(null);
-  const [status, setStatus] = useState<"loading" | "pending" | "approved" | "expired">("loading");
+  const [status, setStatus] = useState<"loading" | "pending" | "approved" | "rejected" | "expired">("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
   const [secondsRemaining, setSecondsRemaining] = useState(0);
 
   useEffect(() => {
     let active = true;
+    const requestId = ++startRequestRef.current;
 
     async function createChallenge() {
       setStatus("loading");
@@ -60,7 +62,7 @@ export function QrLoginPanel() {
               ? result.message
               : response.statusText || String(response.status);
           if ([401, 404, 410].includes(response.status)) {
-            if (active) {
+            if (active && requestId === startRequestRef.current) {
               setStatus("expired");
               setErrorMessage(message);
             }
@@ -76,7 +78,7 @@ export function QrLoginPanel() {
           throw new Error("El servidor no devolvió los datos necesarios para el QR.");
         }
 
-        if (!active) return;
+        if (!active || requestId !== startRequestRef.current) return;
         setChallenge({
           challengeId: result.challengeId,
           secret: result.secret,
@@ -85,7 +87,7 @@ export function QrLoginPanel() {
         setStatus("pending");
         setSecondsRemaining(Math.max(0, result.expiresAt - Math.floor(Date.now() / 1000)));
       } catch (error) {
-        if (!active) return;
+        if (!active || requestId !== startRequestRef.current) return;
         setErrorMessage(error instanceof Error ? error.message : String(error));
         setStatus("expired");
       }
@@ -226,6 +228,14 @@ export function QrLoginPanel() {
           return;
         }
 
+        if (result.status === "REJECTED") {
+          if (active) {
+            setStatus("rejected");
+            setErrorMessage("El inicio de sesión fue rechazado desde el dispositivo móvil.");
+          }
+          return;
+        }
+
         if (result.status !== "PENDING") {
           if (active) {
             setStatus("expired");
@@ -277,13 +287,18 @@ export function QrLoginPanel() {
           Inicio aprobado, entrando…
         </p>
       )}
+      {status === "rejected" && (
+        <p aria-live="polite" className="mt-3 text-sm font-medium text-amber-600">
+          Inicio rechazado desde tu dispositivo móvil
+        </p>
+      )}
 
       {errorMessage && (
         <p aria-live="polite" className="mt-4 max-w-sm text-sm text-rose-600">
           {errorMessage}
         </p>
       )}
-      {status === "expired" && (
+      {(status === "expired" || status === "rejected") && (
         <button
           className="mt-4 inline-flex h-10 items-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white transition hover:bg-indigo-700"
           onClick={() => setGeneration((value) => value + 1)}

@@ -417,7 +417,25 @@ fun LinkedDevicesScreen(serverUrl: String, token: String) {
                 }) { Text("Vincular dispositivo") }
             },
             dismissButton = {
-                OutlinedButton(onClick = { approval = null }) { Text("Cancelar") }
+                OutlinedButton(onClick = {
+                    approval = null
+                    scanning = true
+                    scope.launch {
+                        try {
+                            feedback = JChatApi.rejectQr(
+                                serverUrl,
+                                token,
+                                prompt.qr.challengeId,
+                                prompt.qr.secret
+                            )
+                            refresh += 1
+                        } catch (rejectError: Exception) {
+                            error = rejectError.message ?: "No se pudo rechazar el acceso."
+                        } finally {
+                            scanning = false
+                        }
+                    }
+                }) { Text("Rechazar") }
             }
         )
     }

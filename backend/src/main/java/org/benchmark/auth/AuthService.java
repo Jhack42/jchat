@@ -489,6 +489,45 @@ public class AuthService {
                 && session.expiresAt.isAfter(LocalDateTime.now());
     }
 
+    public String sessionIdFromToken(String token) {
+        if (token == null || token.isBlank()) return null;
+        return tokenService.verify(token)
+                .map(claims -> claims.get("jti") instanceof String sessionId ? sessionId : null)
+                .orElse(null);
+    }
+
+    @Transactional
+    public String reissueSessionToken(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return null;
+        AuthSession session = entityManager.find(AuthSession.class, sessionId);
+        if (session == null || session.revoked
+                || !session.expiresAt.isAfter(LocalDateTime.now())
+                || !"WEB".equals(session.deviceType)) {
+            return null;
+        }
+        UserAccount user = entityManager.find(UserAccount.class, session.userId);
+        if (user == null || !user.enabled || user.blocked || !user.emailVerified) {
+            return null;
+        }
+
+        Instant now = Instant.now();
+        Map<String, Object> claims = new LinkedHashMap<>();
+        claims.put("iss", tokenService.issuer());
+        claims.put("sub", session.identityId == null
+                ? user.id.toString()
+                : session.identityId.toString());
+        claims.put("account_id", user.id.toString());
+        claims.put("aud", session.identityId == null ? "jchat-migration" : "jchat-api");
+        claims.put("email", user.email);
+        claims.put("groups", rolesFor(user.id));
+        claims.put("typ", "access");
+        claims.put("client_type", "WEB");
+        claims.put("iat", now.getEpochSecond());
+        claims.put("exp", session.expiresAt.atZone(java.time.ZoneOffset.UTC).toEpochSecond());
+        claims.put("jti", session.id);
+        return tokenService.sign(claims);
+    }
+
     @Transactional
     public List<Map<String, Object>> linkedDevices(String token) {
         UserAccount user = currentUser(token)
