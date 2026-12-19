@@ -134,7 +134,10 @@ public class MobileAuthController {
                     "realtimeGatewayReached", revocation.gatewayReached(),
                     "realtimeDisconnected", revocation.disconnected(),
                     "realtimeHttpStatus", revocation.httpStatus(),
-                    "realtimeResponse", revocation.response())).build();
+                    "realtimeResponse", revocation.response(),
+                    "realtimeAdminTokenConfigured", revocation.adminTokenConfigured(),
+                    "realtimeBaseUrl", revocation.baseUrl(),
+                    "realtimeReason", revocation.reason())).build();
         } catch (IllegalArgumentException e) {
             return support.error(400, "Identificador de sesión inválido");
         } catch (AuthService.AuthException e) {

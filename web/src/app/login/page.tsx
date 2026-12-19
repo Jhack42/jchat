@@ -204,6 +204,14 @@ export default function LoginPage() {
 
   useEffect(() => {
     const url = new URL(window.location.href);
+    if (url.searchParams.get("reason") === "session_revoked") {
+      sileo.error({
+        title: "Sesión cerrada",
+        description: "Esta sesión fue cerrada desde otro dispositivo.",
+      });
+      router.replace("/login");
+      return;
+    }
     if (url.searchParams.get("oauth") === "success") {
       sileo.success({ title: "Sesión iniciada con Google" });
       transitionRouter.replace("/");

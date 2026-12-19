@@ -22,9 +22,23 @@ public class RealtimeRevocationService {
     @ConfigProperty(name = "realtime.admin.token")
     Optional<String> realtimeAdminToken = Optional.empty();
 
-    public record RevocationResult(boolean gatewayReached, int disconnected, int httpStatus, String response) {
+    public record RevocationResult(
+            boolean gatewayReached,
+            int disconnected,
+            int httpStatus,
+            String response,
+            boolean adminTokenConfigured,
+            String baseUrl,
+            String reason) {
         public static RevocationResult skipped() {
-            return new RevocationResult(false, 0, 0, "gateway not configured");
+            return new RevocationResult(
+                    false,
+                    0,
+                    0,
+                    "gateway not configured",
+                    false,
+                    "http://127.0.0.1:9020",
+                    "gateway not configured");
         }
     }
 
@@ -32,16 +46,17 @@ public class RealtimeRevocationService {
         if (identityId == null || deviceId == null
                 || realtimeAdminToken == null || realtimeAdminToken.isEmpty()) {
             LOG.warnf(
-                    "Realtime revocation skipped: identityId=%s deviceId=%s adminTokenConfigured=%s",
+                    "Realtime revocation skipped: identityId=%s deviceId=%s adminTokenConfigured=%s baseUrl=%s",
                     identityId,
                     deviceId,
-                    realtimeAdminToken != null && !realtimeAdminToken.isEmpty());
+                    realtimeAdminToken != null && !realtimeAdminToken.isEmpty(),
+                    realtimeBaseUrl);
             return RevocationResult.skipped();
         }
         String token = realtimeAdminToken.get();
         if (token.length() < 32) {
-            LOG.warn("Realtime revocation skipped: admin token is too short");
-            return RevocationResult.skipped();
+            LOG.warnf("Realtime revocation skipped: admin token length=%d baseUrl=%s", token.length(), realtimeBaseUrl);
+            return new RevocationResult(false, 0, 0, "admin token too short", true, realtimeBaseUrl, "admin token too short");
         }
         URI uri;
         try {
@@ -49,7 +64,7 @@ public class RealtimeRevocationService {
                     "/admin/v1/devices/" + identityId + "/" + deviceId + "/disconnect");
         } catch (RuntimeException exception) {
             LOG.warnf("Realtime revocation URL is invalid: baseUrl=%s", realtimeBaseUrl);
-            return RevocationResult.skipped();
+            return new RevocationResult(false, 0, 0, "invalid base URL", true, realtimeBaseUrl, "invalid base URL");
         }
         try {
             HttpResponse<String> response = HttpClient.newBuilder()
@@ -64,12 +79,20 @@ public class RealtimeRevocationService {
                             HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() >= 300) {
                 LOG.warnf(
-                        "Realtime revocation failed: identityId=%s deviceId=%s endpoint=%s httpStatus=%d",
+                        "Realtime revocation failed: identityId=%s deviceId=%s endpoint=%s httpStatus=%d response=%s",
                         identityId,
                         deviceId,
                         uri,
-                        response.statusCode());
-                return new RevocationResult(true, 0, response.statusCode(), response.body());
+                        response.statusCode(),
+                        response.body());
+                return new RevocationResult(
+                        true,
+                        0,
+                        response.statusCode(),
+                        response.body(),
+                        true,
+                        realtimeBaseUrl,
+                        "gateway returned an error");
             }
             LOG.infof(
                     "Realtime revocation sent: identityId=%s deviceId=%s endpoint=%s httpStatus=%d response=%s",
@@ -86,7 +109,12 @@ public class RealtimeRevocationService {
                     true,
                     disconnected,
                     response.statusCode(),
-                    response.body());
+                    response.body(),
+                    true,
+                    realtimeBaseUrl,
+                    disconnected > 0
+                            ? "gateway disconnected the frontend"
+                            : "gateway accepted revocation but frontend socket was not active");
         } catch (Exception exception) {
             LOG.warnf(
                     exception,
@@ -94,7 +122,14 @@ public class RealtimeRevocationService {
                     identityId,
                     deviceId,
                     uri);
-            return new RevocationResult(false, 0, 0, exception.getClass().getSimpleName() + ": " + exception.getMessage());
+            return new RevocationResult(
+                    false,
+                    0,
+                    0,
+                    exception.getClass().getSimpleName() + ": " + exception.getMessage(),
+                    true,
+                    realtimeBaseUrl,
+                    "gateway unreachable");
         }
     }
 }

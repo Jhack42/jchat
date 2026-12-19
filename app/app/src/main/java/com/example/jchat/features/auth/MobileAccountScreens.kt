@@ -523,6 +523,21 @@ fun LinkedDevicesScreen(
                                                 append(device.sessionId)
                                                 append('\n')
                                                 append("La sesión no dejó de aparecer después de 10 segundos.")
+                                                append('\n')
+                                                append("Realtime token configurado: ")
+                                                append(if (unlinkResponse.optBoolean("realtimeAdminTokenConfigured", false)) "sí" else "no")
+                                                append('\n')
+                                                append("Realtime base URL: ")
+                                                append(unlinkResponse.optString("realtimeBaseUrl"))
+                                                append('\n')
+                                                append("Realtime motivo: ")
+                                                append(unlinkResponse.optString("realtimeReason"))
+                                                append('\n')
+                                                append("Realtime gateway alcanzable: ")
+                                                append(if (unlinkResponse.optBoolean("realtimeGatewayReached", false)) "sí" else "no")
+                                                append('\n')
+                                                append("Realtime HTTP: ")
+                                                append(unlinkResponse.optInt("realtimeHttpStatus", 0))
                                             }
                                         }
                                     } catch (unlinkError: Exception) {
