@@ -103,4 +103,30 @@ class IdentityErrorDiagnosticsTest {
         assertTrue(diagnostic.contains("database failure"))
         assertFalse(diagnostic.contains("sensitive-token"))
     }
+
+    @Test
+    fun sessionErrorDiagnosticExplainsWhyLoginWasShownAndRedactsSecrets() {
+        val failure = JChatApiException(
+            statusCode = 401,
+            responseBody = """{"message":"session revoked","access_token":"sensitive-token"}""",
+            message = "Session rejected: Bearer sensitive-token",
+            method = "GET",
+            path = "/api/identities/current"
+        )
+
+        val diagnostic = buildSessionErrorDiagnostic(
+            serverUrl = "https://jchat.example.com",
+            operation = "Consultar identidad para restaurar la sesión",
+            reason = "server_rejected_active_session",
+            failure = failure,
+            nextAction = "cleared_saved_token_and_returned_to_login"
+        )
+
+        assertTrue(diagnostic.contains("operation=GET /api/identities/current"))
+        assertTrue(diagnostic.contains("reason=server_rejected_active_session"))
+        assertTrue(diagnostic.contains("next_action=cleared_saved_token_and_returned_to_login"))
+        assertTrue(diagnostic.contains("http_status=401"))
+        assertTrue(diagnostic.contains("session revoked"))
+        assertFalse(diagnostic.contains("sensitive-token"))
+    }
 }

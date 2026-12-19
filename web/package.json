@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start --hostname 0.0.0.0 --port 3016",
     "lint": "eslint",
-    "test:realtime": "vitest run src/lib/realtime/WebRealtimeClient.test.ts"
+    "test:realtime": "vitest run src/lib/realtime"
   },
   "dependencies": {
     "lucide-react": "^1.90.0",
@@ -27,6 +27,7 @@
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
+    "fake-indexeddb": "^6.2.9",
     "tailwindcss": "4.3.3",
     "typescript": "^5",
     "vitest": "^5.1.2"

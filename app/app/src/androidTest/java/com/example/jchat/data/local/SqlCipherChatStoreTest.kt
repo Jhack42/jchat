@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import com.example.jchat.data.auth.IdentityKeyService
+import com.example.jchat.data.auth.IdentityRef
 import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.ConversationSettings
@@ -21,6 +22,265 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class SqlCipherChatStoreTest {
+    @Test
+    fun operationIdMigrationBackfillsOldMessagesWithoutDeletingThem() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        System.loadLibrary("sqlcipher")
+        val databaseFile = File(context.cacheDir, "operation-migration-${UUID.randomUUID()}.db")
+        val database = SQLiteDatabase.openOrCreateDatabase(
+            databaseFile,
+            ByteArray(32) { 5 },
+            null,
+            null,
+            null
+        )
+        try {
+            database.execSQL(
+                "CREATE TABLE messages(message_id TEXT PRIMARY KEY NOT NULL, plaintext TEXT NOT NULL)"
+            )
+            database.execSQL(
+                "INSERT INTO messages(message_id, plaintext) VALUES ('old-message', 'contenido antiguo')"
+            )
+
+            migrateMessageOperationId(database)
+
+            database.rawQuery(
+                "SELECT operation_id, plaintext FROM messages WHERE message_id = 'old-message'",
+                null
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("old-message", cursor.getString(0))
+                assertEquals("contenido antiguo", cursor.getString(1))
+            }
+        } finally {
+            database.close()
+            databaseFile.delete()
+        }
+    }
+
+    @Test
+    fun persistsOperationIdAcrossReopenAndPendingRetry() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val messageId = UUID.randomUUID().toString()
+        val operationId = UUID.randomUUID().toString()
+
+        store.open()
+        val conversationId = store.startDirectConversation(
+            serverOrigin,
+            "remote-user",
+            "Contacto",
+            accountId
+        )
+        assertTrue(
+            store.saveMessage(
+                messageId = messageId,
+                operationId = operationId,
+                conversationId = conversationId,
+                senderIdentityRef = "local",
+                createdAt = 1234L,
+                plaintext = "mensaje",
+                encryptedEnvelope = byteArrayOf(1),
+                deliveryState = "PENDING",
+                isMine = true
+            )
+        )
+        assertEquals(
+            operationId,
+            store.pendingPackets().single { it.messageId == messageId }.operationId
+        )
+        store.close()
+
+        val reopened = SqlCipherChatStore(context)
+        reopened.open()
+        val pending = reopened.pendingPackets().single { it.messageId == messageId }
+        assertEquals(operationId, pending.operationId)
+        assertFalse(
+            reopened.saveMessage(
+                messageId = UUID.randomUUID().toString(),
+                operationId = operationId,
+                conversationId = conversationId,
+                senderIdentityRef = "local",
+                createdAt = 1235L,
+                plaintext = "duplicado",
+                encryptedEnvelope = byteArrayOf(2),
+                deliveryState = "PENDING",
+                isMine = true
+            )
+        )
+        reopened.close()
+    }
+
+    @Test
+    fun migratesOnlyVerifiedLegacyConversationAndPreservesMessageState() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val localIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 1 })
+        val peerIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 2 })
+        val legacyConversationId = UUID.randomUUID().toString()
+        val messageId = UUID.randomUUID().toString()
+        val canonicalId = IdentityRef.directConversationId(
+            serverOrigin,
+            localIdentityRef,
+            peerIdentityRef
+        )
+
+        store.open()
+        store.saveServer(serverOrigin, null, null)
+        store.saveConversation(
+            conversationId = legacyConversationId,
+            routeServerOrigin = serverOrigin,
+            kind = "DIRECT",
+            title = "Contacto",
+            remoteUserId = "remote-user",
+            localAccountId = accountId
+        )
+        store.saveConversationMember(legacyConversationId, localIdentityRef, serverOrigin)
+        store.saveConversationMember(legacyConversationId, peerIdentityRef, serverOrigin)
+        store.saveMessage(
+            messageId = messageId,
+            conversationId = legacyConversationId,
+            senderIdentityRef = peerIdentityRef,
+            createdAt = 1234L,
+            plaintext = "mensaje histórico",
+            encryptedEnvelope = byteArrayOf(1),
+            deliveryState = "DELIVERED",
+            isMine = false
+        )
+        store.markMessageRead(messageId, 5678L)
+
+        val issues = store.migrateLegacyDirectConversations(
+            serverOrigin,
+            accountId,
+            "remote-user",
+            localIdentityRef,
+            peerIdentityRef
+        )
+
+        assertTrue(issues.isEmpty())
+        assertEquals(canonicalId, store.conversationIdForMessage(messageId))
+        val migratedMessage = store.messages(canonicalId, accountId).single()
+        assertEquals("mensaje histórico", migratedMessage.plaintext)
+        assertEquals("DELIVERED", migratedMessage.deliveryState)
+        assertEquals(5678L, migratedMessage.readAt)
+        assertEquals(listOf(canonicalId), store.conversations(accountId).map { it.id })
+        store.close()
+    }
+
+    @Test
+    fun mergesVerifiedLegacyConversationIntoExistingCanonicalConversation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val localIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 6 })
+        val peerIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 7 })
+        val legacyConversationId = UUID.randomUUID().toString()
+        val canonicalId = IdentityRef.directConversationId(
+            serverOrigin,
+            localIdentityRef,
+            peerIdentityRef
+        )
+        val legacyMessageId = UUID.randomUUID().toString()
+        val canonicalMessageId = UUID.randomUUID().toString()
+
+        store.open()
+        store.saveServer(serverOrigin, null, null)
+        listOf(legacyConversationId, canonicalId).forEach { id ->
+            store.saveConversation(
+                conversationId = id,
+                routeServerOrigin = serverOrigin,
+                kind = "DIRECT",
+                title = "Contacto",
+                remoteUserId = "remote-user",
+                localAccountId = accountId
+            )
+            store.saveConversationMember(id, localIdentityRef, serverOrigin)
+            store.saveConversationMember(id, peerIdentityRef, serverOrigin)
+        }
+        store.saveMessage(
+            messageId = legacyMessageId,
+            conversationId = legacyConversationId,
+            senderIdentityRef = peerIdentityRef,
+            createdAt = 1234L,
+            plaintext = "mensaje antiguo",
+            encryptedEnvelope = byteArrayOf(1),
+            deliveryState = "DELIVERED",
+            isMine = false
+        )
+        store.saveMessage(
+            messageId = canonicalMessageId,
+            conversationId = canonicalId,
+            senderIdentityRef = peerIdentityRef,
+            createdAt = 2345L,
+            plaintext = "mensaje canónico",
+            encryptedEnvelope = byteArrayOf(2),
+            deliveryState = "SENT",
+            isMine = true
+        )
+
+        val issues = store.migrateLegacyDirectConversations(
+            serverOrigin,
+            accountId,
+            "remote-user",
+            localIdentityRef,
+            peerIdentityRef
+        )
+
+        assertTrue(issues.isEmpty())
+        assertEquals(
+            setOf(legacyMessageId, canonicalMessageId),
+            store.messages(canonicalId, accountId).map { it.id }.toSet()
+        )
+        assertEquals(
+            setOf("DELIVERED", "SENT"),
+            store.messages(canonicalId, accountId).map { it.deliveryState }.toSet()
+        )
+        assertEquals(listOf(canonicalId), store.conversations(accountId).map { it.id })
+        store.close()
+    }
+
+    @Test
+    fun leavesLegacyConversationUnchangedWhenParticipantsCannotBeProven() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val localIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 3 })
+        val peerIdentityRef = IdentityRef.fromPublicKey(ByteArray(32) { 4 })
+        val legacyConversationId = UUID.randomUUID().toString()
+
+        store.open()
+        store.saveServer(serverOrigin, null, null)
+        store.saveConversation(
+            conversationId = legacyConversationId,
+            routeServerOrigin = serverOrigin,
+            kind = "DIRECT",
+            title = "Sin participantes verificables",
+            remoteUserId = "remote-user",
+            localAccountId = accountId
+        )
+        val issues = store.migrateLegacyDirectConversations(
+            serverOrigin,
+            accountId,
+            "remote-user",
+            localIdentityRef,
+            peerIdentityRef
+        )
+
+        assertEquals(1, issues.size)
+        assertEquals(legacyConversationId, issues.single().conversationId)
+        assertEquals(
+            listOf(legacyConversationId),
+            store.conversations(accountId).map { it.id }
+        )
+        store.close()
+    }
+
     @Test
     fun persistsAndClearsLocalProfilePhotoReference() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

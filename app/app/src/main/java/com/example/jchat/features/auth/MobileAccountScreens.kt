@@ -66,18 +66,28 @@ fun MobileAccountScreen(
     serverUrl: String,
     serverConnected: Boolean,
     loginNotice: String? = null,
+    loginDiagnostic: String? = null,
     onConfigureServer: () -> Unit,
     onLoggedIn: (MobileAccountSession) -> Unit,
     onCancel: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
+    var diagnosticCopied by remember(loginDiagnostic) { mutableStateOf(false) }
     var googleEnabled by remember(serverUrl) { mutableStateOf(false) }
     var googleConfigMessage by remember(serverUrl) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
 
     LaunchedEffect(serverUrl, serverConnected) {
         googleEnabled = false
@@ -146,6 +156,47 @@ fun MobileAccountScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+                loginDiagnostic?.let { diagnostic ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        )
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "Diagnóstico del cierre de sesión",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                "Incluye el paso que falló, la respuesta del servidor y los detalles técnicos. " +
+                                    "Los tokens y secretos se ocultan.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            TextButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(diagnostic))
+                                    diagnosticCopied = true
+                                }
+                            ) {
+                                MaterialSymbol(
+                                    if (diagnosticCopied) "check" else "content_copy",
+                                    size = 18.sp,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    if (diagnosticCopied) "  Diagnóstico copiado"
+                                    else "  Copiar diagnóstico",
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = email,

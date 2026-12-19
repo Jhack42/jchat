@@ -489,6 +489,21 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         ensureLocalRealtimeIdentity()
         val route = ensureRealtimeRouteForUser(serverOrigin, remoteUserId)
         val conversationId = withContext(Dispatchers.IO) {
+            if (!localIdentityRef.isNullOrBlank() && !route?.identityRef.isNullOrBlank()) {
+                store.migrateLegacyDirectConversations(
+                    serverOrigin,
+                    localAccountId,
+                    remoteUserId,
+                    localIdentityRef.orEmpty(),
+                    route?.identityRef.orEmpty()
+                ).forEach { issue ->
+                    Log.w(
+                        TAG,
+                        "CONVERSATION_MIGRATION_SKIPPED conversation_id=${issue.conversationId} " +
+                            "reason=${issue.reason}"
+                    )
+                }
+            }
             val id = store.startDirectConversation(
                 serverOrigin = serverOrigin,
                 remoteUserId = remoteUserId,
@@ -2928,6 +2943,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 )
                 val inserted = store.saveMessage(
                     messageId = messageId,
+                    operationId = messageId,
                     conversationId = conversationId,
                     senderIdentityRef = "local",
                     senderDeviceId = senderDeviceId,
@@ -2991,7 +3007,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         encryptedPayload = Base64.getUrlEncoder().withoutPadding()
                             .encodeToString(payload),
                         clientCreatedAt = createdAt,
-                        senderSequence = senderSequence
+                        senderSequence = senderSequence,
+                        operationId = messageId
                     )
                     when (result) {
                         is RealtimeSendResult.Acknowledged -> {
@@ -3439,6 +3456,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     if (sticker == null && gif == null) {
                         messageInserted = store.saveMessage(
                             messageId = event.messageId,
+                            operationId = event.operationId,
                             conversationId = conversation.id,
                             senderIdentityRef = event.senderIdentityId,
                             senderDeviceId = event.senderDeviceId,
@@ -3471,6 +3489,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         try {
                             val stored = store.saveMessage(
                                 messageId = event.messageId,
+                                operationId = event.operationId,
                                 conversationId = conversation.id,
                                 senderIdentityRef = event.senderIdentityId,
                                 senderDeviceId = event.senderDeviceId,
@@ -3526,6 +3545,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         try {
                             val stored = store.saveMessage(
                                 messageId = event.messageId,
+                                operationId = event.operationId,
                                 conversationId = conversation.id,
                                 senderIdentityRef = event.senderIdentityId,
                                 senderDeviceId = event.senderDeviceId,
@@ -3862,7 +3882,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         Base64.getUrlEncoder().withoutPadding()
                             .encodeToString(payload),
                         packet.createdAt,
-                        packet.senderSequence ?: 0L
+                        packet.senderSequence ?: 0L,
+                        packet.operationId
                     )
                     when (result) {
                         is RealtimeSendResult.Acknowledged -> {

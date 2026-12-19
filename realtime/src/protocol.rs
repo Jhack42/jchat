@@ -534,6 +534,38 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgment_binds_operation_and_exact_recipient_device() {
+        let message_id = Uuid::from_u128(1);
+        let operation_id = Uuid::from_u128(6);
+        let recipient_identity_id = Uuid::from_u128(4);
+        let recipient_device_id = Uuid::from_u128(5);
+        let payload = ServerEvent::Acknowledgment {
+            message_id,
+            operation_id,
+            sender_identity_id: Uuid::from_u128(2),
+            sender_device_id: Uuid::from_u128(3),
+            recipient_identity_id,
+            recipient_device_id,
+            status: "delivered",
+            accepted_at: None,
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&payload).unwrap();
+
+        assert_eq!(decoded["message_id"], message_id.to_string());
+        assert_eq!(decoded["operation_id"], operation_id.to_string());
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            recipient_identity_id.to_string()
+        );
+        assert_eq!(
+            decoded["recipient_device_id"],
+            recipient_device_id.to_string()
+        );
+        assert_eq!(decoded["status"], "delivered");
+    }
+
+    #[test]
     fn read_event_keeps_message_and_sender_identifiers() {
         let message_id = Uuid::from_u128(1);
         let sender_identity_id = Uuid::from_u128(2);
@@ -556,6 +588,9 @@ mod tests {
             sender_identity_id.to_string()
         );
         assert_eq!(decoded["sender_device_id"], sender_device_id.to_string());
+        assert_eq!(decoded["operation_id"], message_id.to_string());
+        assert_eq!(decoded["recipient_identity_id"], Uuid::from_u128(4).to_string());
+        assert_eq!(decoded["recipient_device_id"], Uuid::from_u128(5).to_string());
     }
 
     #[test]

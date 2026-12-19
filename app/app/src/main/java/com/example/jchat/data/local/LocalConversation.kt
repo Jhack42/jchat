@@ -100,6 +100,7 @@ data class ConversationSettings(
 
 data class PendingPacket(
     val messageId: String,
+    val operationId: String,
     val conversationId: String,
     val routeServerOrigin: String,
     val encryptedEnvelope: ByteArray,
@@ -108,4 +109,9 @@ data class PendingPacket(
     val recipientIdentityId: String?,
     val recipientDeviceId: String?,
     val remoteUserId: String?
+)
+
+data class ConversationMigrationIssue(
+    val conversationId: String,
+    val reason: String
 )

@@ -17,6 +17,20 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal fun migrateMessageOperationId(database: SQLiteDatabase) {
+    val columns = database.rawQuery(
+        "PRAGMA table_info(messages)",
+        null
+    ).use { cursor -> buildSet { while (cursor.moveToNext()) add(cursor.getString(1)) } }
+    if ("operation_id" !in columns) {
+        database.execSQL("ALTER TABLE messages ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''")
+    }
+    database.execSQL("UPDATE messages SET operation_id = message_id WHERE operation_id = ''")
+    database.execSQL(
+        "CREATE UNIQUE INDEX IF NOT EXISTS messages_operation_id ON messages(operation_id)"
+    )
+}
+
 internal fun migrateRemoteMessageDeletionEventId(database: SQLiteDatabase) {
     val columns = database.rawQuery(
         "PRAGMA table_info(remote_message_deletions)",
@@ -110,6 +124,13 @@ class StoredIdentityCredentials internal constructor(
         devicePrivateSeed.fill(0)
     }
 }
+
+private data class ConversationMigrationRecord(
+    val kind: String,
+    val serverOrigin: String,
+    val localAccountId: String,
+    val remoteUserId: String?
+)
 
 data class LocalRecoveryState(
     val status: String,
@@ -611,6 +632,227 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             saveConversationMember(conversationId, peerIdentityRef, normalizedOrigin)
         }
         return conversationId
+    }
+
+    fun migrateLegacyDirectConversations(
+        serverOrigin: String,
+        localAccountId: String,
+        remoteUserId: String,
+        localIdentityRef: String,
+        peerIdentityRef: String
+    ): List<ConversationMigrationIssue> {
+        IdentityRef.validate(localIdentityRef)
+        IdentityRef.validate(peerIdentityRef)
+        require(localAccountId.isNotBlank() && remoteUserId.isNotBlank()) {
+            "La cuenta local y el usuario remoto son requeridos para migrar."
+        }
+        val origin = serverOrigin.trimEnd('/')
+        val canonicalId = IdentityRef.directConversationId(
+            origin,
+            localIdentityRef,
+            peerIdentityRef
+        )
+        val database = requireDatabase()
+        val candidateIds = database.rawQuery(
+            """
+            SELECT conversation_id
+            FROM conversations
+            WHERE route_server_origin = ? AND local_account_id = ?
+              AND peer_remote_user_id = ? AND kind = 'DIRECT'
+              AND conversation_id <> ?
+            ORDER BY conversation_id
+            """.trimIndent(),
+            arrayOf(origin, localAccountId, remoteUserId, canonicalId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.getString(0))
+            }
+        }
+        if (candidateIds.isEmpty()) return emptyList()
+
+        val expectedMembers = setOf(localIdentityRef, peerIdentityRef)
+        val issues = mutableListOf<ConversationMigrationIssue>()
+        candidateIds.forEach { legacyId ->
+            val members = database.rawQuery(
+                """
+                SELECT identity_ref FROM conversation_members
+                WHERE conversation_id = ? AND server_origin = ?
+                """.trimIndent(),
+                arrayOf(legacyId, origin)
+            ).use { cursor ->
+                buildSet {
+                    while (cursor.moveToNext()) add(cursor.getString(0))
+                }
+            }
+            val knownContactMatches = members.isEmpty() && database.rawQuery(
+                """
+                SELECT 1 FROM contacts
+                WHERE identity_ref = ? AND server_origin = ? AND remote_user_id = ?
+                """.trimIndent(),
+                arrayOf(peerIdentityRef, origin, remoteUserId)
+            ).use { cursor -> cursor.moveToFirst() }
+            if (members != expectedMembers && !knownContactMatches) {
+                issues += ConversationMigrationIssue(
+                    legacyId,
+                    "No hay membresía o contacto verificado que demuestre ambas identidades."
+                )
+                return@forEach
+            }
+
+            try {
+                migrateConversationId(database, legacyId, canonicalId)
+            } catch (exception: Exception) {
+                issues += ConversationMigrationIssue(
+                    legacyId,
+                    exception.message ?: "La migración entró en conflicto; se conservó la conversación."
+                )
+            }
+        }
+        return issues
+    }
+
+    private fun migrateConversationId(
+        database: SQLiteDatabase,
+        legacyId: String,
+        canonicalId: String
+    ) {
+        database.beginTransaction()
+        try {
+            val source = conversationMigrationRecord(database, legacyId)
+                ?: error("La conversación de origen ya no existe.")
+            val target = conversationMigrationRecord(database, canonicalId)
+            if (source.kind != "DIRECT" ||
+                (target != null && (
+                    target.kind != "DIRECT" ||
+                        target.serverOrigin != source.serverOrigin ||
+                        target.localAccountId != source.localAccountId ||
+                        target.remoteUserId != source.remoteUserId
+                    ))
+            ) {
+                error("La conversación canónica existente no coincide con la conversación de origen.")
+            }
+
+            if (target == null) {
+                val columns = database.rawQuery(
+                    "PRAGMA table_info(conversations)",
+                    null
+                ).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) add(cursor.getString(1))
+                    }
+                }
+                val copyColumns = columns.filterNot { it == "conversation_id" }
+                val columnSql = (listOf("conversation_id") + copyColumns)
+                    .joinToString(", ") { "\"$it\"" }
+                val selectSql = (listOf("?") + copyColumns.map { "\"$it\"" })
+                    .joinToString(", ")
+                database.execSQL(
+                    "INSERT INTO conversations ($columnSql) SELECT $selectSql " +
+                        "FROM conversations WHERE conversation_id = ?",
+                    arrayOf(canonicalId, legacyId)
+                )
+            }
+
+            mergeConversationMembers(database, legacyId, canonicalId)
+            mergeMessageSequences(database, legacyId, canonicalId)
+            database.execSQL(
+                "UPDATE messages SET conversation_id = ? WHERE conversation_id = ?",
+                arrayOf(canonicalId, legacyId)
+            )
+            database.execSQL(
+                "UPDATE file_transfers SET conversation_id = ? WHERE conversation_id = ?",
+                arrayOf(canonicalId, legacyId)
+            )
+            check(database.delete(
+                "conversations",
+                "conversation_id = ?",
+                arrayOf(legacyId)
+            ) == 1) { "No se pudo retirar el identificador local anterior." }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    private fun conversationMigrationRecord(
+        database: SQLiteDatabase,
+        conversationId: String
+    ): ConversationMigrationRecord? = database.rawQuery(
+        """
+        SELECT kind, route_server_origin, local_account_id, peer_remote_user_id
+        FROM conversations WHERE conversation_id = ?
+        """.trimIndent(),
+        arrayOf(conversationId)
+    ).use { cursor ->
+        if (!cursor.moveToFirst()) null else ConversationMigrationRecord(
+            kind = cursor.getString(0),
+            serverOrigin = cursor.getString(1),
+            localAccountId = cursor.getString(2),
+            remoteUserId = cursor.getString(3)
+        )
+    }
+
+    private fun mergeConversationMembers(
+        database: SQLiteDatabase,
+        sourceId: String,
+        targetId: String
+    ) {
+        database.execSQL(
+            """
+            INSERT OR IGNORE INTO conversation_members(conversation_id, identity_ref, server_origin)
+            SELECT ?, identity_ref, server_origin
+            FROM conversation_members WHERE conversation_id = ?
+            """.trimIndent(),
+            arrayOf(targetId, sourceId)
+        )
+        database.delete("conversation_members", "conversation_id = ?", arrayOf(sourceId))
+    }
+
+    private fun mergeMessageSequences(
+        database: SQLiteDatabase,
+        sourceId: String,
+        targetId: String
+    ) {
+        val rows = database.rawQuery(
+            """
+            SELECT sender_device_id, next_sequence
+            FROM message_sequences WHERE conversation_id = ?
+            """.trimIndent(),
+            arrayOf(sourceId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getLong(1))
+            }
+        }
+        rows.forEach { (deviceId, sourceSequence) ->
+            val targetSequence = database.rawQuery(
+                """
+                SELECT next_sequence FROM message_sequences
+                WHERE conversation_id = ? AND sender_device_id = ?
+                """.trimIndent(),
+                arrayOf(targetId, deviceId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else null
+            }
+            if (targetSequence == null) {
+                database.execSQL(
+                    """
+                    INSERT INTO message_sequences(conversation_id, sender_device_id, next_sequence)
+                    VALUES (?, ?, ?)
+                    """.trimIndent(),
+                    arrayOf(targetId, deviceId, sourceSequence)
+                )
+            } else if (sourceSequence > targetSequence) {
+                database.execSQL(
+                    """
+                    UPDATE message_sequences SET next_sequence = ?
+                    WHERE conversation_id = ? AND sender_device_id = ?
+                    """.trimIndent(),
+                    arrayOf(sourceSequence, targetId, deviceId)
+                )
+            }
+        }
+        database.delete("message_sequences", "conversation_id = ?", arrayOf(sourceId))
     }
 
     fun profilePhotoPath(serverOrigin: String, remoteUserId: String): String? =
@@ -1232,6 +1474,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     fun saveMessage(
         messageId: String,
+        operationId: String = messageId,
         conversationId: String,
         senderIdentityRef: String,
         senderDeviceId: String? = null,
@@ -1263,6 +1506,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             ).use { cursor -> cursor.moveToFirst() }
             val messageValues = ContentValues().apply {
                 put("message_id", messageId)
+                put("operation_id", operationId)
                 put("conversation_id", conversationId)
                 put("sender_identity_ref", senderIdentityRef)
                 senderDeviceId?.let { put("sender_device_id", it) }
@@ -1291,8 +1535,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 deliveryDiagnostic?.let { put("delivery_diagnostic", it) }
             }
             val existing = database.rawQuery(
-                "SELECT 1 FROM messages WHERE message_id = ?",
-                arrayOf(messageId)
+                "SELECT 1 FROM messages WHERE message_id = ? OR operation_id = ?",
+                arrayOf(messageId, operationId)
             ).use { cursor -> cursor.moveToFirst() }
             if (existing) {
                 database.setTransactionSuccessful()
@@ -2488,7 +2732,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun pendingPackets(): List<PendingPacket> {
         val cursor = requireDatabase().rawQuery(
             """
-            SELECT p.message_id, m.conversation_id, p.route_server_origin,
+            SELECT p.message_id, m.operation_id, m.conversation_id, p.route_server_origin,
                    p.encrypted_envelope, p.created_at, m.sender_sequence,
                    c.peer_identity_id,
                    c.peer_device_id, c.peer_remote_user_id
@@ -2505,14 +2749,15 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     add(
                         PendingPacket(
                             messageId = rows.getString(0),
-                            conversationId = rows.getString(1),
-                            routeServerOrigin = rows.getString(2),
-                            encryptedEnvelope = rows.getBlob(3),
-                            createdAt = rows.getLong(4),
-                            senderSequence = if (rows.isNull(5)) null else rows.getLong(5),
-                            recipientIdentityId = if (rows.isNull(6)) null else rows.getString(6),
-                            recipientDeviceId = if (rows.isNull(7)) null else rows.getString(7),
-                            remoteUserId = if (rows.isNull(8)) null else rows.getString(8)
+                            operationId = rows.getString(1),
+                            conversationId = rows.getString(2),
+                            routeServerOrigin = rows.getString(3),
+                            encryptedEnvelope = rows.getBlob(4),
+                            createdAt = rows.getLong(5),
+                            senderSequence = if (rows.isNull(6)) null else rows.getLong(6),
+                            recipientIdentityId = if (rows.isNull(7)) null else rows.getString(7),
+                            recipientDeviceId = if (rows.isNull(8)) null else rows.getString(8),
+                            remoteUserId = if (rows.isNull(9)) null else rows.getString(9)
                         )
                     )
                 }
@@ -2738,6 +2983,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            19 -> {
+                database.beginTransaction()
+                try {
+                    addMessageOperationId(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -2746,6 +3001,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createProfilePhotoReferences(database)
         createProfileAvatarTables(database)
         addMessageDeletionColumns(database)
+        addMessageOperationId(database)
         createFileTransferTables(database)
         createCallAccessRules(database)
     }
@@ -3144,6 +3400,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    private fun addMessageOperationId(database: SQLiteDatabase) {
+        migrateMessageOperationId(database)
+    }
+
     private fun addConversationSettings(database: SQLiteDatabase) {
         database.execSQL(
             "ALTER TABLE conversations ADD COLUMN e2ee_enabled INTEGER NOT NULL DEFAULT 0"
@@ -3281,7 +3541,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 19
+        const val DATABASE_VERSION = 20
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"
@@ -3358,6 +3618,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             """
             CREATE TABLE messages (
                 message_id TEXT PRIMARY KEY NOT NULL,
+                operation_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
                 sender_identity_ref TEXT NOT NULL,
                 sender_device_id TEXT,
@@ -3377,6 +3638,9 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     delivery_state IN ('PENDING', 'SENDING', 'QUEUED', 'SENT', 'DELIVERED', 'FAILED')
                 )
             )
+            """.trimIndent(),
+            """
+            CREATE UNIQUE INDEX messages_operation_id ON messages(operation_id)
             """.trimIndent(),
             """
             CREATE INDEX messages_conversation_time

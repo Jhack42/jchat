@@ -79,6 +79,7 @@ import com.example.jchat.features.auth.MobileAccountScreen
 import com.example.jchat.features.auth.ServerConnectionState
 import com.example.jchat.features.auth.ServerIdentifiers
 import com.example.jchat.features.auth.ServerSettingsScreen
+import com.example.jchat.features.auth.buildSessionErrorDiagnostic
 import com.example.jchat.features.conversation.ConversationScreen
 import com.example.jchat.features.conversation.ConversationInfoScreen
 import com.example.jchat.features.conversation.ConversationMediaScreen
@@ -132,6 +133,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     var activeAccountId by remember { mutableStateOf<String?>(null) }
     var addingAccount by remember { mutableStateOf(false) }
     var loginNotice by remember { mutableStateOf<String?>(null) }
+    var loginDiagnostic by remember { mutableStateOf<String?>(null) }
     var gate by remember { mutableStateOf(AppGate.SERVER) }
     var connectionState by remember { mutableStateOf(ServerConnectionState.CHECKING) }
     var connectionMessage by remember { mutableStateOf<String?>(null) }
@@ -194,6 +196,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         connectionState = ServerConnectionState.CHECKING
         connectionMessage = null
         loginNotice = null
+        loginDiagnostic = null
         val previousUrl = serverStore.readUrl()
         val requestedUrl = try {
             ServerConfigStore.normalizeServerUrl(address)
@@ -246,6 +249,13 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                         tokenStore.clear(detectedUrl)
                         detectedToken = null
                         loginNotice = "La sesión guardada pertenece a otra cuenta. Inicia sesión de nuevo."
+                        loginDiagnostic = buildSessionErrorDiagnostic(
+                            serverUrl = detectedUrl,
+                            operation = "GET /api/mobile/auth/check",
+                            reason = "saved_session_account_mismatch",
+                            serverResponse = "authenticated=true, saved_account_matches=false",
+                            nextAction = "cleared_saved_token_and_returned_to_login"
+                        )
                     }
                 } else {
                     tokenStore.clear(detectedUrl)
@@ -257,6 +267,13 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                     }
                     detectedToken = null
                     loginNotice = "La sesión guardada ya no es válida. Inicia sesión de nuevo."
+                    loginDiagnostic = buildSessionErrorDiagnostic(
+                        serverUrl = detectedUrl,
+                        operation = "GET /api/mobile/auth/check",
+                        reason = "saved_session_not_authenticated",
+                        serverResponse = "authenticated=false",
+                        nextAction = "cleared_saved_token_and_returned_to_login"
+                    )
                 }
                 detectedToken = if (detectedAccount != null) {
                     tokenStore.readToken(detectedAccount)
@@ -347,8 +364,11 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
-            serverIdentifiers = null
             val apiException = exception as? JChatApiException
+            if (apiException?.statusCode == 401 && mobileToken != sessionToken) {
+                return
+            }
+            serverIdentifiers = null
             if (apiException?.statusCode == 401) {
                 val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
                 if (activeAccount != null) {
@@ -356,6 +376,13 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 } else {
                     tokenStore.clear(serverUrl)
                 }
+                loginDiagnostic = buildSessionErrorDiagnostic(
+                    serverUrl = serverUrl,
+                    operation = "Consultar identidad para restaurar la sesión",
+                    reason = "server_rejected_active_session",
+                    failure = exception,
+                    nextAction = "cleared_saved_token_and_returned_to_login"
+                )
                 mobileToken = null
                 gate = AppGate.LOGIN
                 loginNotice = "El servidor rechazó la sesión. Inicia sesión de nuevo."
@@ -468,6 +495,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             serverUrl = serverUrl,
             serverConnected = connectionState == ServerConnectionState.CONNECTED,
             loginNotice = loginNotice,
+            loginDiagnostic = loginDiagnostic,
             onConfigureServer = { gate = AppGate.SERVER },
             onCancel = if (addingAccount && !mobileToken.isNullOrBlank()) {
                 { addingAccount = false; gate = AppGate.AUTHENTICATED }
@@ -478,6 +506,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                 activeAccountId = saved.id
                 mobileToken = session.token
                 loginNotice = null
+                loginDiagnostic = null
                 addingAccount = false
                 gate = AppGate.AUTHENTICATED
             }

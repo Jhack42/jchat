@@ -266,9 +266,14 @@ impl Deduplicator {
 }
 
 pub struct DeliveryTracker {
-    entries: DashMap<(Uuid, Uuid, Uuid, Uuid, Uuid), Instant>,
+    entries: DashMap<(Uuid, Uuid, Uuid, Uuid, Uuid), DeliveryRecord>,
     ttl: Duration,
     max_entries: usize,
+}
+
+struct DeliveryRecord {
+    created_at: Instant,
+    acknowledged: bool,
 }
 
 #[derive(Clone)]
@@ -439,22 +444,28 @@ impl DeliveryTracker {
         );
         if self.entries.len() >= self.max_entries {
             self.entries
-                .retain(|_, stored| now.duration_since(*stored) < self.ttl);
+                .retain(|_, stored| now.duration_since(stored.created_at) < self.ttl);
             if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
                 return false;
             }
         }
         match self.entries.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
-                if now.duration_since(*entry.get()) >= self.ttl {
-                    entry.insert(now);
+                if now.duration_since(entry.get().created_at) >= self.ttl {
+                    entry.insert(DeliveryRecord {
+                        created_at: now,
+                        acknowledged: false,
+                    });
                     true
                 } else {
                     false
                 }
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(now);
+                entry.insert(DeliveryRecord {
+                    created_at: now,
+                    acknowledged: false,
+                });
                 true
             }
         }
@@ -468,16 +479,20 @@ impl DeliveryTracker {
         recipient_device_id: Uuid,
         operation_id: Uuid,
     ) -> bool {
-        self.entries
-            .get(&(
-                sender_id,
-                sender_device_id,
-                recipient_id,
-                recipient_device_id,
-                operation_id,
-            ))
-            .map(|created_at| created_at.elapsed() < self.ttl)
-            .unwrap_or(false)
+        let Some(mut entry) = self.entries.get_mut(&(
+            sender_id,
+            sender_device_id,
+            recipient_id,
+            recipient_device_id,
+            operation_id,
+        )) else {
+            return false;
+        };
+        if entry.acknowledged || entry.created_at.elapsed() >= self.ttl {
+            return false;
+        }
+        entry.acknowledged = true;
+        true
     }
 
     pub fn release(
@@ -710,7 +725,7 @@ mod tests {
             recipient_device,
             operation
         ));
-        assert!(tracker.acknowledge(
+        assert!(!tracker.acknowledge(
             sender,
             sender_device,
             recipient,

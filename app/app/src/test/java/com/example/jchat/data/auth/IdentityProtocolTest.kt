@@ -7,6 +7,21 @@ import org.junit.Test
 
 class IdentityProtocolTest {
     @Test
+    fun directConversationIdMatchesTheSharedWebVector() {
+        val identityA = IdentityRef.fromPublicKey(ByteArray(32) { 1 })
+        val identityB = IdentityRef.fromPublicKey(ByteArray(32) { 2 })
+
+        assertEquals(
+            "direct:v1:-NBZsI85XnKHle8KKs-7G8EGI5YPl6rii6W7g92t6UA",
+            IdentityRef.directConversationId(
+                "https://JCHAT.example/",
+                identityB,
+                identityA
+            )
+        )
+    }
+
+    @Test
     fun directConversationIdIsDeterministicAndStableAcrossDeviceOrder() {
         val identityA = IdentityRef.fromPublicKey(ByteArray(32) { 1 })
         val identityB = IdentityRef.fromPublicKey(ByteArray(32) { 2 })

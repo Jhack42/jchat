@@ -1,5 +1,7 @@
 package org.benchmark.identity;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonAlias;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
@@ -716,10 +718,11 @@ public class IdentityResource {
     }
 
     public record RealtimeAuthorizationRequest(
-            UUID identityId,
-            UUID deviceId,
-            String sessionId,
-            String deviceSigningPublicKey) {
+            @JsonProperty("identity_id") @JsonAlias("identityId") UUID identityId,
+            @JsonProperty("device_id") @JsonAlias("deviceId") UUID deviceId,
+            @JsonProperty("session_id") @JsonAlias("sessionId") String sessionId,
+            @JsonProperty("device_signing_public_key")
+            @JsonAlias("deviceSigningPublicKey") String deviceSigningPublicKey) {
     }
 
     private static boolean constantTimeEquals(String left, String right) {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
 import { WebRealtimeClient } from "./WebRealtimeClient";
 
 class MockWebSocket {
@@ -15,7 +16,7 @@ class MockWebSocket {
   close = vi.fn(() => {
     this.readyState = MockWebSocket.CLOSED;
   });
-  send = vi.fn((_data: string) => true);
+  send = vi.fn<(data: string) => boolean>(() => true);
   constructor(url: string, protocols: string[]) {
     void url;
     void protocols;
@@ -31,10 +32,23 @@ type TestableClient = {
   scheduleReconnect: () => void;
 };
 
+class MockCustomEvent<T> {
+  constructor(
+    readonly type: string,
+    readonly init?: { detail?: T },
+  ) {}
+
+  get detail(): T | undefined {
+    return this.init?.detail;
+  }
+}
+
 describe("WebRealtimeClient lifecycle", () => {
   beforeEach(() => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.stubGlobal("fetch", vi.fn());
+    vi.stubGlobal("CustomEvent", MockCustomEvent);
     vi.stubGlobal("window", {
       location: {
         protocol: "http:",
@@ -45,6 +59,8 @@ describe("WebRealtimeClient lifecycle", () => {
   });
 
   afterEach(() => {
+    const request = indexedDB.deleteDatabase("jchat-web-realtime");
+    request.onerror = () => console.error("No se pudo limpiar IndexedDB de pruebas.");
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -94,6 +110,124 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(frame.conversation_id).toBe("conversation-1");
     expect(frame.operation_id).toBe("00000000-0000-4000-8000-000000000001");
     expect(frame.kind).toBe("MESSAGE_CREATED");
+  });
+
+  it("envía READ con el mismo operation_id y el remitente exacto", () => {
+    const client = new WebRealtimeClient();
+    const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
+    socket.readyState = MockWebSocket.OPEN;
+    Object.assign(client, { socket });
+
+    expect(client.markRead(
+      "00000000-0000-4000-8000-000000000001",
+      "identity-1",
+      "device-1",
+      "00000000-0000-4000-8000-000000000009",
+    )).toBe(true);
+
+    const frame = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]) as Record<string, unknown>;
+    expect(frame.type).toBe("read");
+    expect(frame.operation_id).toBe("00000000-0000-4000-8000-000000000009");
+    expect(frame.sender_identity_id).toBe("identity-1");
+    expect(frame.sender_device_id).toBe("device-1");
+  });
+
+  it("reintenta tras recrear el cliente con el mismo operation_id persistido", async () => {
+    vi.stubGlobal("crypto", {
+      randomUUID: () => "00000000-0000-4000-8000-000000000099",
+    });
+    const firstClient = new WebRealtimeClient();
+    const queued = await firstClient.queueText(
+      "identity-2",
+      "device-android",
+      "conversation-1",
+      "Mensaje pendiente",
+    );
+    expect(queued?.operationId).toBe("00000000-0000-4000-8000-000000000099");
+    firstClient.close();
+
+    vi.mocked(fetch).mockImplementation(async () => Response.json({
+      accessToken: "jwt",
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }));
+    MockWebSocket.instances = [];
+    const restartedClient = new WebRealtimeClient() as unknown as {
+      deviceId: string;
+      connect: () => Promise<void>;
+    };
+    restartedClient.deviceId = "device-web";
+    await restartedClient.connect();
+    const socket = MockWebSocket.instances.at(-1);
+    expect(socket).toBeDefined();
+    if (!socket) return;
+    socket.readyState = MockWebSocket.OPEN;
+    socket.onopen?.();
+    await vi.waitFor(() => expect(socket.send).toHaveBeenCalledOnce());
+
+    const frame = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]) as Record<string, unknown>;
+    expect(frame.operation_id).toBe(queued?.operationId);
+    expect(frame.message_id).toBe(queued?.messageId);
+    expect(frame.encrypted_payload).toBe(queued?.encryptedPayload);
+  });
+
+  it("ACKs redelivery but applies an already persisted operation only once", async () => {
+    vi.mocked(fetch).mockImplementation(async () => Response.json({
+      accessToken: "jwt",
+      expiresAt: Math.floor(Date.now() / 1000) + 300,
+    }));
+    MockWebSocket.instances = [];
+    const firstClient = new WebRealtimeClient() as unknown as {
+      deviceId: string;
+      connect: () => Promise<void>;
+      close: () => void;
+    };
+    firstClient.deviceId = "device-web";
+    await firstClient.connect();
+    const firstSocket = MockWebSocket.instances.at(-1);
+    expect(firstSocket).toBeDefined();
+    if (!firstSocket) return;
+    firstSocket.readyState = MockWebSocket.OPEN;
+    firstSocket.onopen?.();
+    const delivery = JSON.stringify({
+      type: "delivery",
+      message_id: "00000000-0000-4000-8000-000000000010",
+      operation_id: "00000000-0000-4000-8000-000000000011",
+      conversation_id: "direct:v1:conversation",
+      sender_identity_id: "identity-1",
+      sender_device_id: "device-android",
+      encrypted_payload: "SG9sYQ",
+      client_created_at: 123,
+    });
+    firstSocket.onmessage?.({ data: delivery });
+    await vi.waitFor(() => {
+      expect(window.dispatchEvent).toHaveBeenCalledOnce();
+    });
+    firstClient.close();
+
+    const secondClient = new WebRealtimeClient() as unknown as {
+      deviceId: string;
+      connect: () => Promise<void>;
+      close: () => void;
+    };
+    secondClient.deviceId = "device-web";
+    await secondClient.connect();
+    const secondSocket = MockWebSocket.instances.at(-1);
+    expect(secondSocket).toBeDefined();
+    if (!secondSocket) return;
+    secondSocket.readyState = MockWebSocket.OPEN;
+    secondSocket.onopen?.();
+    secondSocket.onmessage?.({ data: delivery });
+    await vi.waitFor(() => {
+      expect(secondSocket.send).toHaveBeenCalledOnce();
+    });
+
+    expect(window.dispatchEvent).toHaveBeenCalledOnce();
+    const acknowledgment = JSON.parse(
+      vi.mocked(secondSocket.send).mock.calls[0][0],
+    ) as Record<string, unknown>;
+    expect(acknowledgment.type).toBe("acknowledgment");
+    expect(acknowledgment.operation_id).toBe("00000000-0000-4000-8000-000000000011");
+    secondClient.close();
   });
 
   it("close cancela timers y desconecta la instancia activa", () => {

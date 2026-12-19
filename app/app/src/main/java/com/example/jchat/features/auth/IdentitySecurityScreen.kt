@@ -1132,6 +1132,39 @@ internal fun buildIdentityErrorDiagnostic(
     }
 }
 
+internal fun buildSessionErrorDiagnostic(
+    serverUrl: String,
+    operation: String,
+    reason: String,
+    failure: Exception? = null,
+    serverResponse: String? = null,
+    nextAction: String
+): String {
+    val apiFailure = failure as? JChatApiException
+    return buildString {
+        appendLine("captured_at_utc=${Instant.now()}")
+        appendLine("server_origin=${redactDiagnostic(serverUrl)}")
+        appendLine("operation=${apiFailure?.let { "${it.method} ${it.path}" } ?: operation}")
+        if (apiFailure != null) appendLine("operation_label=${redactDiagnostic(operation)}")
+        appendLine("reason=${redactDiagnostic(reason)}")
+        appendLine("next_action=${redactDiagnostic(nextAction)}")
+        failure?.let {
+            appendLine("exception_class=${it.javaClass.name}")
+            appendLine("exception_message=${redactDiagnostic(it.message.orEmpty())}")
+            it.cause?.let { cause ->
+                appendLine("cause_class=${cause.javaClass.name}")
+                appendLine("cause_message=${redactDiagnostic(cause.message.orEmpty())}")
+            }
+            appendLine("stack_trace=${redactDiagnostic(it.stackTraceToString().take(6_000))}")
+        }
+        if (apiFailure != null) {
+            appendLine("http_status=${apiFailure.statusCode}")
+            appendLine("response_body=${redactDiagnostic(apiFailure.responseBody.take(4_096))}")
+        }
+        serverResponse?.let { appendLine("server_response=${redactDiagnostic(it)}") }
+    }
+}
+
 @Composable
 private fun statusCard(title: String, description: String) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {

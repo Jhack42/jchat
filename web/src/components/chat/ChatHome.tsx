@@ -85,6 +85,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     createdAt: number;
   }>>([]);
   const [draft, setDraft] = useState("");
+  const [sendError, setSendError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -122,7 +123,6 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }, [router]);
 
   useEffect(() => {
-    const realtime = getWebRealtimeClient();
     const loadDevices = async () => {
       try {
         const [identityResponse, devicesResponse] = await Promise.all([
@@ -164,6 +164,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const handleMessage = (event: Event) => {
       const delivery = (event as CustomEvent<{
         message_id: string;
+        operation_id?: string;
+        sender_identity_id?: string;
+        sender_device_id?: string;
         encrypted_payload: string;
         client_created_at?: number;
       }>).detail;
@@ -182,6 +185,14 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             createdAt: delivery.client_created_at ?? Date.now(),
           }];
         });
+        if (delivery.sender_identity_id && delivery.sender_device_id) {
+          getWebRealtimeClient().markRead(
+            delivery.message_id,
+            delivery.sender_identity_id,
+            delivery.sender_device_id,
+            delivery.operation_id || delivery.message_id,
+          );
+        }
       } catch {
         return;
       }
@@ -204,15 +215,27 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const sendDraft = async () => {
     if (!identityId || !targetDeviceId || !draft.trim() || !conversationId) return;
     const realtime = getWebRealtimeClient();
-    if (!realtime.sendText(identityId, targetDeviceId, conversationId, draft.trim())) return;
     const text = draft.trim();
-    setMessages((current) => [...current, {
-      id: crypto.randomUUID(),
-      text,
-      mine: true,
-      createdAt: Date.now(),
-    }]);
-    setDraft("");
+    setSendError(null);
+    try {
+      const operation = await realtime.queueText(
+        identityId,
+        targetDeviceId,
+        conversationId,
+        text,
+      );
+      if (!operation) return;
+      setMessages((current) => [...current, {
+        id: operation.messageId,
+        text,
+        mine: true,
+        createdAt: operation.clientCreatedAt,
+      }]);
+      setDraft("");
+    } catch (error) {
+      console.error("[JChat web] No se pudo guardar el mensaje pendiente.", error);
+      setSendError("No se pudo guardar el mensaje localmente. Inténtalo de nuevo.");
+    }
   };
 
   const displayName = getDisplayName(user);
@@ -499,6 +522,11 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 <Icon name="send" className="size-5" />
               </button>
             </form>
+            {sendError && (
+              <p className="px-4 pb-2 text-sm text-red-600 dark:text-red-400" role="alert">
+                {sendError}
+              </p>
+            )}
           </div>
         </section>
       </div>

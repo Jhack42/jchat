@@ -1,5 +1,16 @@
 "use client";
 
+import {
+  markInboundOperationApplied,
+  openRealtimeDatabase,
+  pendingInboundOperations,
+  pendingWebOperations,
+  putPendingWebOperation,
+  removePendingWebOperation,
+  saveInboundOperation,
+  type PendingWebOperation,
+} from "./WebOperationStore";
+
 type WebDeviceChallenge = {
   registered?: boolean;
   deviceId?: string;
@@ -19,7 +30,6 @@ type RealtimeToken = {
   deviceId?: string;
 };
 
-const DB_NAME = "jchat-web-realtime";
 const STORE_NAME = "device-keys";
 const KEY_NAME = "ed25519";
 
@@ -31,16 +41,7 @@ function base64Url(bytes: ArrayBuffer | Uint8Array): string {
 }
 
 async function openKeyDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(STORE_NAME)) {
-        request.result.createObjectStore(STORE_NAME);
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("No se pudo abrir IndexedDB."));
-  });
+  return openRealtimeDatabase();
 }
 
 async function loadKeyPair(): Promise<CryptoKeyPair | null> {
@@ -50,6 +51,11 @@ async function loadKeyPair(): Promise<CryptoKeyPair | null> {
     const request = transaction.objectStore(STORE_NAME).get(KEY_NAME);
     request.onsuccess = () => resolve(request.result ?? null);
     request.onerror = () => reject(request.error ?? new Error("No se pudo leer la clave Web."));
+    transaction.oncomplete = () => database.close();
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo leer la clave Web."));
+    };
   });
 }
 
@@ -58,8 +64,14 @@ async function saveKeyPair(keyPair: CryptoKeyPair): Promise<void> {
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, "readwrite");
     transaction.objectStore(STORE_NAME).put(keyPair, KEY_NAME);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error("No se pudo guardar la clave Web."));
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo guardar la clave Web."));
+    };
   });
 }
 
@@ -100,6 +112,9 @@ export class WebRealtimeClient {
   private stopped = false;
   private deviceId: string | null = null;
   private identityId: string | null = null;
+  private readonly inFlightOperationIds = new Set<string>();
+  private readonly operationRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly processingInboundOperationIds = new Set<string>();
 
   getDeviceId(): string | null {
     return this.deviceId;
@@ -134,6 +149,31 @@ export class WebRealtimeClient {
     return true;
   }
 
+  async queueText(
+    recipientIdentityId: string,
+    recipientDeviceId: string,
+    conversationId: string,
+    text: string,
+  ): Promise<PendingWebOperation | null> {
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    const operationId = crypto.randomUUID();
+    const createdAt = Date.now();
+    const operation: PendingWebOperation = {
+      operationId,
+      messageId: operationId,
+      conversationId,
+      recipientIdentityId,
+      recipientDeviceId,
+      encryptedPayload: base64Url(new TextEncoder().encode(trimmed)),
+      clientCreatedAt: createdAt,
+      senderSequence: createdAt,
+    };
+    await putPendingWebOperation(operation);
+    this.sendPendingOperation(operation);
+    return operation;
+  }
+
   acknowledge(
     messageId: string,
     senderIdentityId: string,
@@ -143,6 +183,23 @@ export class WebRealtimeClient {
     if (this.socket?.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify({
       type: "acknowledgment",
+      message_id: messageId,
+      operation_id: operationId,
+      sender_identity_id: senderIdentityId,
+      sender_device_id: senderDeviceId,
+    }));
+    return true;
+  }
+
+  markRead(
+    messageId: string,
+    senderIdentityId: string,
+    senderDeviceId: string,
+    operationId: string = messageId,
+  ): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify({
+      type: "read",
       message_id: messageId,
       operation_id: operationId,
       sender_identity_id: senderIdentityId,
@@ -178,6 +235,9 @@ export class WebRealtimeClient {
 
   private detachAndCloseSocket(): void {
     const socket = this.socket;
+    this.inFlightOperationIds.clear();
+    this.operationRetryTimers.forEach((timer) => clearTimeout(timer));
+    this.operationRetryTimers.clear();
     if (!socket) return;
     socket.onopen = null;
     socket.onmessage = null;
@@ -285,64 +345,122 @@ export class WebRealtimeClient {
       }
       this.reconnectAttempt = 0;
       this.scheduleTokenRenewal(token.expiresAt);
+      void this.retryPendingOperations().catch((error: unknown) => {
+        console.error("[JChat realtime] No se pudieron reintentar operaciones pendientes.", error);
+      });
+      void this.replayPendingInboundOperations().catch((error: unknown) => {
+        console.error("[JChat realtime] No se pudieron recuperar operaciones entrantes.", error);
+      });
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket || generation !== this.socketGeneration) return;
-      try {
-        const parsed = JSON.parse(event.data) as { type?: string };
-        if (parsed.type === "device_revoked") {
-          console.info("[JChat realtime] device_revoked recibido", {
-            deviceId: this.deviceId,
-          });
-          this.stopped = true;
-          this.socketGeneration += 1;
-          this.clearTimers();
-          socket.close();
-          if (
-            typeof window !== "undefined"
-            && typeof window.dispatchEvent === "function"
-            && typeof CustomEvent !== "undefined"
-          ) {
-            window.dispatchEvent(new CustomEvent("jchat:device-revoked"));
-          }
-          return;
-        }
-        if (parsed.type === "delivery") {
-          const delivery = parsed as {
-            message_id?: string;
+      void (async () => {
+        try {
+          const parsed = JSON.parse(event.data) as {
+            type?: string;
             operation_id?: string;
-            conversation_id?: string;
-            sender_identity_id?: string;
-            sender_device_id?: string;
-            encrypted_payload?: string;
-            client_created_at?: number;
+            status?: string;
           };
-          if (
-            typeof delivery.message_id === "string"
-            && typeof delivery.sender_identity_id === "string"
-            && typeof delivery.sender_device_id === "string"
-            && typeof delivery.encrypted_payload === "string"
-          ) {
-            this.acknowledge(
-              delivery.message_id,
-              delivery.sender_identity_id,
-              delivery.sender_device_id,
-              delivery.operation_id,
-            );
-            if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
-              window.dispatchEvent(new CustomEvent("jchat:realtime-message", {
-                detail: delivery,
-              }));
+          if (parsed.type === "device_revoked") {
+            console.info("[JChat realtime] device_revoked recibido", {
+              deviceId: this.deviceId,
+            });
+            this.stopped = true;
+            this.socketGeneration += 1;
+            this.clearTimers();
+            socket.close();
+            if (
+              typeof window !== "undefined"
+              && typeof window.dispatchEvent === "function"
+              && typeof CustomEvent !== "undefined"
+            ) {
+              window.dispatchEvent(new CustomEvent("jchat:device-revoked"));
+            }
+            return;
+          }
+          if (parsed.type === "acknowledgment" && typeof parsed.operation_id === "string") {
+            if (
+              parsed.status === "delivered"
+              || parsed.status?.startsWith("rejected_")
+            ) {
+              this.inFlightOperationIds.delete(parsed.operation_id);
+              this.clearOperationRetry(parsed.operation_id);
+              await removePendingWebOperation(parsed.operation_id);
+            } else if (parsed.status === "recipient_offline") {
+              this.inFlightOperationIds.delete(parsed.operation_id);
+              this.scheduleOperationRetry(parsed.operation_id);
+            }
+            return;
+          }
+          if (parsed.type === "read") {
+            const read = parsed as {
+              message_id?: string;
+              operation_id?: string;
+              sender_identity_id?: string;
+              sender_device_id?: string;
+              recipient_identity_id?: string;
+              recipient_device_id?: string;
+            };
+            if (
+              typeof read.message_id === "string"
+              && typeof read.sender_identity_id === "string"
+              && typeof read.sender_device_id === "string"
+            ) {
+              if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+                window.dispatchEvent(new CustomEvent("jchat:realtime-read", {
+                  detail: {
+                    ...read,
+                    operation_id: read.operation_id || read.message_id,
+                  },
+                }));
+              }
+            }
+            return;
+          }
+          if (parsed.type === "delivery") {
+            const delivery = parsed as {
+              message_id?: string;
+              operation_id?: string;
+              conversation_id?: string;
+              sender_identity_id?: string;
+              sender_device_id?: string;
+              encrypted_payload?: string;
+              client_created_at?: number;
+            };
+            if (
+              typeof delivery.message_id === "string"
+              && typeof delivery.sender_identity_id === "string"
+              && typeof delivery.sender_device_id === "string"
+              && typeof delivery.encrypted_payload === "string"
+            ) {
+              const operationId = delivery.operation_id || delivery.message_id;
+              this.acknowledge(
+                delivery.message_id,
+                delivery.sender_identity_id,
+                delivery.sender_device_id,
+                operationId,
+              );
+              const receipt = {
+                operationId,
+                messageId: delivery.message_id,
+                conversationId: delivery.conversation_id,
+                senderIdentityId: delivery.sender_identity_id,
+                senderDeviceId: delivery.sender_device_id,
+                encryptedPayload: delivery.encrypted_payload,
+                clientCreatedAt: delivery.client_created_at,
+              };
+              await this.processInboundOperation(receipt);
             }
           }
+        } catch (error: unknown) {
+          console.error("[JChat realtime] No se pudo procesar el frame Realtime.", error);
         }
-      } catch {
-        return;
-      }
+      })();
     };
     socket.onclose = () => {
       if (this.socket !== socket || generation !== this.socketGeneration) return;
       this.socket = null;
+      this.inFlightOperationIds.clear();
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;
@@ -351,6 +469,101 @@ export class WebRealtimeClient {
       this.scheduleReconnect();
     };
     socket.onerror = () => socket.close();
+  }
+
+  private sendPendingOperation(operation: PendingWebOperation): void {
+    if (
+      this.socket?.readyState !== WebSocket.OPEN
+      || this.inFlightOperationIds.has(operation.operationId)
+    ) return;
+    this.socket.send(JSON.stringify({
+      type: "send",
+      message_id: operation.messageId,
+      operation_id: operation.operationId,
+      kind: "MESSAGE_CREATED",
+      conversation_id: operation.conversationId,
+      recipient_identity_id: operation.recipientIdentityId,
+      recipient_device_id: operation.recipientDeviceId,
+      encrypted_payload: operation.encryptedPayload,
+      client_created_at: operation.clientCreatedAt,
+      sender_sequence: operation.senderSequence,
+    }));
+    this.inFlightOperationIds.add(operation.operationId);
+  }
+
+  private async retryPendingOperations(): Promise<void> {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    const pending = await pendingWebOperations();
+    pending.forEach((operation) => this.sendPendingOperation(operation));
+  }
+
+  private scheduleOperationRetry(operationId: string): void {
+    if (this.operationRetryTimers.has(operationId) || this.stopped) return;
+    const timer = setTimeout(() => {
+      this.operationRetryTimers.delete(operationId);
+      this.inFlightOperationIds.delete(operationId);
+      void this.retryPendingOperations().catch((error: unknown) => {
+        console.error("[JChat realtime] No se pudo reintentar una operación offline.", error);
+      });
+    }, 5000);
+    this.operationRetryTimers.set(operationId, timer);
+  }
+
+  private clearOperationRetry(operationId: string): void {
+    const timer = this.operationRetryTimers.get(operationId);
+    if (timer) clearTimeout(timer);
+    this.operationRetryTimers.delete(operationId);
+  }
+
+  private dispatchInboundOperation(operation: {
+    operationId: string;
+    messageId: string;
+    conversationId?: string;
+    senderIdentityId: string;
+    senderDeviceId: string;
+    encryptedPayload: string;
+    clientCreatedAt?: number;
+  }): void {
+    if (typeof window === "undefined" || typeof CustomEvent === "undefined") return;
+    window.dispatchEvent(new CustomEvent("jchat:realtime-message", {
+      detail: {
+        operation_id: operation.operationId,
+        message_id: operation.messageId,
+        conversation_id: operation.conversationId,
+        sender_identity_id: operation.senderIdentityId,
+        sender_device_id: operation.senderDeviceId,
+        encrypted_payload: operation.encryptedPayload,
+        client_created_at: operation.clientCreatedAt,
+      },
+    }));
+  }
+
+  private async processInboundOperation(operation: {
+    operationId: string;
+    messageId: string;
+    conversationId?: string;
+    senderIdentityId: string;
+    senderDeviceId: string;
+    encryptedPayload: string;
+    clientCreatedAt?: number;
+  }): Promise<void> {
+    if (this.processingInboundOperationIds.has(operation.operationId)) return;
+    this.processingInboundOperationIds.add(operation.operationId);
+    try {
+      const result = await saveInboundOperation(operation);
+      if (result === "applied") return;
+      this.dispatchInboundOperation(operation);
+      await markInboundOperationApplied(operation.operationId);
+    } finally {
+      this.processingInboundOperationIds.delete(operation.operationId);
+    }
+  }
+
+  private async replayPendingInboundOperations(): Promise<void> {
+    const pending = await pendingInboundOperations();
+    for (const operation of pending) {
+      await this.processInboundOperation(operation);
+    }
   }
 
   private clearTimers(): void {

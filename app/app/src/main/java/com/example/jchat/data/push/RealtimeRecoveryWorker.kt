@@ -134,6 +134,7 @@ class RealtimeRecoveryWorker(
         val now = System.currentTimeMillis()
         val inserted = store.saveMessage(
             messageId = event.messageId,
+            operationId = event.operationId,
             conversationId = conversation.id,
             senderIdentityRef = event.senderIdentityId,
             senderDeviceId = event.senderDeviceId,

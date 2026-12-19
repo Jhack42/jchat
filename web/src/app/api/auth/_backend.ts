@@ -280,13 +280,18 @@ export async function proxyIdentityRequest(
 
   let backendResponse: Response;
   try {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+    const authorization = request.headers.get("authorization");
+    const cookie = request.headers.get("cookie");
+    if (authorization) headers.Authorization = authorization;
+    if (cookie) headers.Cookie = cookie;
+
     backendResponse = await fetch(resolvedBackendUrl.url, {
       method,
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        Cookie: request.headers.get("cookie") ?? "",
-      },
+      headers,
       body: method === "POST" ? JSON.stringify(payload) : undefined,
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
