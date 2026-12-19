@@ -742,6 +742,15 @@ object JChatApi {
         )
     }
 
+    suspend fun revocationStatus(serverUrl: String, token: String, sessionId: String): JSONObject {
+        return request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/linked-devices/${URLEncoder.encode(sessionId, "UTF-8")}/revocation-status",
+            method = "GET",
+            token = token
+        )
+    }
+
     suspend fun qrDetails(
         serverUrl: String,
         token: String,

@@ -18,6 +18,7 @@ import org.benchmark.controller.login.AuthRequests.LoginRequest;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.identity.IdentityDevice;
 import org.benchmark.identity.RealtimeRevocationService;
+import org.benchmark.identity.SessionRevocationConfirmationService;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -36,6 +37,9 @@ public class WebAuthController {
 
     @Inject
     RealtimeRevocationService realtimeRevocationService;
+
+    @Inject
+    SessionRevocationConfirmationService revocationConfirmations;
 
     @POST
     @Path("/login")
@@ -62,6 +66,22 @@ public class WebAuthController {
     @Path("/check")
     public Response check(@Context HttpHeaders headers) {
         return support.check(headers, true);
+    }
+
+    @POST
+    @Path("/revocation/ack")
+    @Transactional
+    public Response acknowledgeRevocation(@Context HttpHeaders headers) {
+        String token = support.tokenFrom(headers);
+        String sessionId = auth.sessionIdFromToken(token);
+        if (sessionId == null) {
+            return support.error(401, "Sesión no válida");
+        }
+        revocationConfirmations.markConfirmed(sessionId);
+        return Response.ok(Map.of(
+                "success", true,
+                "message", "Revocación confirmada por el frontend",
+                "sessionId", sessionId)).build();
     }
 
     @POST

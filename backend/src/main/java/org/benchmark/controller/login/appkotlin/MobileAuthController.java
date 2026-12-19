@@ -20,6 +20,7 @@ import org.benchmark.controller.login.AuthRequests.LoginRequest;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.identity.IdentityDevice;
 import org.benchmark.identity.RealtimeRevocationService;
+import org.benchmark.identity.SessionRevocationConfirmationService;
 import org.jboss.logging.Logger;
 
 import java.util.Map;
@@ -44,6 +45,9 @@ public class MobileAuthController {
 
     @Inject
     RealtimeRevocationService realtimeRevocationService;
+
+    @Inject
+    SessionRevocationConfirmationService revocationConfirmations;
 
     @POST
     @Path("/login")
@@ -142,6 +146,32 @@ public class MobileAuthController {
             return support.error(400, "Identificador de sesión inválido");
         } catch (AuthService.AuthException e) {
             return support.error(e.status(), e.getMessage());
+        }
+    }
+
+    @GET
+    @Path("/linked-devices/{sessionId}/revocation-status")
+    public Response revocationStatus(@Context HttpHeaders headers, @PathParam("sessionId") String sessionId) {
+        String token = support.bearerToken(headers);
+        if (token == null || !auth.isMobileSession(token)) {
+            return support.error(401, "Se requiere una sesión activa de la app móvil");
+        }
+        try {
+            UUID parsedSessionId = UUID.fromString(sessionId);
+            AuthSession session = entityManager.find(AuthSession.class, parsedSessionId.toString());
+            var currentUser = auth.currentUser(token).orElse(null);
+            if (session == null || session.revoked) {
+                if (session != null && currentUser != null && !session.userId.equals(currentUser.id)) {
+                    return support.error(403, "La sesión no pertenece a esta cuenta");
+                }
+                return Response.ok(Map.of(
+                        "success", true,
+                        "confirmed", revocationConfirmations.isConfirmed(parsedSessionId.toString()),
+                        "sessionRevoked", true)).build();
+            }
+            return support.error(404, "La sesión todavía no fue revocada.");
+        } catch (IllegalArgumentException e) {
+            return support.error(400, "Identificador de sesión inválido");
         }
     }
 

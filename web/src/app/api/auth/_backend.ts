@@ -76,6 +76,7 @@ function resolveBackendUrl(
     | "qr/start"
     | "qr/status"
     | "qr/exchange"
+    | "revocation/ack"
     | "check",
 ): URL | Response {
   const resolvedBackendUrl = resolveNginxBackendUrl(
@@ -100,7 +101,8 @@ export async function proxyAuthRequest(
     | "resend-verification"
     | "qr/start"
     | "qr/status"
-    | "qr/exchange",
+    | "qr/exchange"
+    | "revocation/ack",
   payload: unknown,
   options: ProxyOptions = {},
 ) {

@@ -486,54 +486,19 @@ fun LinkedDevicesScreen(
                                         val disconnected = unlinkResponse.optInt("realtimeDisconnected", 0)
                                         val realtimeStatus = unlinkResponse.optInt("realtimeHttpStatus", 0)
                                         closingStatus = "Esperando confirmación del servidor…"
-                                        val frontendConfirmed = gatewayReached && disconnected >= 1
                                         var confirmed = false
-                                        if (!frontendConfirmed) {
-                                            closingStatus = null
-                                            closingDiagnostic = buildString {
-                                                append("DELETE /api/mobile/auth/linked-devices/")
-                                                append(device.sessionId)
-                                                append('\n')
-                                                append("El frontend no confirmó el cierre de la sesión.")
-                                                append('\n')
-                                                append("Realtime token configurado: ")
-                                                append(if (unlinkResponse.optBoolean("realtimeAdminTokenConfigured", false)) "sí" else "no")
-                                                append('\n')
-                                                append("Realtime base URL: ")
-                                                append(unlinkResponse.optString("realtimeBaseUrl"))
-                                                append('\n')
-                                                append("Realtime motivo: ")
-                                                append(unlinkResponse.optString("realtimeReason"))
-                                                append('\n')
-                                                append("Realtime gateway alcanzable: ")
-                                                append(if (gatewayReached) "sí" else "no")
-                                                append('\n')
-                                                append("Frontend desconectado: ")
-                                                append(disconnected)
-                                                append('\n')
-                                                append("Realtime HTTP: ")
-                                                append(realtimeStatus)
-                                            }
-                                            return@launch
-                                        }
                                         repeat(20) { attempt ->
                                             if (attempt > 0) delay(500)
                                             try {
-                                                val refreshed = JChatApi.linkedDevices(serverUrl, token)
-                                                if (refreshed.none { it.sessionId == device.sessionId }) {
-                                                    devices = refreshed
+                                                val status = JChatApi.revocationStatus(serverUrl, token, device.sessionId)
+                                                if (status.optBoolean("confirmed", false)) {
                                                     confirmed = true
-                                                    if (gatewayReached && disconnected >= 1) {
-                                                        feedback = "Sesión cerrada y frontend desconectado"
-                                                        closingStatus = "Sesión cerrada correctamente"
-                                                        closingDevice = null
-                                                        closingDiagnostic = null
-                                                    } else {
-                                                        feedback = "Sesión cerrada correctamente"
-                                                        closingStatus = "Sesión cerrada correctamente"
-                                                        closingDevice = null
-                                                        closingDiagnostic = null
-                                                    }
+                                                    val refreshed = JChatApi.linkedDevices(serverUrl, token)
+                                                    devices = refreshed
+                                                    feedback = "Sesión cerrada y confirmada por el dispositivo"
+                                                    closingStatus = "Sesión cerrada correctamente"
+                                                    closingDevice = null
+                                                    closingDiagnostic = null
                                                     return@repeat
                                                 }
                                             } catch (pollError: Exception) {
