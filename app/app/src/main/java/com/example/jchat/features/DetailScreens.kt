@@ -1141,6 +1141,7 @@ internal fun CallScreen(
     val incoming = route.startsWith("call:incoming-")
     val conversationId = route.substringAfter(':').takeUnless { it.startsWith("incoming-") }.orEmpty()
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val callState by callManager.state.collectAsState()
     var microphonePermission by remember {
         mutableStateOf(
@@ -1157,11 +1158,28 @@ internal fun CallScreen(
         microphonePermission = granted
         if (granted) {
             permissionError = null
+            callManager.recordClientDiagnostic(
+                "microphone_permission",
+                "granted=true"
+            )
             if (incoming) callManager.acceptIncoming()
             else callManager.startOutgoing(conversationId)
         } else {
             permissionError = "Se necesita permiso de micrófono para realizar la llamada."
+            callManager.recordClientDiagnostic(
+                "microphone_permission",
+                "granted=false"
+            )
             if (incoming) callManager.rejectIncoming()
+        }
+    }
+    LaunchedEffect(conversationId, incoming, videoCall) {
+        if (!videoCall && !incoming && callState == null) {
+            if (microphonePermission) {
+                callManager.startOutgoing(conversationId)
+            } else {
+                microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
@@ -1201,6 +1219,22 @@ internal fun CallScreen(
                 style = MaterialTheme.typography.bodyMedium
             )
         }
+        if (callState != null) {
+            TextButton(
+                onClick = {
+                    clipboardManager.setText(
+                        AnnotatedString(callManager.diagnosticReport())
+                    )
+                    Toast.makeText(
+                        context,
+                        "Diagnóstico de llamada copiado",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            ) {
+                Text("Copiar diagnóstico de la llamada")
+            }
+        }
         when {
             videoCall -> Unit
             incoming && callState == null -> {
@@ -1209,23 +1243,55 @@ internal fun CallScreen(
             }
             incoming && callState?.status == CallUiStatus.INCOMING_RINGING -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Button(onClick = callManager::rejectIncoming) { Text("Rechazar") }
-                    Button(onClick = {
-                        if (microphonePermission) callManager.acceptIncoming()
-                        else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }) { Text("Responder") }
+                    Button(
+                        onClick = callManager::rejectIncoming,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F)
+                        ),
+                        modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
+                    ) {
+                        Text("Rechazar")
+                    }
+                    Button(
+                        onClick = {
+                            if (microphonePermission) callManager.acceptIncoming()
+                            else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = androidx.compose.ui.graphics.Color(0xFF2E7D32)
+                        ),
+                        modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
+                    ) {
+                        Text("Responder")
+                    }
                 }
             }
             callState?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED) -> {
-                Button(onClick = onBack) { Text("Cerrar") }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TextButton(onClick = onBack) { Text("Cerrar") }
+                    if (!incoming) {
+                        Button(onClick = {
+                            callManager.recordClientDiagnostic(
+                                "call_retry_requested",
+                                "previousStatus=${callState?.status?.name ?: "(none)"}"
+                            )
+                            callManager.startOutgoing(conversationId)
+                        }) {
+                            Text("Llamar de nuevo")
+                        }
+                    }
+                }
             }
             callState?.status == null -> {
-                Button(onClick = {
-                    if (microphonePermission) callManager.startOutgoing(conversationId)
-                    else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }) {
-                    Text(if (callState?.status == CallUiStatus.FAILED) "Reintentar" else "Llamar")
-                }
+                CircularProgressIndicator(
+                    modifier = Modifier.padding(top = 24.dp),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "Iniciando llamada…",
+                    modifier = Modifier.padding(top = 12.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             else -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1241,7 +1307,10 @@ internal fun CallScreen(
                         callManager.endCall()
                         onBack()
                     },
-                    modifier = Modifier.padding(top = 20.dp)
+                    modifier = Modifier.padding(top = 20.dp).height(56.dp).widthIn(min = 180.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F)
+                    )
                 ) {
                     Text(if (incoming) "Finalizar llamada" else "Colgar")
                 }

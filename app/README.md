@@ -198,6 +198,33 @@ Por ello, la voz está implementada en código pero aún no se certifica como
 funcional en producción. `call_connected` es un reporte autenticado del cliente:
 Rust valida participantes y transición, pero no puede verificar el estado real
 del PeerConnection remoto.
+Durante una llamada activa o terminada, la pantalla incluye «Copiar diagnóstico
+de la llamada». El texto registra estados, eventos de señalización, errores
+Realtime, permisos de micrófono, estados ICE/WebRTC y la configuración de STUN/
+TURN sin incluir credenciales, tokens ni el contenido SDP. Permite identificar
+si el rechazo fue local, de permisos, de autorización o provino del servidor.
+Los rechazos automáticos del destinatario ya incluyen un código específico:
+permiso inexistente, permiso retirado, identidad bloqueada, identidad o
+dispositivo receptor incorrecto, invitación expirada o fallo al verificar el
+permiso local. Este código aparece como `reason` en el diagnóstico copiado.
+Si Rust responde `call_recipient_offline`, Android conserva la invitación activa
+y reintenta enviarla cada 2 segundos durante una ventana de 30 segundos. Así se
+permite que el destinatario vuelva a conectarse sin obligar al usuario a iniciar
+otra llamada desde cero. Si vuelve a quedar inactivo hasta el final de la
+ventana, la llamada termina con un diagnóstico de que no se logró recuperar la
+conexión. Cargar la regla local de permiso sigue siendo independiente: ambos
+dispositivos deben autorizarse antes de aceptar llamadas.
+Después de finalizar una llamada, la pantalla permite cerrar o iniciar otra
+llamada con «Llamar de nuevo» (solo en la parte que inició la llamada).
+Android ignora ofertas, respuestas y errores tardíos asociados a una llamada ya
+terminada para evitar reinicios ICE o errores `call_not_found` posteriores.
+La pantalla de llamada inicia la conexión automáticamente al pulsar el icono
+de llamada desde el chat. Responder aparece en verde y rechazar o colgar en rojo.
+Mientras exista una sesión autenticada, Android mantiene un servicio en primer
+plano con una notificación permanente de «JChat conectado» y el WebSocket Realtime
+sigue intentando reconectar en segundo plano. Android puede suspender o cerrar
+el proceso por optimización de batería, límite de memoria o cierre forzado;
+en esos casos el usuario debe excluir JChat de las optimizaciones de batería.
 
 ## Estado de mensajería y límites
 

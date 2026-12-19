@@ -1287,29 +1287,47 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     ) {
         if (activeAccountId != accountId) return
         if (signal.type == CallEventType.INVITE) {
-            val authorized = try {
+            val rejectionReason = try {
                 ensureLocalRealtimeIdentity()
                 val serverOrigin = realtimeServerUrl
+                    ?: return rejectCallInvite(signal, "realtime_server_missing")
                 val ownerIdentityId = localIdentityId
+                    ?: return rejectCallInvite(signal, "local_identity_missing")
                 val ownerDeviceId = localDeviceId
-                serverOrigin != null &&
-                    ownerIdentityId != null &&
-                    ownerDeviceId != null &&
-                    signal.recipientIdentityId == ownerIdentityId &&
-                    signal.recipientDeviceId == ownerDeviceId &&
-                    signal.expiresAt > System.currentTimeMillis() &&
-                    store.callAccessRule(
-                        serverOrigin,
-                        accountId,
-                        ownerIdentityId,
-                        signal.senderIdentityId
-                    )?.canCall == true
+                    ?: return rejectCallInvite(signal, "local_device_missing")
+                when {
+                    signal.recipientIdentityId != ownerIdentityId ->
+                        "recipient_identity_mismatch"
+                    signal.recipientDeviceId != null &&
+                        signal.recipientDeviceId != ownerDeviceId ->
+                        "recipient_device_mismatch"
+                    signal.expiresAt <= System.currentTimeMillis() ->
+                        "invitation_expired"
+                    else -> {
+                        val rule = store.callAccessRule(
+                            serverOrigin,
+                            accountId,
+                            ownerIdentityId,
+                            signal.senderIdentityId
+                        )
+                        when {
+                            rule == null -> "call_permission_missing"
+                            rule.blocked -> "call_peer_blocked"
+                            !rule.allowed -> "call_permission_revoked"
+                            else -> null
+                        }
+                    }
+                }
             } catch (exception: Exception) {
-                Log.w(TAG, "No se pudo verificar el permiso local de una llamada.", exception)
-                false
+                Log.w(
+                    TAG,
+                    "No se pudo verificar el permiso local de una llamada.",
+                    exception
+                )
+                "call_permission_check_failed"
             }
-            if (!authorized) {
-                rejectCallInvite(signal)
+            if (rejectionReason != null) {
+                rejectCallInvite(signal, rejectionReason)
                 return
             }
             if (_activeCallSignal.value?.callId?.let { it != signal.callId } == true) {
@@ -1358,8 +1376,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         }
     }
 
-    private fun rejectCallInvite(signal: CallSignal) {
-        val unavailable = JSONObject().put("reason", "unavailable")
+    private fun rejectCallInvite(signal: CallSignal, reason: String = "unavailable") {
+        val unavailable = JSONObject().put("reason", reason)
         if (realtimeClient?.sendCallResponse(
                 CallEventType.REJECT,
                 signal,

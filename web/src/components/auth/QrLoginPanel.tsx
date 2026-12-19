@@ -7,6 +7,7 @@ import { LoaderCircle, RefreshCw } from "lucide-react";
 type QrChallenge = {
   challengeId: string;
   secret: string;
+  expiresAt: number;
 };
 
 type ApiResult = {
@@ -34,9 +35,10 @@ export function QrLoginPanel() {
   const router = useTransitionRouter();
   const qrContainerRef = useRef<HTMLDivElement>(null);
   const [challenge, setChallenge] = useState<QrChallenge | null>(null);
-  const [status, setStatus] = useState<"loading" | "pending" | "expired">("loading");
+  const [status, setStatus] = useState<"loading" | "pending" | "approved" | "expired">("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
+  const [secondsRemaining, setSecondsRemaining] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -78,8 +80,10 @@ export function QrLoginPanel() {
         setChallenge({
           challengeId: result.challengeId,
           secret: result.secret,
+          expiresAt: result.expiresAt,
         });
         setStatus("pending");
+        setSecondsRemaining(Math.max(0, result.expiresAt - Math.floor(Date.now() / 1000)));
       } catch (error) {
         if (!active) return;
         setErrorMessage(error instanceof Error ? error.message : String(error));
@@ -133,6 +137,27 @@ export function QrLoginPanel() {
   }, [challenge]);
 
   useEffect(() => {
+    if (!challenge || status !== "pending") return;
+
+    const updateCountdown = () => {
+      const remaining = Math.max(
+        0,
+        challenge.expiresAt - Math.floor(Date.now() / 1000),
+      );
+      setSecondsRemaining(remaining);
+      if (remaining === 0) {
+        setStatus("expired");
+        setErrorMessage(null);
+        setGeneration((value) => value + 1);
+      }
+    };
+
+    updateCountdown();
+    const timer = setInterval(updateCountdown, 1000);
+    return () => clearInterval(timer);
+  }, [challenge, status]);
+
+  useEffect(() => {
     const currentChallenge = challenge;
     if (!currentChallenge || status !== "pending") return;
     const challengeId = currentChallenge.challengeId;
@@ -149,6 +174,15 @@ export function QrLoginPanel() {
         });
         const result = await readResult(response);
         if (!response.ok) {
+          if ([401, 404, 410].includes(response.status) && active) {
+            setStatus("expired");
+            setErrorMessage(
+              typeof result.message === "string"
+                ? result.message
+                : "El código QR expiró. Genera uno nuevo para continuar.",
+            );
+            return;
+          }
           throw new Error(
             typeof result.message === "string"
               ? result.message
@@ -157,6 +191,7 @@ export function QrLoginPanel() {
         }
 
         if (result.status === "APPROVED") {
+          if (active) setStatus("approved");
           const exchangeResponse = await fetch("/api/auth/qr/exchange", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -199,6 +234,7 @@ export function QrLoginPanel() {
           return;
         }
 
+        if (active) setErrorMessage(null);
         timer = setTimeout(() => void poll(), 1800);
       } catch (error) {
         if (!active) return;
@@ -229,6 +265,18 @@ export function QrLoginPanel() {
           </div>
         )}
       </div>
+
+      {status === "pending" && (
+        <p aria-live="polite" className="mt-3 text-xs font-medium text-slate-500 dark:text-[#8696a0]">
+          Esperando aprobación · código renovado en {secondsRemaining}s
+        </p>
+      )}
+      {status === "approved" && (
+        <p aria-live="polite" className="mt-3 inline-flex items-center gap-2 text-sm font-medium text-emerald-600">
+          <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+          Inicio aprobado, entrando…
+        </p>
+      )}
 
       {errorMessage && (
         <p aria-live="polite" className="mt-4 max-w-sm text-sm text-rose-600">

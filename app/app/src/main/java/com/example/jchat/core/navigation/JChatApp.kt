@@ -63,6 +63,7 @@ import com.example.jchat.data.settings.ThemeModeStore
 import com.example.jchat.data.settings.DevelopmentModeSettings
 import com.example.jchat.data.settings.DevelopmentModeStore
 import com.example.jchat.data.push.PushTokenRegistrar
+import com.example.jchat.data.realtime.JChatRealtimeService
 import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
@@ -367,6 +368,14 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         } else {
             serverIdentifiers = null
             identifiersError = null
+        }
+    }
+
+    LaunchedEffect(gate) {
+        if (gate == AppGate.AUTHENTICATED) {
+            JChatRealtimeService.start(context)
+        } else {
+            JChatRealtimeService.stop(context)
         }
     }
 

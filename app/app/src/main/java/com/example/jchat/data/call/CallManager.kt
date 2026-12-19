@@ -30,6 +30,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class CallUiStatus {
@@ -87,9 +90,12 @@ internal class CallManager(
     private var ringtone: Ringtone? = null
     private var heartbeatJob: Job? = null
     private var recoveryJob: Job? = null
+    private var offlineRetryJob: Job? = null
+    private var offlineRetryCount = 0
     private var restartingIce = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
+    private val diagnosticEvents = mutableListOf<String>()
 
     fun collectSignals(
         signals: SharedFlow<CallSignal>,
@@ -101,6 +107,39 @@ internal class CallManager(
         scope.launch {
             errors.collect(::handleError)
         }
+    }
+
+    fun recordClientDiagnostic(event: String, detail: String) {
+        recordDiagnostic(event, detail)
+    }
+
+    fun diagnosticReport(): String {
+        val state = _state.value
+        val formatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
+        val events = synchronized(diagnosticEvents) { diagnosticEvents.joinToString("\n") }
+        val microphonePermission = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        return buildString {
+            appendLine("JChat call diagnostic")
+            appendLine("generatedAt=${formatter.format(Date())}")
+            appendLine("callId=${state?.callId ?: "(none)"}")
+            appendLine("status=${state?.status?.name ?: "(none)"}")
+            appendLine("isIncoming=${state?.isIncoming ?: incoming}")
+            appendLine("message=${state?.message ?: "(none)"}")
+            appendLine("peerIdentityId=${state?.peerIdentityId ?: "(none)"}")
+            appendLine("microphoneMuted=$microphoneMuted")
+            appendLine("speakerEnabled=$speakerEnabled")
+            appendLine("offlineRetryCount=$offlineRetryCount")
+            appendLine("offlineRetryActive=${offlineRetryJob?.isActive == true}")
+            appendLine("audioPermission=${if (microphonePermission) "GRANTED" else "DENIED"}")
+            appendLine("webrtcClient=${if (webRtcClient != null) "ACTIVE" else "NONE"}")
+            appendLine("stun=stun.l.google.com:19302")
+            appendLine("turn=NOT_CONFIGURED")
+            appendLine("events:")
+            append(events)
+        }.trimEnd()
     }
 
     fun observeActiveSignal(signal: CallSignal?) {
@@ -121,10 +160,16 @@ internal class CallManager(
                 CallUiStatus.FAILED
             )
         ) return
+        synchronized(diagnosticEvents) { diagnosticEvents.clear() }
+        recordDiagnostic("outgoing_start", "conversation=$conversationId")
         startingCall = true
         scope.launch {
             try {
                 val invite = signaling.startVoiceCall(conversationId)
+                recordDiagnostic(
+                    "invite_sent",
+                    "callId=${invite.callId}; recipientIdentity=${invite.recipientIdentityId}; protocol=${invite.protocolVersion}"
+                )
                 val sameSession = _state.value?.callId == invite.callId
                 outgoingSignal = invite
                 if (!sameSession) {
@@ -146,6 +191,10 @@ internal class CallManager(
                 throw cancelled
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo iniciar la llamada de voz.", exception)
+                recordDiagnostic(
+                    "outgoing_failed",
+                    "${exception.javaClass.simpleName}: ${exception.message ?: "sin detalle"}"
+                )
                 _state.value = CallUiState(
                     callId = "",
                     peerIdentityId = "",
@@ -182,6 +231,10 @@ internal class CallManager(
                 throw cancelled
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo aceptar la llamada.", exception)
+                recordDiagnostic(
+                    "incoming_accept_failed",
+                    "${exception.javaClass.simpleName}: ${exception.message ?: "sin detalle"}"
+                )
                 signaling.sendCallEvent(
                     CallEventType.REJECT,
                     invite,
@@ -200,10 +253,14 @@ internal class CallManager(
     fun rejectIncoming() {
         val invite = remoteSignal ?: return
         if (incoming && !accepted) {
-            signaling.sendCallEvent(
+            val sent = signaling.sendCallEvent(
                 CallEventType.REJECT,
                 invite,
                 JSONObject().put("reason", "declined")
+            )
+            recordDiagnostic(
+                "incoming_rejected",
+                "callId=${invite.callId}; reason=declined; sendAccepted=$sent"
             )
         }
         finish(CallUiStatus.ENDED, "Llamada rechazada.")
@@ -217,6 +274,10 @@ internal class CallManager(
             else -> CallEventType.CANCEL
         }
         val sent = signaling.sendCallEvent(event, context)
+        recordDiagnostic(
+            "call_end_requested",
+            "event=${event.wireValue}; sendAccepted=$sent"
+        )
         finish(
             if (sent) CallUiStatus.ENDED else CallUiStatus.FAILED,
             if (sent) "Llamada finalizada." else "Se perdió la conexión de señalización."
@@ -237,6 +298,10 @@ internal class CallManager(
 
     override fun onLocalIceCandidate(candidate: IceCandidate) {
         val context = remoteSignal ?: return
+        recordDiagnostic(
+            "ice_candidate_local",
+            "mid=${candidate.sdpMid ?: "(unknown)"}; mLine=${candidate.sdpMLineIndex}"
+        )
         val payload = JSONObject()
             .put("candidate", candidate.sdp)
             .put("sdp_mid", candidate.sdpMid ?: "")
@@ -246,9 +311,12 @@ internal class CallManager(
         }
     }
 
-    override fun onIceGatheringStateChanged(state: PeerConnection.IceGatheringState) = Unit
+    override fun onIceGatheringStateChanged(state: PeerConnection.IceGatheringState) {
+        recordDiagnostic("ice_gathering_state", state.name)
+    }
 
     override fun onConnectionStateChanged(state: MediaConnectionState) {
+        recordDiagnostic("webrtc_connection_state", state.name)
         when (state) {
             MediaConnectionState.CONNECTED -> {
                 restartingIce = false
@@ -295,6 +363,13 @@ internal class CallManager(
     private fun handleSignal(signal: CallSignal) {
         if (closed.get()) return
         val current = _state.value
+        recordDiagnostic(
+            "signal_received",
+            "type=${signal.type.wireValue}; callId=${signal.callId}; " +
+                "senderIdentity=${signal.senderIdentityId}; " +
+                "recipientIdentity=${signal.recipientIdentityId}; " +
+                "recipientDevice=${signal.recipientDeviceId ?: "(null)"}"
+        )
         if (signal.type == CallEventType.INVITE && current?.status in
             setOf(null, CallUiStatus.ENDED, CallUiStatus.FAILED)
         ) {
@@ -330,7 +405,10 @@ internal class CallManager(
         if (current?.callId != signal.callId) return
         remoteSignal = signal
         when (signal.type) {
-            CallEventType.RINGING -> setStatus(CallUiStatus.RINGING, "Esperando respuesta…")
+            CallEventType.RINGING -> {
+                cancelOfflineRetry()
+                setStatus(CallUiStatus.RINGING, "Esperando respuesta…")
+            }
             CallEventType.ACCEPT -> {
                 accepted = true
                 setStatus(CallUiStatus.CONNECTING, "Conectando…")
@@ -340,11 +418,52 @@ internal class CallManager(
             CallEventType.OFFER -> scope.launch { receiveOffer(signal) }
             CallEventType.ANSWER -> scope.launch { receiveAnswer(signal) }
             CallEventType.ICE_CANDIDATE -> receiveIceCandidate(signal)
-            CallEventType.REJECT -> finish(CallUiStatus.ENDED, "La llamada fue rechazada.")
-            CallEventType.BUSY -> finish(CallUiStatus.ENDED, "La otra persona está ocupada.")
-            CallEventType.END -> finish(CallUiStatus.ENDED, "La llamada finalizó.")
-            CallEventType.CANCEL -> finish(CallUiStatus.ENDED, "La llamada fue cancelada.")
-            CallEventType.TIMEOUT -> finish(CallUiStatus.ENDED, "La invitación expiró.")
+            CallEventType.REJECT -> {
+                val reason = signal.payload?.optString("reason")?.takeIf { it.isNotBlank() } ?: "(none)"
+                recordDiagnostic("call_rejected", "reason=$reason")
+                val message = when (reason) {
+                    "call_permission_missing" ->
+                        "La llamada fue rechazada: el destinatario no ha autorizado esta identidad."
+                    "call_peer_blocked" ->
+                        "La llamada fue rechazada: el destinatario bloqueó esta identidad."
+                    "call_permission_revoked" ->
+                        "La llamada fue rechazada: el permiso fue retirado."
+                    "recipient_identity_mismatch" ->
+                        "La llamada fue rechazada: la identidad receptora no coincide."
+                    "recipient_device_mismatch" ->
+                        "La llamada fue rechazada: el dispositivo receptor no coincide."
+                    "invitation_expired" ->
+                        "La llamada fue rechazada: la invitación expiró."
+                    "local_identity_missing" ->
+                        "La llamada fue rechazada: el destinatario no tiene una identidad activa."
+                    "local_device_missing" ->
+                        "La llamada fue rechazada: el destinatario no tiene un dispositivo activo."
+                    "realtime_server_missing" ->
+                        "La llamada fue rechazada: el servidor Realtime no está disponible."
+                    "call_permission_check_failed" ->
+                        "La llamada fue rechazada: no se pudo verificar el permiso local."
+                    "declined" -> "La llamada fue rechazada."
+                    "unavailable" -> "La llamada fue rechazada porque el destinatario no está disponible."
+                    else -> "La llamada fue rechazada ($reason)."
+                }
+                finish(CallUiStatus.ENDED, message)
+            }
+            CallEventType.BUSY -> {
+                recordDiagnostic("call_busy", "reason=${signal.payload?.optString("reason") ?: "(none)"}")
+                finish(CallUiStatus.ENDED, "La otra persona está ocupada.")
+            }
+            CallEventType.END -> {
+                recordDiagnostic("call_ended", "remoteEnd=true")
+                finish(CallUiStatus.ENDED, "La llamada finalizó.")
+            }
+            CallEventType.CANCEL -> {
+                recordDiagnostic("call_cancelled", "remoteCancel=true")
+                finish(CallUiStatus.ENDED, "La llamada fue cancelada.")
+            }
+            CallEventType.TIMEOUT -> {
+                recordDiagnostic("call_timeout", "invitationExpired=true")
+                finish(CallUiStatus.ENDED, "La invitación expiró.")
+            }
             CallEventType.INVITATION_CANCELLED ->
                 finish(CallUiStatus.ENDED, "La llamada se respondió desde otro dispositivo.")
             CallEventType.CONNECTED,
@@ -354,19 +473,108 @@ internal class CallManager(
     }
 
     private fun handleError(error: RealtimeInboundEvent.Error) {
+        recordDiagnostic("realtime_error", "code=${error.code}; message=${error.message}")
+        if (error.code == "call_not_found") {
+            val active = _state.value
+            if (active?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                return
+            }
+        }
         if (error.code == "call_rate_limited" || error.code == "call_duplicate_event") {
             Log.w(TAG, "Realtime rechazó un evento de llamada: ${error.code}")
             return
+        }
+        if (error.code == "call_recipient_offline") {
+            val context = outgoingSignal
+            if (context != null && _state.value?.status != CallUiStatus.ENDED &&
+                _state.value?.status != CallUiStatus.FAILED
+            ) {
+                setStatus(
+                    CallUiStatus.RINGING,
+                    "El destinatario está desconectado. Reintentando automáticamente…"
+                )
+                recordDiagnostic(
+                    "offline_retry_started",
+                    "callId=${context.callId}; peerIdentityId=${context.recipientIdentityId}"
+                )
+                startOfflineRetry(context)
+                return
+            }
         }
         val active = _state.value ?: return
         if (active.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) return
         finish(CallUiStatus.FAILED, error.message)
     }
 
+    private fun startOfflineRetry(context: CallSignal) {
+        if (offlineRetryJob?.isActive == true) return
+        offlineRetryCount = 0
+        offlineRetryJob = scope.launch {
+            val now = System.currentTimeMillis()
+            val windowExpiresAt = now + 30_000L
+            while (System.currentTimeMillis() < windowExpiresAt) {
+                delay(2_000L)
+                if (closed.get()) return@launch
+                val active = _state.value ?: return@launch
+                if (active.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                    return@launch
+                }
+                offlineRetryCount += 1
+                val retryAt = System.currentTimeMillis()
+                val retryContext = context.copy(
+                    createdAt = retryAt,
+                    expiresAt = retryAt + 30_000L
+                )
+                val sent = signaling.sendCallEvent(
+                    CallEventType.INVITE,
+                    retryContext
+                )
+                recordDiagnostic(
+                    "offline_retry",
+                    "attempt=$offlineRetryCount; sent=$sent"
+                )
+                if (!sent) {
+                    setStatus(
+                        CallUiStatus.RINGING,
+                        "Esperando reconexión. Reintentando automáticamente…"
+                    )
+                }
+            }
+            if (_state.value?.status != CallUiStatus.ENDED &&
+                _state.value?.status != CallUiStatus.FAILED
+            ) {
+                recordDiagnostic(
+                    "offline_retry_expired",
+                    "attempts=$offlineRetryCount"
+                )
+                finish(
+                    CallUiStatus.FAILED,
+                    "El destinatario no se conectó durante el periodo de reintento."
+                )
+            }
+        }
+    }
+
+    private fun cancelOfflineRetry() {
+        offlineRetryJob?.cancel()
+        offlineRetryJob = null
+    }
+
     private suspend fun createAndSendOffer(iceRestart: Boolean = false) {
         try {
+            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                recordDiagnostic(
+                    "webrtc_offer_skipped",
+                    "reason=call_finished; iceRestart=$iceRestart"
+                )
+                return
+            }
             ensureMediaConnection()
             val description = requireNotNull(webRtcClient).createOffer(iceRestart)
+            recordDiagnostic(
+                "webrtc_offer",
+                "created=true; iceRestart=$iceRestart; sdpType=${description.type}"
+            )
             val context = requireNotNull(remoteSignal) {
                 "No se recibió la aceptación de la llamada."
             }
@@ -378,16 +586,25 @@ internal class CallManager(
             ) {
                 throw IllegalStateException("No se pudo enviar la oferta WebRTC.")
             }
+            recordDiagnostic("webrtc_offer_sent", "sent=true")
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            Log.w(TAG, "No se pudo crear la oferta WebRTC.")
+        } catch (exception: Exception) {
+            Log.w(TAG, "No se pudo crear la oferta WebRTC.", exception)
+            recordDiagnostic(
+                "webrtc_offer_failed",
+                "${exception.javaClass.simpleName}: ${exception.message ?: "sin detalle"}"
+            )
             finish(CallUiStatus.FAILED, "No se pudo iniciar el audio.")
         }
     }
 
     private suspend fun receiveOffer(signal: CallSignal) {
         try {
+            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                recordDiagnostic("webrtc_offer_ignored", "reason=call_finished")
+                return
+            }
             val (type, sdp) = readSdp(signal)
             ensureMediaConnection()
             requireNotNull(webRtcClient).setRemoteDescription(type, sdp)
@@ -412,6 +629,10 @@ internal class CallManager(
 
     private suspend fun receiveAnswer(signal: CallSignal) {
         try {
+            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                recordDiagnostic("webrtc_answer_ignored", "reason=call_finished")
+                return
+            }
             val (type, sdp) = readSdp(signal)
             requireNotNull(webRtcClient).setRemoteDescription(type, sdp)
             remoteDescriptionSet = true
@@ -562,6 +783,8 @@ internal class CallManager(
 
     private fun finish(status: CallUiStatus, message: String) {
         val callId = _state.value?.callId
+        recordDiagnostic("call_finished", "status=${status.name}; message=$message")
+        cancelOfflineRetry()
         stopRingtone()
         heartbeatJob?.cancel()
         heartbeatJob = null
@@ -583,6 +806,7 @@ internal class CallManager(
     }
 
     private fun cleanupMedia() {
+        cancelOfflineRetry()
         heartbeatJob?.cancel()
         heartbeatJob = null
         recoveryJob?.cancel()
@@ -601,7 +825,21 @@ internal class CallManager(
     }
 
     private fun setStatus(status: CallUiStatus, message: String) {
+        recordDiagnostic("call_status", "status=${status.name}; message=$message")
         _state.value = _state.value?.copy(status = status, message = message)
+    }
+
+    private fun recordDiagnostic(event: String, detail: String) {
+        val timestamp = SimpleDateFormat(
+            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+            Locale.US
+        ).format(Date())
+        synchronized(diagnosticEvents) {
+            diagnosticEvents += "$timestamp $event: $detail"
+            if (diagnosticEvents.size > 200) {
+                diagnosticEvents.removeAt(0)
+            }
+        }
     }
 
     private fun sdpPayload(type: String, sdp: String) =
