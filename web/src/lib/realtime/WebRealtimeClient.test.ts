@@ -39,6 +39,7 @@ describe("WebRealtimeClient lifecycle", () => {
         protocol: "http:",
         host: "localhost",
       },
+      dispatchEvent: vi.fn(),
     });
   });
 
@@ -115,6 +116,9 @@ describe("WebRealtimeClient lifecycle", () => {
       socket?.onmessage?.({ data: JSON.stringify({ type: "device_revoked" }) });
       expect(socket?.readyState).toBe(MockWebSocket.CLOSED);
       expect(vi.getTimerCount()).toBe(0);
+      expect(window.dispatchEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "jchat:device-revoked" }),
+      );
       client.close();
       expect(socket?.close).toHaveBeenCalled();
     });

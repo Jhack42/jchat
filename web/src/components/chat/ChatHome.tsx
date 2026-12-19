@@ -3,6 +3,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { useEffect } from "react";
+import { useTransitionRouter } from "next-view-transitions";
 import {
   Archive,
   FileText,
@@ -39,13 +40,28 @@ function getInitials(name: string) {
 }
 
 export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
+  const router = useTransitionRouter();
+
   useEffect(() => {
     const realtime = getWebRealtimeClient();
     void realtime.start().catch(() => {
       realtime.close();
     });
-    return () => realtime.close();
-  }, []);
+    const handleDeviceRevoked = () => {
+      realtime.close();
+      void fetch("/api/auth/logout", {
+        method: "POST",
+        cache: "no-store",
+      }).finally(() => {
+        router.replace("/login?reason=session_revoked");
+      });
+    };
+    window.addEventListener("jchat:device-revoked", handleDeviceRevoked);
+    return () => {
+      window.removeEventListener("jchat:device-revoked", handleDeviceRevoked);
+      realtime.close();
+    };
+  }, [router]);
 
   const displayName = getDisplayName(user);
   const initials = getInitials(displayName);

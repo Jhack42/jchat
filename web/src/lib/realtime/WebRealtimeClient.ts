@@ -236,6 +236,13 @@ export class WebRealtimeClient {
           this.socketGeneration += 1;
           this.clearTimers();
           socket.close();
+          if (
+            typeof window !== "undefined"
+            && typeof window.dispatchEvent === "function"
+            && typeof CustomEvent !== "undefined"
+          ) {
+            window.dispatchEvent(new CustomEvent("jchat:device-revoked"));
+          }
         }
       } catch {
         return;
