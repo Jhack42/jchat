@@ -44,7 +44,7 @@ Ejecuta el servidor de desarrollo desde esta carpeta:
 pnpm dev
 ```
 
-Next.js escucha en `http://localhost:3000` y se ejecuta por separado de NGINX.
+Next.js escucha en `http://localhost:3016/web` y se ejecuta por separado de NGINX.
 Abre la aplicación desde el origen donde Next.js esté publicado. NGINX escucha
 en `http://localhost:8080` para servir el panel de diagnóstico y recibir las
 llamadas backend del servidor Next.js; no actúa como proxy del frontend.

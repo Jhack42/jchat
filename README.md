@@ -85,8 +85,8 @@ $env:DATABASE_URL = "jdbc:postgresql://localhost:5432/jchat"
 $env:DATABASE_USERNAME = "usuario_local"
 $env:DATABASE_PASSWORD = Read-Host "Contrasena de PostgreSQL"
 $env:AUTH_COOKIE_SECURE = "false"
-$env:AUTH_CORS_ORIGINS = "http://localhost:3000"
-$env:AUTH_FRONTEND_ORIGIN = "http://localhost:3000"
+$env:AUTH_CORS_ORIGINS = "http://localhost:8080,http://localhost:3016"
+$env:AUTH_FRONTEND_ORIGIN = "http://localhost:8080"
 .\gradlew.bat quarkusDev
 ```
 
@@ -111,8 +111,9 @@ pnpm install
 pnpm dev
 ```
 
-Next.js escucha por separado en `http://localhost:3000`; NGINX no sirve la web.
-NGINX en `http://localhost:8080` muestra el panel de diagnóstico y recibe las
+Next.js escucha por separado en `http://localhost:3016/web`; NGINX expone la web
+mediante `http://localhost:8080/web/`.
+NGINX en `http://localhost:8080/nginx/` muestra el panel de diagnóstico y recibe las
 llamadas backend desde Next.js en `/bak/api/...`; elimina `/bak` y conserva las
 rutas actuales de Quarkus. También mantiene `/api/...` para los clientes
 existentes. El endpoint WebSocket Rust permanece en `/ws`, y las rutas HTTP de

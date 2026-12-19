@@ -2,7 +2,9 @@
 
 Esta configuracion independiente vive en `nginx/` y enruta:
 
-- `/` sirve el panel de estado `html/index.html`.
+- `/` redirige a `/web/`.
+- `/nginx/` sirve el panel de estado `html/index.html`.
+- `/web/` reenvía la aplicación Next.js a `127.0.0.1:3016`.
 - `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
   reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
   `/api/auth/login`.
@@ -105,10 +107,10 @@ ejecucion con `chmod +x bin/linux/nginx`.
 
 ## Panel de diagnóstico
 
-El panel `html/index.html` se publica en `http://localhost:8080/` y tambien en
-`http://localhost:8080/__health/diagnostics`; se actualiza cada 15 segundos.
-Next.js no forma parte del proxy NGINX y se abre desde el origen donde se
-ejecute la web, por ejemplo `http://localhost:3000` durante desarrollo.
+El panel `html/index.html` se publica en `http://localhost:8080/nginx/` y
+tambien en `http://localhost:8080/__health/diagnostics`; se actualiza cada 15
+segundos. La aplicacion web se publica en `http://localhost:8080/web/` y Next.js
+escucha en `127.0.0.1:3016`.
 
 - NGINX se comprueba mediante `GET /__health/nginx`.
 - Quarkus se sondea mediante `/__health/backend`.
@@ -147,6 +149,8 @@ listeners de Quarkus y Rust. Comprueba el panel de diagnostico y las sondas:
 
 ```bash
 curl -i http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/nginx/
+curl -i http://127.0.0.1:8080/web/
 curl -i http://127.0.0.1:8080/__health/diagnostics
 curl -i http://127.0.0.1:8080/__health/nginx
 curl -i http://127.0.0.1:8080/__health/backend

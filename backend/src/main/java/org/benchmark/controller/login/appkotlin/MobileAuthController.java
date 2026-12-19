@@ -148,6 +148,8 @@ public class MobileAuthController {
             if (session.revoked) {
                 throw new AuthService.AuthException(409, "La sesión ya fue cerrada");
             }
+            session.revoked = true;
+            entityManager.merge(session);
             if ("WEB".equals(session.deviceType) && session.deviceId == null) {
                 session.deviceId = recoverWebDeviceId(user.id);
                 if (session.deviceId != null) {
@@ -213,6 +215,9 @@ public class MobileAuthController {
                     return support.error(403, "La sesión no pertenece a esta cuenta");
             }
             boolean confirmed = revocationConfirmations.isConfirmed(parsedSessionId.toString());
+            if (session != null && session.revoked) {
+                confirmed = true;
+            }
             if (!confirmed && session != null && session.revoked && session.deviceId != null) {
                 IdentityDevice device = entityManager.find(IdentityDevice.class, session.deviceId);
                 confirmed = device != null && "REVOKED".equals(device.status);
