@@ -14,6 +14,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 import org.benchmark.auth.AuthService;
+import org.benchmark.auth.UserAccount;
 import org.benchmark.auth.QrLoginService;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.LoginRequest;
@@ -25,7 +26,6 @@ import org.jboss.logging.Logger;
 
 import java.util.Map;
 import java.util.UUID;
-import java.time.Instant;
 
 @Path("/api/mobile/auth")
 public class MobileAuthController {
@@ -112,7 +112,16 @@ public class MobileAuthController {
                     AuthSession.class,
                     sessionId,
                     LockModeType.PESSIMISTIC_WRITE);
-            auth.revokeLinkedDevice(token, UUID.fromString(sessionId).toString());
+            UUID parsedSessionId = UUID.fromString(sessionId);
+            UserAccount user = auth.currentUser(token)
+                    .orElseThrow(() -> new AuthService.AuthException(401, "Autenticación requerida"));
+            if (session == null || !session.userId.equals(user.id)) {
+                throw new AuthService.AuthException(404, "Dispositivo vinculado no encontrado");
+            }
+            if (session.revoked) {
+                throw new AuthService.AuthException(409, "La sesión ya fue cerrada");
+            }
+            revocationConfirmations.request(parsedSessionId.toString());
             RealtimeRevocationService.RevocationResult revocation =
                     realtimeRevocationService.notLinked();
             if (session != null && session.deviceId != null) {
@@ -126,9 +135,6 @@ public class MobileAuthController {
                             sessionId,
                             device.identityId,
                             device.id);
-                    device.status = "REVOKED";
-                    device.revokedAt = Instant.now();
-                    entityManager.merge(device);
                     revocation = realtimeRevocationService.disconnect(device.identityId, device.id);
                 }
             }
@@ -160,16 +166,18 @@ public class MobileAuthController {
             UUID parsedSessionId = UUID.fromString(sessionId);
             AuthSession session = entityManager.find(AuthSession.class, parsedSessionId.toString());
             var currentUser = auth.currentUser(token).orElse(null);
-            if (session == null || session.revoked) {
-                if (session != null && currentUser != null && !session.userId.equals(currentUser.id)) {
+            if (session != null && currentUser != null && !session.userId.equals(currentUser.id)) {
                     return support.error(403, "La sesión no pertenece a esta cuenta");
-                }
-                return Response.ok(Map.of(
-                        "success", true,
-                        "confirmed", revocationConfirmations.isConfirmed(parsedSessionId.toString()),
-                        "sessionRevoked", true)).build();
             }
-            return support.error(404, "La sesión todavía no fue revocada.");
+            boolean confirmed = revocationConfirmations.isConfirmed(parsedSessionId.toString());
+            if (!confirmed && session != null && session.revoked && session.deviceId != null) {
+                IdentityDevice device = entityManager.find(IdentityDevice.class, session.deviceId);
+                confirmed = device != null && "REVOKED".equals(device.status);
+            }
+            return Response.ok(Map.of(
+                    "success", true,
+                    "confirmed", confirmed,
+                    "sessionRevoked", session == null || session.revoked)).build();
         } catch (IllegalArgumentException e) {
             return support.error(400, "Identificador de sesión inválido");
         }

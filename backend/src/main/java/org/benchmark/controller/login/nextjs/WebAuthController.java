@@ -77,6 +77,21 @@ public class WebAuthController {
         if (sessionId == null) {
             return support.error(401, "Sesión no válida");
         }
+        AuthSession session = auth.currentSessionForUpdate(token).orElse(null);
+        if (session != null) {
+            if (session.deviceId != null) {
+                IdentityDevice device = entityManager.find(
+                        IdentityDevice.class,
+                        session.deviceId,
+                        LockModeType.PESSIMISTIC_WRITE);
+                if (device != null && "WEB".equals(device.type) && "ACTIVE".equals(device.status)) {
+                    device.status = "REVOKED";
+                    device.revokedAt = Instant.now();
+                    entityManager.merge(device);
+                }
+            }
+            auth.revoke(token);
+        }
         revocationConfirmations.markConfirmed(sessionId);
         return Response.ok(Map.of(
                 "success", true,
