@@ -91,6 +91,17 @@ impl ConnectionManager {
         false
     }
 
+    pub fn disconnect_device(&self, identity_id: Uuid, device_id: Uuid, message: &str) -> usize {
+        let connections = match self.devices.remove(&(identity_id, device_id)) {
+            Some((_, connections)) => connections,
+            None => return 0,
+        };
+        connections
+            .values()
+            .filter(|connection| connection.sender.try_send(message.to_owned()).is_ok())
+            .count()
+    }
+
     pub fn deliver(&self, identity_id: Uuid, device_id: Uuid, message: &str) -> usize {
         self.devices
             .get(&(identity_id, device_id))

@@ -4,6 +4,7 @@ import { LogOut } from "lucide-react";
 import { sileo } from "sileo";
 import { useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
+import { getWebRealtimeClient } from "../../lib/realtime/WebRealtimeClient";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -15,6 +16,7 @@ export function LogoutButton({ className }: Readonly<{ className: string }>) {
 
   async function handleLogout() {
     setIsLoggingOut(true);
+    getWebRealtimeClient().close();
     try {
       const response = await fetch("/api/auth/logout", {
         method: "POST",

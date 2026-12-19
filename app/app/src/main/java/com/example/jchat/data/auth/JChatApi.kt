@@ -800,7 +800,8 @@ object JChatApi {
         timeoutMillis: Int = 10_000,
         allowEmptyResponse: Boolean = false
     ): JSONObject = withContext(Dispatchers.IO) {
-        val connection = (URL("${serverUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
+        val normalizedServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
+        val connection = (URL("${normalizedServerUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = timeoutMillis
             readTimeout = timeoutMillis

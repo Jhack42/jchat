@@ -25,9 +25,10 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
@@ -56,6 +57,7 @@ struct AppState {
     file_transfers: Arc<FileTransferRegistry>,
     instance_id: Uuid,
     notification_client: Client,
+    revoked_devices: Arc<DashMap<(Uuid, Uuid), u64>>,
 }
 
 pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std::io::Error> {
@@ -88,6 +90,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         file_transfers: Arc::new(FileTransferRegistry::default()),
         instance_id: Uuid::new_v4(),
         notification_client: Client::new(),
+        revoked_devices: Arc::new(DashMap::new()),
     };
     let cleanup_state = state.clone();
     tokio::spawn(async move {
@@ -130,6 +133,10 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
             "/admin/v1/connections/{connection_id}",
             get(admin_connection),
         )
+        .route(
+            "/admin/v1/devices/{identity_id}/{device_id}/disconnect",
+            post(admin_disconnect_device),
+        )
         .route("/ws", get(websocket))
         .with_state(state)
         .layer(TraceLayer::new_for_http());
@@ -148,6 +155,12 @@ async fn websocket(
         Ok(principal) => principal,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
+    if state
+        .revoked_devices
+        .contains_key(&(principal.identity_id, principal.device_id))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if state
         .connections
         .connections_for_device(principal.identity_id, principal.device_id)
@@ -447,6 +460,26 @@ async fn admin_connection(
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn admin_disconnect_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((identity_id, device_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    if let Some(response) = authorize_admin(&state, &headers) {
+        return response;
+    }
+    state.revoked_devices.insert((identity_id, device_id), now_millis());
+    let event = ServerEvent::DeviceRevoked {
+        identity_id,
+        device_id,
+    }
+    .json();
+    let disconnected = state
+        .connections
+        .disconnect_device(identity_id, device_id, &event);
+    (StatusCode::OK, Json(serde_json::json!({ "disconnected": disconnected }))).into_response()
 }
 
 fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Option<Response> {

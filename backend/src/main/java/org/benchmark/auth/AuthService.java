@@ -565,6 +565,17 @@ public class AuthService {
     }
 
     @Transactional
+    public int revokeSessionsForDevice(Long userId, UUID deviceId) {
+        if (userId == null || deviceId == null) return 0;
+        return entityManager.createQuery(
+                        "UPDATE AuthSession s SET s.revoked = true "
+                                + "WHERE s.userId = :userId AND s.deviceId = :deviceId")
+                .setParameter("userId", userId)
+                .setParameter("deviceId", deviceId)
+                .executeUpdate();
+    }
+
+    @Transactional
     public Optional<UserAccount> currentUser(String token) {
         return Optional.ofNullable(authenticateSession(token).user());
     }

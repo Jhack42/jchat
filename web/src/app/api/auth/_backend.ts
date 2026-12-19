@@ -251,6 +251,74 @@ export async function proxyGoogleRequest(
   });
 }
 
+export async function proxyIdentityRequest(
+  request: Request,
+  backendPath: string,
+  payload: unknown,
+  forwardCookies = false,
+) {
+  const resolvedBackendUrl = resolveNginxBackendUrl(backendPath);
+  if (!resolvedBackendUrl.ok) {
+    return Response.json(
+      {
+        success: false,
+        message: resolvedBackendUrl.reason === "missing"
+          ? "Falta configurar NGINX_API_URL en el servidor web."
+          : "NGINX_API_URL no es una URL HTTP o HTTPS válida.",
+      },
+      { status: 500, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  let backendResponse: Response;
+  try {
+    backendResponse = await fetch(resolvedBackendUrl.url, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Cookie: request.headers.get("cookie") ?? "",
+      },
+      body: JSON.stringify(payload),
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return Response.json(
+        { success: false, message: "El servidor de identidad tardó demasiado en responder." },
+        { status: 504, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    return Response.json(
+      { success: false, message: "No se pudo conectar con el servidor de identidad." },
+      { status: 502, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const responseHeaders = new Headers({
+    "Cache-Control": "no-store",
+  });
+  if (forwardCookies) {
+    for (const cookie of backendResponse.headers.getSetCookie()) {
+      responseHeaders.append("Set-Cookie", cookie);
+    }
+  }
+  let body: unknown;
+  try {
+    body = await backendResponse.json();
+  } catch {
+    body = {
+      success: false,
+      message: backendResponse.statusText || "Respuesta inválida del servidor de identidad.",
+    };
+  }
+  return Response.json(body, {
+    status: backendResponse.status,
+    headers: responseHeaders,
+  });
+}
+
 export async function proxyAuthGetRequest(
   endpoint: "verify-email" | "check",
   params: URLSearchParams,

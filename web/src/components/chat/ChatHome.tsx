@@ -1,5 +1,8 @@
+"use client";
+
 import Link from "next/link";
 import Image from "next/image";
+import { useEffect } from "react";
 import {
   Archive,
   FileText,
@@ -17,6 +20,7 @@ import {
 import type { AuthenticatedUser } from "../../types/auth";
 import { LogoutButton } from "../layout/LogoutButton";
 import { ThemeToggle } from "../theme/ThemeToggle";
+import { getWebRealtimeClient } from "../../lib/realtime/WebRealtimeClient";
 
 function getDisplayName(user: AuthenticatedUser) {
   return (
@@ -35,6 +39,14 @@ function getInitials(name: string) {
 }
 
 export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
+  useEffect(() => {
+    const realtime = getWebRealtimeClient();
+    void realtime.start().catch(() => {
+      realtime.close();
+    });
+    return () => realtime.close();
+  }, []);
+
   const displayName = getDisplayName(user);
   const initials = getInitials(displayName);
   const isAdmin = user.roles.includes("ROLE_ADMIN");

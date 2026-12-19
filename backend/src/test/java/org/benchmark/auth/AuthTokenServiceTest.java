@@ -47,8 +47,11 @@ class AuthTokenServiceTest {
                 "exp", Instant.now().plusSeconds(120).getEpochSecond()));
         assertTrue(service.verifyDetailed(valid).verified());
 
-        String invalidSignature = valid.substring(0, valid.length() - 1)
-                + (valid.endsWith("A") ? "B" : "A");
+        int signatureIndex = valid.lastIndexOf('.') + 1;
+        char replacement = valid.charAt(signatureIndex) == 'A' ? 'B' : 'A';
+        String invalidSignature = valid.substring(0, signatureIndex)
+                + replacement
+                + valid.substring(signatureIndex + 1);
         assertEquals("token_invalid", service.verifyDetailed(invalidSignature).failureReason());
     }
 

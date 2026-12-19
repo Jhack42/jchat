@@ -50,6 +50,9 @@ public class IdentityResource {
     @Inject
     RealtimeJwtService realtimeJwtService;
 
+    @Inject
+    RealtimeRevocationService realtimeRevocationService;
+
     @GET
     @Path("/current")
     @Transactional
@@ -472,6 +475,169 @@ public class IdentityResource {
     }
 
     @POST
+    @Path("/devices/web/register/request")
+    @Transactional
+    public Map<String, Object> requestWebDevice(@Context HttpHeaders headers,
+                                                WebDeviceRegistrationRequest request) throws Exception {
+        AuthService.AuthenticationResult authentication = authenticatedSession(headers);
+        UserAccount user = authentication.user();
+        AuthSession session = authentication.session();
+        require("WEB".equals(session.deviceType), 403,
+                "El dispositivo Web requiere una sesión web autenticada");
+        Identity identity = identityFor(user);
+
+        if (session.deviceId != null) {
+            IdentityDevice existing = entityManager.find(IdentityDevice.class, session.deviceId);
+            require(existing != null && existing.identityId.equals(identity.id)
+                            && "ACTIVE".equals(existing.status) && "WEB".equals(existing.type),
+                    403, "La sesión está vinculada a un dispositivo diferente");
+            require(request != null && request.signingPublicKey() != null,
+                    400, "Clave pública de dispositivo requerida");
+            byte[] signingKey = decodeKey(request.signingPublicKey());
+            require(MessageDigest.isEqual(existing.signingPublicKey, signingKey),
+                    409, "La clave de dispositivo no coincide con la sesión");
+            return Map.of(
+                    "registered", true,
+                    "deviceId", existing.id,
+                    "challengeId", "",
+                    "nonce", "",
+                    "expiresAt", 0,
+                    "userId", user.id,
+                    "identityId", identity.id,
+                    "sessionId", session.id,
+                    "serverId", localServerId());
+        }
+
+        require(request != null && request.signingPublicKey() != null,
+                400, "Clave pública de dispositivo requerida");
+        byte[] signingKey = decodeKey(request.signingPublicKey());
+        require(deviceKeyIsUnused(identity.id, signingKey),
+                409, "La clave de dispositivo ya está registrada");
+
+        UUID deviceId = UUID.randomUUID();
+        UUID serverId = localServerId();
+        byte[] nonce = new byte[32];
+        new SecureRandom().nextBytes(nonce);
+        Instant now = Instant.now();
+        Instant expiresAt = now.plusSeconds(CHALLENGE_TTL_SECONDS);
+
+        IdentityDevice device = new IdentityDevice();
+        device.id = deviceId;
+        device.identityId = identity.id;
+        device.signingPublicKey = signingKey;
+        device.name = boundedText(request.deviceName(), 120);
+        device.type = "WEB";
+        device.status = "PENDING";
+        device.createdAt = now;
+        entityManager.persist(device);
+
+        IdentityOperationChallenge challenge = new IdentityOperationChallenge();
+        challenge.id = UUID.randomUUID();
+        challenge.userId = user.id;
+        challenge.identityId = identity.id;
+        challenge.sessionId = session.id;
+        challenge.operation = "REGISTER_WEB_DEVICE";
+        challenge.deviceId = deviceId;
+        challenge.serverId = serverId;
+        challenge.nonceHash = IdentityCrypto.sha256(nonce);
+        challenge.nonce = nonce;
+        challenge.createdAt = now;
+        challenge.expiresAt = expiresAt;
+        entityManager.persist(challenge);
+
+        return Map.of(
+                "registered", false,
+                "deviceId", deviceId,
+                "challengeId", challenge.id,
+                "nonce", IdentityCrypto.encode(nonce),
+                "expiresAt", expiresAt.getEpochSecond(),
+                "userId", user.id,
+                "identityId", identity.id,
+                "sessionId", session.id,
+                "serverId", serverId);
+    }
+
+    @POST
+    @Path("/devices/web/register/confirm")
+    @Transactional
+    public Response confirmWebDevice(@Context HttpHeaders headers,
+                                     WebDeviceRegistrationConfirmation confirmation) throws Exception {
+        AuthService.AuthenticationResult authentication = authenticatedSession(headers);
+        UserAccount user = authentication.user();
+        AuthSession session = authentication.session();
+        require("WEB".equals(session.deviceType), 403,
+                "El dispositivo Web requiere una sesión web autenticada");
+        require(confirmation != null && confirmation.challengeId() != null
+                        && confirmation.signature() != null,
+                400, "Confirmación de dispositivo incompleta");
+
+        IdentityOperationChallenge challenge = entityManager.find(
+                IdentityOperationChallenge.class,
+                confirmation.challengeId(),
+                LockModeType.PESSIMISTIC_WRITE);
+        require(challenge != null
+                        && challenge.userId.equals(user.id)
+                        && "REGISTER_WEB_DEVICE".equals(challenge.operation)
+                        && challenge.sessionId.equals(session.id),
+                404, "Desafío de dispositivo no encontrado");
+        require(challenge.consumedAt == null
+                        && challenge.expiresAt.isAfter(Instant.now()),
+                410, "El desafío expiró o ya fue utilizado");
+
+        Identity identity = entityManager.find(Identity.class, challenge.identityId);
+        require(identity != null && "ACTIVE".equals(identity.status),
+                403, "La identidad no está activa");
+        IdentityDevice device = entityManager.find(
+                IdentityDevice.class,
+                challenge.deviceId,
+                LockModeType.PESSIMISTIC_WRITE);
+        require(device != null
+                        && device.identityId.equals(identity.id)
+                        && "PENDING".equals(device.status)
+                        && "WEB".equals(device.type),
+                409, "El dispositivo ya no está pendiente");
+        require(MessageDigest.isEqual(challenge.nonceHash,
+                        IdentityCrypto.sha256(challenge.nonce)),
+                400, "Desafío inválido");
+
+        byte[] proof = decodeSignature(confirmation.signature());
+        byte[] message = IdentityCrypto.webDeviceRegistrationMessage(
+                user.id,
+                identity.id.toString(),
+                session.id,
+                challenge.id.toString(),
+                device.id.toString(),
+                challenge.serverId.toString(),
+                challenge.expiresAt.getEpochSecond(),
+                IdentityCrypto.encode(challenge.nonce),
+                IdentityCrypto.encode(device.signingPublicKey));
+        require(IdentityCrypto.verify(device.signingPublicKey,
+                        message,
+                        proof),
+                401, "Prueba de posesión del dispositivo Web inválida");
+
+        device.status = "ACTIVE";
+        device.authorizedAt = Instant.now();
+        entityManager.merge(device);
+        challenge.consumedAt = Instant.now();
+        entityManager.merge(challenge);
+        String accessToken = auth.bindCurrentSessionToDevice(
+                authControllerSupport.tokenFrom(headers),
+                user,
+                identity.id,
+                device.id);
+        entityManager.flush();
+        return Response.ok(Map.of(
+                        "success", true,
+                        "deviceId", device.id,
+                        "status", "ACTIVE"))
+                .header("Set-Cookie", authControllerSupport.authCookie(
+                        accessToken,
+                        AuthControllerSupport.TOKEN_TTL_SECONDS))
+                .build();
+    }
+
+    @POST
     @Path("/devices/{deviceId}/realtime-token")
     @Consumes(MediaType.APPLICATION_JSON)
     @Transactional
@@ -487,6 +653,13 @@ public class IdentityResource {
                 403, "El dispositivo no está autorizado");
         AuthSession session = auth.currentSession(authControllerSupport.tokenFrom(headers))
                 .orElseThrow(() -> error(401, "Autenticación requerida"));
+        if ("WEB".equals(device.type)) {
+            require(session.deviceId != null && session.deviceId.equals(deviceId),
+                    403, "El token Realtime no corresponde al dispositivo Web de la sesión");
+        } else if (session.deviceId != null) {
+            require(session.deviceId.equals(deviceId),
+                    403, "El token Realtime no corresponde al dispositivo de la sesión");
+        }
         RealtimeJwtService.IssuedToken token = realtimeJwtService.issue(
                 identity.id,
                 device.id,
@@ -519,6 +692,8 @@ public class IdentityResource {
             device.status = "REVOKED";
             device.revokedAt = Instant.now();
             entityManager.merge(device);
+            auth.revokeSessionsForDevice(authenticatedVerifiedUser(headers).id, deviceId);
+            realtimeRevocationService.disconnect(identity.id, deviceId);
         }
         return Response.noContent().build();
     }
@@ -705,6 +880,12 @@ public class IdentityResource {
     }
 
     public record RealtimeTokenRequest() {
+    }
+
+    public record WebDeviceRegistrationRequest(String signingPublicKey, String deviceName) {
+    }
+
+    public record WebDeviceRegistrationConfirmation(UUID challengeId, String signature) {
     }
 
     public record DeviceProofRequest(String requesterProof) {

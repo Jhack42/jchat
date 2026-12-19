@@ -8,9 +8,16 @@ class ServerConfigStore(context: Context) {
     private val preferences = context.applicationContext
         .getSharedPreferences("jchat_server", Context.MODE_PRIVATE)
 
-    fun readUrl(): String = preferences.getString(URL_KEY, null)
-        ?.let(::normalizeServerUrl)
-        ?: normalizeServerUrl(BuildConfig.JCHAT_BACKEND_URL)
+    fun readUrl(): String {
+        val rawUrl = preferences.getString(URL_KEY, null) ?: BuildConfig.JCHAT_BACKEND_URL
+        val safeUrl =
+            if (!BuildConfig.DEBUG && rawUrl.trim().startsWith("http://", ignoreCase = true)) {
+                rawUrl.trim().replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
+            } else {
+                rawUrl
+            }
+        return normalizeServerUrl(safeUrl)
+    }
 
     fun saveUrl(value: String): String {
         val normalized = normalizeServerUrl(value)
@@ -42,7 +49,21 @@ class ServerConfigStore(context: Context) {
     }
 
     companion object {
-        fun normalizeServerUrl(value: String): String = serverCandidates(value).first()
+        fun normalizeServerUrl(value: String): String {
+            val trimmed = value.trim()
+            val productionHttp = !BuildConfig.DEBUG &&
+                trimmed.startsWith("http://", ignoreCase = true)
+            val safeValue =
+                if (productionHttp) {
+                    trimmed.replaceFirst(
+                        Regex("^http://", RegexOption.IGNORE_CASE),
+                        "https://",
+                    )
+                } else {
+                    trimmed
+                }
+            return serverCandidates(safeValue).first()
+        }
 
         fun serverCandidates(value: String): List<String> {
             val input = value.trim().trimEnd('/')

@@ -3162,15 +3162,21 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         remoteUserId: String,
         onSessionTokenUpdated: (String) -> Unit = {}
     ) {
-        realtimeServerUrl = serverUrl
+        realtimeServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
         realtimeSessionToken = sessionToken
         realtimeClient = client
         realtimeRemoteUserId = remoteUserId
         onRealtimeSessionTokenUpdated = onSessionTokenUpdated
         viewModelScope.launch(Dispatchers.IO) {
-            ensureLocalRealtimeIdentity()
-            synchronizeRealtimeRoutes()
-            refreshRealtimeMessagePolicy()
+            try {
+                ensureLocalRealtimeIdentity()
+                synchronizeRealtimeRoutes()
+                refreshRealtimeMessagePolicy()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                Log.w(TAG, "No se pudo configurar el servicio Realtime.", exception)
+            }
         }
     }
 

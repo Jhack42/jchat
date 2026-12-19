@@ -2,6 +2,9 @@ package org.benchmark.controller.login.nextjs;
 
 import jakarta.inject.Inject;
 import io.smallrye.common.annotation.Blocking;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
+import jakarta.transaction.Transactional;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.POST;
@@ -12,9 +15,13 @@ import jakarta.ws.rs.core.Response;
 import org.benchmark.auth.AuthService;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.LoginRequest;
+import org.benchmark.auth.AuthSession;
+import org.benchmark.identity.IdentityDevice;
+import org.benchmark.identity.RealtimeRevocationService;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.time.Instant;
 
 @Path("/api/auth")
 public class WebAuthController {
@@ -23,6 +30,12 @@ public class WebAuthController {
 
     @Inject
     AuthControllerSupport support;
+
+    @Inject
+    EntityManager entityManager;
+
+    @Inject
+    RealtimeRevocationService realtimeRevocationService;
 
     @POST
     @Path("/login")
@@ -53,8 +66,23 @@ public class WebAuthController {
 
     @POST
     @Path("/logout")
+    @Transactional
     public Response logout(@Context HttpHeaders headers) {
-        auth.revoke(support.tokenFrom(headers));
+        String token = support.tokenFrom(headers);
+        AuthSession session = auth.currentSession(token).orElse(null);
+        if (session != null && session.deviceId != null) {
+            IdentityDevice device = entityManager.find(
+                    IdentityDevice.class,
+                    session.deviceId,
+                    LockModeType.PESSIMISTIC_WRITE);
+            if (device != null && "WEB".equals(device.type) && "ACTIVE".equals(device.status)) {
+                device.status = "REVOKED";
+                device.revokedAt = Instant.now();
+                entityManager.merge(device);
+                realtimeRevocationService.disconnect(device.identityId, device.id);
+            }
+        }
+        auth.revoke(token);
         return Response.ok(Map.of("success", true, "message", "Sesión cerrada exitosamente"))
                 .header("Set-Cookie", support.authCookie("", 0))
                 .header("Set-Cookie", support.clearLegacyAuthCookie())

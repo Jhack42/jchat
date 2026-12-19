@@ -194,6 +194,28 @@ public final class IdentityCrypto {
                 + "expires_at=" + expiresAt + "\n");
     }
 
+    public static byte[] webDeviceRegistrationMessage(
+            long userId,
+            String identityId,
+            String sessionId,
+            String challengeId,
+            String deviceId,
+            String serverId,
+            long expiresAt,
+            String nonce,
+            String devicePublicKey) {
+        return message("JCHAT_WEB_DEVICE_REGISTER_V1\n"
+                + "user_id=" + userId + "\n"
+                + "identity_id=" + canonicalText(identityId) + "\n"
+                + "session_id=" + canonicalText(sessionId) + "\n"
+                + "challenge_id=" + canonicalText(challengeId) + "\n"
+                + "device_id=" + canonicalText(deviceId) + "\n"
+                + "server_id=" + canonicalText(serverId) + "\n"
+                + "expires_at=" + expiresAt + "\n"
+                + "nonce=" + canonicalText(nonce) + "\n"
+                + "device_public_key=" + canonicalText(devicePublicKey) + "\n");
+    }
+
     public static boolean verify(byte[] rawPublicKey, byte[] payload, byte[] signatureBytes) throws Exception {
         if (rawPublicKey == null || rawPublicKey.length != 32
                 || payload == null || signatureBytes == null || signatureBytes.length != 64) {

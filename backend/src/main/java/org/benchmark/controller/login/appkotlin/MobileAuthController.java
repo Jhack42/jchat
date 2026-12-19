@@ -2,6 +2,8 @@ package org.benchmark.controller.login.appkotlin;
 
 import jakarta.inject.Inject;
 import io.smallrye.common.annotation.Blocking;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.POST;
@@ -14,9 +16,13 @@ import org.benchmark.auth.AuthService;
 import org.benchmark.auth.QrLoginService;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.LoginRequest;
+import org.benchmark.auth.AuthSession;
+import org.benchmark.identity.IdentityDevice;
+import org.benchmark.identity.RealtimeRevocationService;
 
 import java.util.Map;
 import java.util.UUID;
+import java.time.Instant;
 
 @Path("/api/mobile/auth")
 public class MobileAuthController {
@@ -28,6 +34,12 @@ public class MobileAuthController {
 
     @Inject
     QrLoginService qrLoginService;
+
+    @Inject
+    EntityManager entityManager;
+
+    @Inject
+    RealtimeRevocationService realtimeRevocationService;
 
     @POST
     @Path("/login")
@@ -87,7 +99,23 @@ public class MobileAuthController {
             return support.error(401, "Se requiere una sesión activa de la app móvil");
         }
         try {
+            AuthSession session = entityManager.find(
+                    AuthSession.class,
+                    sessionId,
+                    LockModeType.PESSIMISTIC_WRITE);
             auth.revokeLinkedDevice(token, UUID.fromString(sessionId).toString());
+            if (session != null && session.deviceId != null) {
+                IdentityDevice device = entityManager.find(
+                        IdentityDevice.class,
+                        session.deviceId,
+                        LockModeType.PESSIMISTIC_WRITE);
+                if (device != null && "ACTIVE".equals(device.status) && "WEB".equals(device.type)) {
+                    device.status = "REVOKED";
+                    device.revokedAt = Instant.now();
+                    entityManager.merge(device);
+                    realtimeRevocationService.disconnect(device.identityId, device.id);
+                }
+            }
             return Response.ok(Map.of("success", true, "message", "Dispositivo desvinculado")).build();
         } catch (IllegalArgumentException e) {
             return support.error(400, "Identificador de sesión inválido");

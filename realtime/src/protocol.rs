@@ -235,6 +235,10 @@ pub enum ServerEvent {
         identity_id: Uuid,
         device_id: Uuid,
     },
+    DeviceRevoked {
+        identity_id: Uuid,
+        device_id: Uuid,
+    },
     Delivery {
         message_id: Uuid,
         #[serde(skip_serializing_if = "Option::is_none")]
