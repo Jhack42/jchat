@@ -41,6 +41,47 @@ class SecureTokenStore(context: Context) {
         preferences.edit().remove(LEGACY_TOKEN_KEY).apply()
     }
 
+    fun migrateServer(fromServerUrl: String, toServerUrl: String): Map<String, String> {
+        val from = ServerConfigStore.normalizeServerUrl(fromServerUrl)
+        val to = ServerConfigStore.normalizeServerUrl(toServerUrl)
+        if (from == to) return emptyMap()
+
+        val migrations = mutableMapOf<String, String>()
+        val existingByUserId = accounts(to).associateBy { it.userId }
+
+        for (oldAccount in accounts(from)) {
+            val token = readToken(oldAccount) ?: continue
+            val existing = existingByUserId[oldAccount.userId]
+            val newAccount = if (existing != null) {
+                if (readToken(existing).isNullOrBlank()) {
+                    writeToken(existing, token)
+                }
+                existing
+            } else {
+                saveAccount(
+                    to,
+                    AccountProfile(
+                        oldAccount.userId,
+                        oldAccount.email,
+                        oldAccount.username,
+                        oldAccount.firstName,
+                        oldAccount.lastName
+                    ),
+                    token
+                )
+            }
+            migrations[oldAccount.id] = newAccount.id
+            removeAccount(oldAccount)
+        }
+
+        val legacyToken = readToken(from)
+        if (!legacyToken.isNullOrBlank() && readToken(to).isNullOrBlank()) {
+            writeToken(to, legacyToken)
+        }
+        clear(from)
+        return migrations
+    }
+
     private fun decryptToken(encoded: String, storageKey: String): String? {
         return try {
             val stored = Base64.decode(encoded, Base64.NO_WRAP)

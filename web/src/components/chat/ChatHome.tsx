@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
 import {
   Archive,
@@ -41,6 +41,20 @@ function getInitials(name: string) {
 
 export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const router = useTransitionRouter();
+  const [androidDevices, setAndroidDevices] = useState<Array<{
+    deviceId: string;
+    name: string;
+  }>>([]);
+  const [targetDeviceId, setTargetDeviceId] = useState("");
+  const [identityId, setIdentityId] = useState("");
+  const [messages, setMessages] = useState<Array<{
+    id: string;
+    text: string;
+    mine: boolean;
+    createdAt: number;
+  }>>([]);
+  const [draft, setDraft] = useState("");
+  const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const realtime = getWebRealtimeClient();
@@ -75,6 +89,88 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       realtime.close();
     };
   }, [router]);
+
+  useEffect(() => {
+    const realtime = getWebRealtimeClient();
+    const loadDevices = async () => {
+      try {
+        const [identityResponse, devicesResponse] = await Promise.all([
+          fetch("/api/identities/current", { cache: "no-store" }),
+          fetch("/api/identities/devices", { cache: "no-store" }),
+        ]);
+        const identity = await identityResponse.json() as { identityId?: string };
+        const devices = await devicesResponse.json() as Array<{
+          deviceId: string;
+          name?: string;
+          type?: string;
+          status?: string;
+        }>;
+        if (identityResponse.ok && typeof identity.identityId === "string") {
+          setIdentityId(identity.identityId);
+        }
+        if (devicesResponse.ok) {
+          const android = devices
+            .filter((device) => device.status === "ACTIVE" && device.type !== "WEB")
+            .map((device) => ({
+              deviceId: device.deviceId,
+              name: device.name?.trim() || "Dispositivo Android",
+            }));
+          setAndroidDevices(android);
+          setTargetDeviceId((current) => current || android[0]?.deviceId || "");
+        }
+      } catch {
+        setAndroidDevices([]);
+      }
+    };
+    void loadDevices();
+
+    const handleMessage = (event: Event) => {
+      const delivery = (event as CustomEvent<{
+        message_id: string;
+        encrypted_payload: string;
+        client_created_at?: number;
+      }>).detail;
+      if (!delivery) return;
+      try {
+        const encoded = delivery.encrypted_payload.replace(/-/g, "+").replace(/_/g, "/");
+        const binary = atob(encoded);
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const text = new TextDecoder().decode(bytes);
+        setMessages((current) => {
+          if (current.some((message) => message.id === delivery.message_id)) return current;
+          return [...current, {
+            id: delivery.message_id,
+            text,
+            mine: false,
+            createdAt: delivery.client_created_at ?? Date.now(),
+          }];
+        });
+      } catch {
+        return;
+      }
+    };
+    window.addEventListener("jchat:realtime-message", handleMessage);
+    return () => window.removeEventListener("jchat:realtime-message", handleMessage);
+  }, []);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ block: "end" });
+  }, [messages]);
+
+  const sendDraft = () => {
+    if (!identityId || !targetDeviceId || !draft.trim()) return;
+    const realtime = getWebRealtimeClient();
+    const conversationId = `web-device:${targetDeviceId}`;
+    if (!realtime.sendText(identityId, targetDeviceId, conversationId, draft.trim())) return;
+    const text = draft.trim();
+    setMessages((current) => [...current, {
+      id: crypto.randomUUID(),
+      text,
+      mine: true,
+      createdAt: Date.now(),
+    }]);
+    setDraft("");
+  };
 
   const displayName = getDisplayName(user);
   const initials = getInitials(displayName);
@@ -273,64 +369,93 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           className="relative hidden min-w-0 flex-1 flex-col overflow-hidden bg-[#f0f2f5] sm:flex dark:bg-[#0b141a]"
         >
           <div className="pointer-events-none absolute inset-0 opacity-[0.08] [background-image:radial-gradient(#64748b_0.7px,transparent_0.7px)] [background-size:22px_22px] dark:opacity-[0.12] dark:[background-image:radial-gradient(#91a4ad_0.7px,transparent_0.7px)]" />
-          <div className="relative flex h-full flex-col items-center justify-center px-6 text-center">
-            <div className="w-full max-w-[370px] rounded-3xl border border-slate-200 bg-white px-7 py-8 shadow-2xl shadow-slate-900/10 dark:border-[#26343b] dark:bg-[#111b21] dark:shadow-black/20">
-              <div className="mx-auto mb-6 flex size-[76px] items-center justify-center rounded-[26px] bg-emerald-50 text-emerald-700 dark:bg-[#202c33] dark:text-[#00a884]">
-                <MessageCircle aria-hidden="true" className="size-9" strokeWidth={1.5} />
-              </div>
-              <h2 className="text-xl font-medium tracking-tight text-slate-900 dark:text-[#e9edef]">
-                Tus conversaciones, más cerca
+          <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 dark:border-[#26343b] dark:bg-[#202c33]">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
+                Dispositivo vinculado
               </h2>
-              <p className="mx-auto mt-3 max-w-[290px] text-sm leading-6 text-slate-500 dark:text-[#8696a0]">
-                Selecciona un chat para continuar o inicia una conversación con
-                alguien de tus contactos.
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8696a0]">
+                {androidDevices.find((device) => device.deviceId === targetDeviceId)?.name
+                  ?? "Esperando Android"}
               </p>
-              <Link
-                className="mt-6 inline-flex h-10 items-center gap-2 rounded-full bg-emerald-600 px-5 text-sm font-semibold text-white transition hover:bg-emerald-700 dark:bg-[#00a884] dark:text-[#062e25] dark:hover:bg-[#06cf9c]"
-                href="/dashboard/contacts"
-              >
-                <Send aria-hidden="true" className="size-4" />
-                Iniciar conversación
-              </Link>
             </div>
-
-            <div className="mt-7 flex flex-wrap items-start justify-center gap-3">
-              <Link
-                className="group flex w-[112px] flex-col items-center gap-2 text-center"
-                href="/dashboard/files"
+            {androidDevices.length > 1 && (
+              <select
+                aria-label="Dispositivo Android"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                value={targetDeviceId}
+                onChange={(event) => setTargetDeviceId(event.target.value)}
               >
-                <span className="flex size-12 items-center justify-center rounded-full bg-slate-100 text-slate-600 transition group-hover:bg-slate-200 group-hover:text-slate-900 dark:bg-[#202c33] dark:text-[#d1d7db] dark:group-hover:bg-[#2a3942] dark:group-hover:text-white">
-                  <FileText aria-hidden="true" className="size-5" />
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-[#aebac1]">Compartir archivos</span>
-              </Link>
-              <Link
-                className="group flex w-[112px] flex-col items-center gap-2 text-center"
-                href="/dashboard/contacts"
-              >
-                <span className="flex size-12 items-center justify-center rounded-full bg-slate-100 text-slate-600 transition group-hover:bg-slate-200 group-hover:text-slate-900 dark:bg-[#202c33] dark:text-[#d1d7db] dark:group-hover:bg-[#2a3942] dark:group-hover:text-white">
-                  <Users aria-hidden="true" className="size-5" />
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-[#aebac1]">Añadir contacto</span>
-              </Link>
-              <div className="flex w-[112px] flex-col items-center gap-2 text-center">
-                <span className="flex size-12 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-[#202c33] dark:text-[#8696a0]">
-                  <Phone aria-hidden="true" className="size-5" />
-                </span>
-                <span className="text-[11px] text-slate-400 dark:text-[#8696a0]">Llamadas próximamente</span>
-              </div>
-              <div className="flex w-[112px] flex-col items-center gap-2 text-center">
-                <span className="flex size-12 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-[#202c33] dark:text-[#8696a0]">
-                  <Sparkles aria-hidden="true" className="size-5" />
-                </span>
-                <span className="text-[11px] text-slate-400 dark:text-[#8696a0]">Más funciones pronto</span>
-              </div>
+                {androidDevices.map((device) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </header>
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+              {messages.length === 0 ? (
+                <div className="flex h-full items-center justify-center">
+                  <p className="max-w-xs text-center text-sm text-slate-500 dark:text-[#8696a0]">
+                    {androidDevices.length === 0
+                      ? "No hay ningún dispositivo Android activo."
+                      : "Envía el primer mensaje a tu Android."}
+                  </p>
+                </div>
+              ) : (
+                <div className="mx-auto flex max-w-3xl flex-col gap-2">
+                  {messages.map((message) => (
+                    <div
+                      key={message.id}
+                      className={`flex ${message.mine ? "justify-end" : "justify-start"}`}
+                    >
+                      <div
+                        className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm ${
+                          message.mine
+                            ? "bg-[#00a884] text-[#062e25]"
+                            : "bg-white text-slate-900 shadow-sm dark:bg-[#202c33] dark:text-[#e9edef]"
+                        }`}
+                      >
+                        {message.text}
+                      </div>
+                    </div>
+                  ))}
+                  <div ref={messagesEndRef} />
+                </div>
+              )}
             </div>
-
-            <footer className="absolute bottom-5 flex items-center gap-2 text-[11px] text-slate-400 dark:text-[#667781]">
-              <LockKeyhole aria-hidden="true" className="size-3.5" />
-              JChat · Conversaciones que se sienten cerca
-            </footer>
+            <form
+              className="flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33]"
+              onSubmit={(event) => {
+                event.preventDefault();
+                sendDraft();
+              }}
+            >
+              <textarea
+                aria-label="Mensaje"
+                className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                placeholder="Escribe un mensaje"
+                rows={1}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendDraft();
+                  }
+                }}
+              />
+              <button
+                aria-label="Enviar mensaje"
+                className="flex size-11 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!identityId || !targetDeviceId || !draft.trim()}
+                type="submit"
+              >
+                <Send aria-hidden="true" className="size-5" />
+              </button>
+            </form>
           </div>
         </section>
       </div>

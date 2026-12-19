@@ -14,6 +14,11 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   servidor no se incluyen en el APK.
 - Configuración de varias direcciones de servidor, selección de una instancia
   guardada y detección de la dirección del backend.
+- Cuando cambia el dominio de una instancia, la app conserva las cuentas y
+  sesiones guardadas si el nuevo servidor acepta el token existente. Valida la
+  sesión contra el nuevo origen y migra también las referencias locales de
+  servidor y cuenta. Si el nuevo servidor rechaza la sesión, solicita iniciar
+  sesión nuevamente.
 - Varias cuentas por servidor, con selección de la cuenta activa y opción de
   quitar sesiones guardadas en este dispositivo. Cada token se cifra con
   AES-GCM usando una clave de Android Keystore; quitar una cuenta no elimina la

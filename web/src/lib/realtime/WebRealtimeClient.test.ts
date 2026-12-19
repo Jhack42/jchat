@@ -15,6 +15,7 @@ class MockWebSocket {
   close = vi.fn(() => {
     this.readyState = MockWebSocket.CLOSED;
   });
+  send = vi.fn((_data: string) => true);
   constructor(url: string, protocols: string[]) {
     void url;
     void protocols;
@@ -68,6 +69,29 @@ describe("WebRealtimeClient lifecycle", () => {
     }));
 
     await expect(first).resolves.toMatchObject({ accessToken: "jwt" });
+  });
+
+  it("envía texto con los identificadores exactos de identidad y dispositivo", () => {
+    vi.stubGlobal("crypto", {
+      randomUUID: () => "00000000-0000-4000-8000-000000000001",
+    });
+    const client = new WebRealtimeClient();
+    const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
+    socket.readyState = MockWebSocket.OPEN;
+    Object.assign(client, { socket });
+
+    expect(client.sendText(
+      "identity-2",
+      "device-android",
+      "conversation-1",
+      "Hola desde Web",
+    )).toBe(true);
+
+    const frame = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]) as Record<string, unknown>;
+    expect(frame.type).toBe("send");
+    expect(frame.recipient_identity_id).toBe("identity-2");
+    expect(frame.recipient_device_id).toBe("device-android");
+    expect(frame.conversation_id).toBe("conversation-1");
   });
 
   it("close cancela timers y desconecta la instancia activa", () => {

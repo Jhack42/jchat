@@ -3355,6 +3355,18 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     is RealtimeInboundEvent.Delivery -> {
                     var conversation =
                         store.conversationForPeerIdentity(accountId, event.senderIdentityId)
+                    if (conversation == null && event.senderIdentityId == localIdentityId) {
+                        val selfConversationId = store.startDirectConversation(
+                            serverOrigin = realtimeServerUrl.orEmpty(),
+                            remoteUserId = realtimeRemoteUserId.orEmpty(),
+                            title = "JChat Web",
+                            localAccountId = accountId,
+                            peerIdentityId = event.senderIdentityId,
+                            peerDeviceId = event.senderDeviceId
+                        )
+                        conversation = store.conversations(accountId)
+                            .firstOrNull { it.id == selfConversationId }
+                    }
                     if (conversation == null) {
                         synchronizeRealtimeRoutes()
                         conversation =

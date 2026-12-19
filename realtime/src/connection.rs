@@ -583,6 +583,31 @@ mod tests {
         assert_eq!(second_receiver.try_recv().unwrap(), "packet");
     }
 
+    #[test]
+    fn delivery_to_device_reaches_only_the_requested_device() {
+        let manager = ConnectionManager::default();
+        let identity = Uuid::new_v4();
+        let target_device = Uuid::new_v4();
+        let other_device = Uuid::new_v4();
+        let (target_sender, mut target_receiver) = mpsc::channel(1);
+        let (other_sender, mut other_receiver) = mpsc::channel(1);
+
+        assert!(manager.register(
+            info(identity, target_device, Uuid::new_v4()),
+            target_sender,
+            1
+        ));
+        assert!(manager.register(
+            info(identity, other_device, Uuid::new_v4()),
+            other_sender,
+            1
+        ));
+
+        assert_eq!(manager.deliver(identity, target_device, "packet"), 1);
+        assert_eq!(target_receiver.try_recv().unwrap(), "packet");
+        assert!(other_receiver.try_recv().is_err());
+    }
+
     fn info(identity_id: Uuid, device_id: Uuid, connection_id: Uuid) -> ConnectionInfo {
         ConnectionInfo {
             connection_id,

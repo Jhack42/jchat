@@ -661,6 +661,66 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun migrateServerOrigin(
+        fromServerOrigin: String,
+        toServerOrigin: String,
+        accountIdMigrations: Map<String, String>
+    ) {
+        val from = fromServerOrigin.trimEnd('/')
+        val to = toServerOrigin.trimEnd('/')
+        if (from.isBlank() || to.isBlank() || from == to) return
+
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            ensureServer(to)
+
+            val tableNames = database.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                null
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(0))
+                }
+            }
+
+            for (tableName in tableNames) {
+                if (tableName == "servers") continue
+                val columnNames = database.rawQuery(
+                    "PRAGMA table_info(\"$tableName\")",
+                    null
+                ).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) add(cursor.getString(1))
+                    }
+                }
+
+                for (columnName in setOf("server_origin", "route_server_origin")) {
+                    if (columnName in columnNames) {
+                        database.execSQL(
+                            "UPDATE \"$tableName\" SET \"$columnName\" = ? WHERE \"$columnName\" = ?",
+                            arrayOf(to, from)
+                        )
+                    }
+                }
+
+                if ("local_account_id" in columnNames) {
+                    for ((fromAccountId, toAccountId) in accountIdMigrations) {
+                        database.execSQL(
+                            "UPDATE \"$tableName\" SET local_account_id = ? " +
+                                "WHERE local_account_id = ?",
+                            arrayOf(toAccountId, fromAccountId)
+                        )
+                    }
+                }
+            }
+            database.execSQL("DELETE FROM servers WHERE server_origin = ?", arrayOf(from))
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun saveContact(
         identityRef: String,
         serverOrigin: String,

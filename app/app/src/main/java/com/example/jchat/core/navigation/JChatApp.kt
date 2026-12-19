@@ -194,6 +194,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         connectionState = ServerConnectionState.CHECKING
         connectionMessage = null
         loginNotice = null
+        val previousUrl = serverStore.readUrl()
         val requestedUrl = try {
             ServerConfigStore.normalizeServerUrl(address)
         } catch (exception: Exception) {
@@ -206,6 +207,21 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         val savedAccount = tokenStore.activeAccount(requestedUrl)
         try {
             val detectedUrl = JChatApi.detectServerUrl(requestedUrl)
+            val accountIdMigrations =
+                if (previousUrl != detectedUrl) {
+                    tokenStore.migrateServer(previousUrl, detectedUrl)
+                } else {
+                    emptyMap()
+                }
+            if (previousUrl != detectedUrl) {
+                withContext(Dispatchers.IO) {
+                    localChatStore.migrateServerOrigin(
+                        previousUrl,
+                        detectedUrl,
+                        accountIdMigrations
+                    )
+                }
+            }
             serverUrl = serverStore.saveUrl(detectedUrl)
             serverUrls = serverStore.readUrls()
             connectionState = ServerConnectionState.CONNECTED

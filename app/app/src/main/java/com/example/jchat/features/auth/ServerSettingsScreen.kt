@@ -172,7 +172,7 @@ fun ServerSettingsScreen(
             label = { Text("Dominio o dirección del servidor") },
             placeholder = { Text("chat.ejemplo.com:8080") },
             supportingText = {
-                Text("Usa NGINX (puerto 8080 en local) para conectar API y Realtime; acepta http:// o https://.")
+                Text("Usa NGINX (puerto 8080 en local) para conectar API y Realtime; acepta http:// o https://. Al cambiar el dominio, la app conserva la sesión si el nuevo servidor la acepta.")
             },
             singleLine = true
         )

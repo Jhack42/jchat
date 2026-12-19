@@ -754,7 +754,14 @@ public class IdentityResource {
                 device.type,
                 session.id,
                 auth.rolesFor(user.id));
-        return Map.of("accessToken", token.token(), "tokenType", "Bearer", "expiresAt", token.expiresAt());
+        return Map.of(
+                "accessToken", token.token(),
+                "tokenType", "Bearer",
+                "expiresAt", token.expiresAt(),
+                "identityId", identity.id,
+                "deviceId", device.id,
+                "identityRef", IdentityCrypto.identityRef(identity.publicKey),
+                "sessionId", session.id);
     }
 
     @DELETE

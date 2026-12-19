@@ -15,6 +15,8 @@ type WebDeviceChallenge = {
 type RealtimeToken = {
   accessToken?: string;
   expiresAt?: number;
+  identityId?: string;
+  deviceId?: string;
 };
 
 const DB_NAME = "jchat-web-realtime";
@@ -97,6 +99,48 @@ export class WebRealtimeClient {
   private reconnectAttempt = 0;
   private stopped = false;
   private deviceId: string | null = null;
+  private identityId: string | null = null;
+
+  getDeviceId(): string | null {
+    return this.deviceId;
+  }
+
+  getIdentityId(): string | null {
+    return this.identityId;
+  }
+
+  sendText(
+    recipientIdentityId: string,
+    recipientDeviceId: string,
+    conversationId: string,
+    text: string,
+  ): boolean {
+    if (!text.trim() || this.socket?.readyState !== WebSocket.OPEN) return false;
+    const messageId = crypto.randomUUID();
+    const payload = base64Url(new TextEncoder().encode(text));
+    this.socket.send(JSON.stringify({
+      type: "send",
+      message_id: messageId,
+      conversation_id: conversationId,
+      recipient_identity_id: recipientIdentityId,
+      recipient_device_id: recipientDeviceId,
+      encrypted_payload: payload,
+      client_created_at: Date.now(),
+      sender_sequence: Date.now(),
+    }));
+    return true;
+  }
+
+  acknowledge(messageId: string, senderIdentityId: string, senderDeviceId: string): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify({
+      type: "acknowledgment",
+      message_id: messageId,
+      sender_identity_id: senderIdentityId,
+      sender_device_id: senderDeviceId,
+    }));
+    return true;
+  }
 
   async start(): Promise<void> {
     if (this.socket?.readyState === WebSocket.OPEN
@@ -210,6 +254,12 @@ export class WebRealtimeClient {
 
     const token = await this.getRealtimeToken();
     if (this.stopped) return;
+    if (typeof token.identityId === "string") {
+      this.identityId = token.identityId;
+    }
+    if (typeof token.deviceId === "string") {
+      this.deviceId = token.deviceId;
+    }
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const generation = ++this.socketGeneration;
@@ -245,6 +295,34 @@ export class WebRealtimeClient {
             && typeof CustomEvent !== "undefined"
           ) {
             window.dispatchEvent(new CustomEvent("jchat:device-revoked"));
+          }
+          return;
+        }
+        if (parsed.type === "delivery") {
+          const delivery = parsed as {
+            message_id?: string;
+            conversation_id?: string;
+            sender_identity_id?: string;
+            sender_device_id?: string;
+            encrypted_payload?: string;
+            client_created_at?: number;
+          };
+          if (
+            typeof delivery.message_id === "string"
+            && typeof delivery.sender_identity_id === "string"
+            && typeof delivery.sender_device_id === "string"
+            && typeof delivery.encrypted_payload === "string"
+          ) {
+            this.acknowledge(
+              delivery.message_id,
+              delivery.sender_identity_id,
+              delivery.sender_device_id,
+            );
+            if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+              window.dispatchEvent(new CustomEvent("jchat:realtime-message", {
+                detail: delivery,
+              }));
+            }
           }
         }
       } catch {

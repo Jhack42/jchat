@@ -263,6 +263,7 @@ export async function proxyIdentityRequest(
   backendPath: string,
   payload: unknown,
   forwardCookies = false,
+  method: "GET" | "POST" = "POST",
 ) {
   const resolvedBackendUrl = resolveNginxBackendUrl(backendPath);
   if (!resolvedBackendUrl.ok) {
@@ -280,13 +281,13 @@ export async function proxyIdentityRequest(
   let backendResponse: Response;
   try {
     backendResponse = await fetch(resolvedBackendUrl.url, {
-      method: "POST",
+      method,
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
         Cookie: request.headers.get("cookie") ?? "",
       },
-      body: JSON.stringify(payload),
+      body: method === "POST" ? JSON.stringify(payload) : undefined,
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
     });
