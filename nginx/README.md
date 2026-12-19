@@ -3,6 +3,7 @@
 Esta configuracion independiente vive en `nginx/` y enruta:
 
 - `/` reenvía la aplicación Next.js a `127.0.0.1:3016`.
+- El proxy `/` conserva `Upgrade` y `Connection` para el HMR de Next.js.
 - `/nginx/` sirve el panel de estado `html/index.html`.
 - `/web/` redirige a `/`.
 - `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
