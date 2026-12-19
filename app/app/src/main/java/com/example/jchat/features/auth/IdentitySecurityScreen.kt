@@ -1150,15 +1150,18 @@ internal fun buildSessionErrorDiagnostic(
         appendLine("next_action=${redactDiagnostic(nextAction)}")
         failure?.let {
             appendLine("exception_class=${it.javaClass.name}")
-            appendLine("exception_message=${redactDiagnostic(it.message.orEmpty())}")
+            appendLine("exception_message=${redactDiagnostic(it.message.orEmpty().take(1_200))}")
             it.cause?.let { cause ->
                 appendLine("cause_class=${cause.javaClass.name}")
-                appendLine("cause_message=${redactDiagnostic(cause.message.orEmpty())}")
+                appendLine("cause_message=${redactDiagnostic(cause.message.orEmpty().take(1_200))}")
             }
             appendLine("stack_trace=${redactDiagnostic(it.stackTraceToString().take(6_000))}")
         }
         if (apiFailure != null) {
             appendLine("http_status=${apiFailure.statusCode}")
+            apiFailure.responseContentType?.let {
+                appendLine("response_content_type=${redactDiagnostic(it)}")
+            }
             appendLine("response_body=${redactDiagnostic(apiFailure.responseBody.take(4_096))}")
         }
         serverResponse?.let { appendLine("server_response=${redactDiagnostic(it)}") }

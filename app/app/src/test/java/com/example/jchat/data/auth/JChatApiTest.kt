@@ -141,6 +141,36 @@ class JChatApiTest {
     }
 
     @Test
+    fun htmlErrorResponseHasAConciseMessageAndRetainsDiagnosticBody() = runBlocking {
+        val html = "<!DOCTYPE html><html><body>Next.js not found</body></html>"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/identities/realtime-route/42") { exchange ->
+            val payload = html.toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            exchange.sendResponseHeaders(404, payload.size.toLong())
+            exchange.responseBody.use { it.write(payload) }
+        }
+        server.start()
+
+        try {
+            val failure = assertThrows(IllegalStateException::class.java) {
+                runBlocking {
+                    JChatApi.realtimeRoute(serverOrigin(server), "session-token", "42")
+                }
+            } as JChatApiException
+
+            assertEquals(
+                "El servidor devolvió una página HTML en lugar de JSON (HTTP 404).",
+                failure.message
+            )
+            assertEquals("text/html; charset=utf-8", failure.responseContentType)
+            assertTrue(failure.responseBody.contains("Next.js not found"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun realtimeAccessTokenUsesTheBoundDeviceEndpoint() = runBlocking {
         val requestPath = AtomicReference<String>()
         val requestMethod = AtomicReference<String>()

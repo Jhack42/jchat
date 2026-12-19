@@ -133,7 +133,8 @@ class JChatApiException(
     val responseBody: String,
     message: String,
     val method: String,
-    val path: String
+    val path: String,
+    val responseContentType: String? = null
 ) : IllegalStateException(message)
 
 object JChatApi {
@@ -827,6 +828,7 @@ object JChatApi {
                 connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload.toString()) }
             }
             val statusCode = connection.responseCode
+            val responseContentType = connection.contentType
             val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
             val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             if (allowEmptyResponse && statusCode in 200..299 && responseText.isBlank()) {
@@ -839,11 +841,10 @@ object JChatApi {
                     throw JChatApiException(
                         statusCode = statusCode,
                         responseBody = responseText,
-                        message = responseText.ifBlank {
-                            "Respuesta inválida del servidor ($statusCode)."
-                        },
+                        message = responseText.errorMessageFor(statusCode, responseContentType),
                         method = method,
-                        path = path
+                        path = path,
+                        responseContentType = responseContentType
                     )
                 }
                 throw IllegalStateException(
@@ -858,12 +859,26 @@ object JChatApi {
                         "Error del servidor ($statusCode)."
                     },
                     method = method,
-                    path = path
+                    path = path,
+                    responseContentType = responseContentType
                 )
             }
             response
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun String.errorMessageFor(statusCode: Int, contentType: String?): String {
+        val trimmed = trimStart()
+        val isHtml = contentType?.contains("text/html", ignoreCase = true) == true ||
+            trimmed.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true)
+        if (isHtml) {
+            return "El servidor devolvió una página HTML en lugar de JSON (HTTP $statusCode)."
+        }
+        return lineSequence().firstOrNull()?.take(240)?.ifBlank {
+            "Respuesta inválida del servidor ($statusCode)."
+        } ?: "Respuesta inválida del servidor ($statusCode)."
     }
 }

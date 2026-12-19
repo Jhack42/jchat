@@ -16,6 +16,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -24,11 +26,14 @@ import com.example.jchat.core.ui.*
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.data.auth.ContactSearchResult
 import com.example.jchat.data.auth.JChatApi
+import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.features.auth.buildSessionErrorDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -154,10 +159,19 @@ fun ContactsScreen(
     var contacts by remember { mutableStateOf<List<ContactSearchResult>?>(null) }
     var loading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var startError by remember { mutableStateOf<String?>(null) }
+    var startError by remember { mutableStateOf<ContactStartFailure?>(null) }
     var startingContactId by remember { mutableStateOf<Long?>(null) }
+    var diagnosticCopied by remember { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val searchResults = contacts
+
+    LaunchedEffect(diagnosticCopied) {
+        if (diagnosticCopied) {
+            delay(1_500)
+            diagnosticCopied = false
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Contactos", "Busca personas por correo")
@@ -168,6 +182,7 @@ fun ContactsScreen(
                     loading = true
                     errorMessage = null
                     startError = null
+                    diagnosticCopied = false
                     contacts = null
                     try {
                         contacts = JChatApi.searchContacts(serverUrl, token, email)
@@ -207,6 +222,7 @@ fun ContactsScreen(
                         scope.launch {
                             startingContactId = contact.id
                             startError = null
+                            diagnosticCopied = false
                             try {
                                 val conversationId = viewModel.startDirectConversation(
                                     serverOrigin = serverUrl,
@@ -219,7 +235,16 @@ fun ContactsScreen(
                             } catch (exception: CancellationException) {
                                 throw exception
                             } catch (exception: Exception) {
-                                startError = exception.message ?: "No se pudo iniciar la conversación."
+                                startError = ContactStartFailure(
+                                    message = contactStartErrorMessage(exception),
+                                    diagnostic = buildSessionErrorDiagnostic(
+                                        serverUrl = serverUrl,
+                                        operation = "Iniciar conversación con contacto",
+                                        reason = "direct_conversation_start_failed",
+                                        failure = exception,
+                                        nextAction = "conversation_not_opened"
+                                    )
+                                )
                             } finally {
                                 startingContactId = null
                             }
@@ -228,15 +253,82 @@ fun ContactsScreen(
                 )
             }
         }
-        startError?.let {
-            Text(
-                it,
-                Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodyMedium
-            )
+        startError?.let { failure ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer
+                )
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        "No se pudo iniciar el chat",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        failure.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    TextButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(failure.diagnostic))
+                            diagnosticCopied = true
+                        }
+                    ) {
+                        MaterialSymbol(
+                            if (diagnosticCopied) "check" else "content_copy",
+                            size = 18.sp,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            if (diagnosticCopied) "  Diagnóstico copiado"
+                            else "  Copiar diagnóstico",
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+private data class ContactStartFailure(
+    val message: String,
+    val diagnostic: String
+)
+
+private fun contactStartErrorMessage(exception: Exception): String {
+    val apiFailure = exception as? JChatApiException
+    val responseBody = apiFailure?.responseBody.orEmpty()
+    val isHtmlResponse = apiFailure?.responseContentType
+        ?.contains("text/html", ignoreCase = true) == true ||
+        looksLikeHtml(responseBody) ||
+        looksLikeHtml(exception.message.orEmpty())
+
+    if (isHtmlResponse) {
+        val status = apiFailure?.statusCode?.let { " (HTTP $it)" }.orEmpty()
+        val endpoint = apiFailure?.let { " ${it.method} ${it.path}" }.orEmpty()
+        return "El servidor devolvió una página HTML$status en lugar de la respuesta API esperada.$endpoint"
+    }
+
+    val detail = exception.message
+        ?.lineSequence()
+        ?.firstOrNull()
+        ?.take(240)
+        ?.takeIf(String::isNotBlank)
+        ?: "No se pudo iniciar la conversación."
+    return apiFailure?.let { "HTTP ${it.statusCode}: $detail" } ?: detail
+}
+
+private fun looksLikeHtml(value: String): Boolean {
+    val trimmed = value.trimStart()
+    return trimmed.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+        trimmed.startsWith("<html", ignoreCase = true)
 }
 
 @Composable
