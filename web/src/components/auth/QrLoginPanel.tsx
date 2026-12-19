@@ -175,7 +175,6 @@ export function QrLoginPanel() {
 
     async function waitForSession(): Promise<boolean> {
       for (let attempt = 0; attempt < 20; attempt += 1) {
-        if (!active) return false;
         try {
           console.info(
             `${qrLogPrefix(challengeId)} comprobando cookie de sesión`,
@@ -241,6 +240,19 @@ export function QrLoginPanel() {
             );
             return;
           }
+          if (response.status >= 500 && active) {
+            console.warn(
+              `${qrLogPrefix(challengeId)} estado QR temporalmente no disponible`,
+              { httpStatus: response.status, message: result.message },
+            );
+            setErrorMessage(
+              typeof result.message === "string"
+                ? result.message
+                : "El servidor está tardando en responder. Reintentando…",
+            );
+            timer = setTimeout(() => void poll(), 3000);
+            return;
+          }
           throw new Error(
             typeof result.message === "string"
               ? result.message
@@ -250,7 +262,6 @@ export function QrLoginPanel() {
 
         if (result.status === "APPROVED") {
           console.info(`${qrLogPrefix(challengeId)} estado APPROVED recibido`);
-          if (active) setStatus("approved");
           let exchangeResponse: Response | null = null;
           let exchangeResult: ApiResult | null = null;
           let exchangeErrorMessage = "No se pudo completar el inicio de sesión.";
@@ -326,6 +337,7 @@ export function QrLoginPanel() {
           }
 
           if (active) {
+            setStatus("approved");
             setErrorMessage(null);
             console.info(`${qrLogPrefix(challengeId)} esperando activación de sesión`);
             if (await waitForSession()) {
@@ -373,8 +385,8 @@ export function QrLoginPanel() {
           `${qrLogPrefix(challengeId)} error en sondeo QR`,
           error instanceof Error ? error.message : error,
         );
-        setStatus("expired");
         setErrorMessage(error instanceof Error ? error.message : String(error));
+        timer = setTimeout(() => void poll(), 3000);
       }
     }
 

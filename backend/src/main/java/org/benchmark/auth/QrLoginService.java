@@ -13,9 +13,11 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
+import org.jboss.logging.Logger;
 
 @ApplicationScoped
 public class QrLoginService {
+    private static final Logger LOG = Logger.getLogger(QrLoginService.class);
     private static final long CHALLENGE_TTL_SECONDS = 120;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Base64.Encoder ENCODER = Base64.getUrlEncoder().withoutPadding();
@@ -77,6 +79,8 @@ public class QrLoginService {
         requireQrLoginEnabled();
         QrLoginChallenge challenge = findForBrowser(challengeId, browserSecret);
         expireIfNeeded(challenge);
+        LOG.infof("QR status challenge=%s status=%s",
+                shortChallengeId(challengeId), challenge.status);
         return Map.of(
                 "success", true,
                 "status", challenge.status,
@@ -88,6 +92,8 @@ public class QrLoginService {
         requireQrLoginEnabled();
         QrLoginChallenge challenge = findForBrowser(challengeId, browserSecret);
         expireIfNeeded(challenge);
+        LOG.infof("QR exchange challenge=%s status=%s",
+                shortChallengeId(challengeId), challenge.status);
         if ("CONSUMED".equals(challenge.status)) {
             require(challenge.exchangeSessionId != null,
                     409, "La sesión QR ya fue consumida");
@@ -131,6 +137,7 @@ public class QrLoginService {
         challenge.approvedAt = Instant.now();
         challenge.approvedMobileSessionId = mobileSessionId;
         entityManager.merge(challenge);
+        LOG.infof("QR approved challenge=%s", shortChallengeId(challengeId));
         return Map.of("success", true, "message", "Inicio de sesión web aprobado");
     }
 
@@ -154,6 +161,7 @@ public class QrLoginService {
         challenge.rejectedAt = Instant.now();
         challenge.rejectedMobileSessionId = mobileSessionId;
         entityManager.merge(challenge);
+        LOG.infof("QR rejected challenge=%s", shortChallengeId(challengeId));
         return Map.of("success", true, "message", "Inicio de sesión web rechazado");
     }
 
@@ -236,6 +244,13 @@ public class QrLoginService {
         } catch (IllegalArgumentException exception) {
             return null;
         }
+    }
+
+    private static String shortChallengeId(String challengeId) {
+        if (challengeId == null || challengeId.isBlank()) {
+            return "desconocido";
+        }
+        return challengeId.substring(0, Math.min(8, challengeId.length()));
     }
 
     private static String randomSecret() {
