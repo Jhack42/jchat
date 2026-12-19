@@ -1,6 +1,5 @@
 "use client";
 
-import { LogOut } from "lucide-react";
 import { sileo } from "sileo";
 import { useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
@@ -71,7 +70,20 @@ export function LogoutButton({ className }: Readonly<{ className: string }>) {
       title={isLoggingOut ? "Cerrando sesión" : "Cerrar sesión"}
       type="button"
     >
-      <LogOut aria-hidden="true" className="size-5" />
+      <svg
+        aria-hidden="true"
+        className="size-5"
+        fill="none"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="2"
+        viewBox="0 0 24 24"
+      >
+        <path d="M10 17l5-5-5-5" />
+        <path d="M15 12H3" />
+        <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+      </svg>
     </button>
   );
 }
