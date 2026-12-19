@@ -2,7 +2,7 @@ import { proxyAuthRequest } from "../../_backend";
 import type { NextRequest } from "next/server";
 
 export async function POST(request: NextRequest) {
-  const pollSecret = request.cookies.get("jchat_qr_poll")?.value;
+  const pollSecret = request.cookies.get("jchat_qr_poll")?.value?.trim();
 
   if (!pollSecret) {
     return Response.json(
@@ -24,5 +24,21 @@ export async function POST(request: NextRequest) {
     throw error;
   }
 
-  return proxyAuthRequest("qr/status", payload, { qrPollSecret: pollSecret });
+  if (
+    typeof payload !== "object"
+    || payload === null
+    || !("challengeId" in payload)
+    || typeof payload.challengeId !== "string"
+    || payload.challengeId.trim() === ""
+  ) {
+    return Response.json(
+      { success: false, message: "Solicitud QR inválida." },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  return proxyAuthRequest("qr/status", payload, {
+    qrPollSecret: pollSecret,
+    timeoutMs: 10_000,
+  });
 }

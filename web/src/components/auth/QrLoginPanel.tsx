@@ -177,6 +177,7 @@ export function QrLoginPanel() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ challengeId }),
+          credentials: "same-origin",
           cache: "no-store",
         });
         const result = await readResult(response);
@@ -208,6 +209,7 @@ export function QrLoginPanel() {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ challengeId }),
+              credentials: "same-origin",
               cache: "no-store",
               signal: exchangeController.signal,
             });
