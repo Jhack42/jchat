@@ -48,11 +48,19 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       realtime.close();
     });
     const handleDeviceRevoked = () => {
+      console.warn("[JChat session] Sesión revocada; iniciando cierre automático");
       realtime.close();
       void fetch("/api/auth/logout", {
         method: "POST",
         cache: "no-store",
+      }).then((response) => {
+        console.info("[JChat session] Logout automático completado", {
+          httpStatus: response.status,
+        });
+      }).catch((error) => {
+        console.error("[JChat session] Logout automático falló", error);
       }).finally(() => {
+        console.info("[JChat session] Redirigiendo al login por sesión revocada");
         router.replace("/login?reason=session_revoked");
       });
     };

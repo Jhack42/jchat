@@ -20,6 +20,7 @@ import org.benchmark.controller.login.AuthRequests.LoginRequest;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.identity.IdentityDevice;
 import org.benchmark.identity.RealtimeRevocationService;
+import org.jboss.logging.Logger;
 
 import java.util.Map;
 import java.util.UUID;
@@ -27,6 +28,8 @@ import java.time.Instant;
 
 @Path("/api/mobile/auth")
 public class MobileAuthController {
+    private static final Logger LOG = Logger.getLogger(MobileAuthController.class);
+
     @Inject
     AuthService auth;
 
@@ -112,6 +115,11 @@ public class MobileAuthController {
                         session.deviceId,
                         LockModeType.PESSIMISTIC_WRITE);
                 if (device != null && "ACTIVE".equals(device.status) && "WEB".equals(device.type)) {
+                    LOG.infof(
+                            "Frontend revocation requested: sessionId=%s identityId=%s deviceId=%s",
+                            sessionId,
+                            device.identityId,
+                            device.id);
                     device.status = "REVOKED";
                     device.revokedAt = Instant.now();
                     entityManager.merge(device);

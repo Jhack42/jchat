@@ -620,9 +620,22 @@ async fn admin_disconnect_device(
         device_id,
     }
     .json();
+    tracing::info!(
+        event = "FRONTEND_DEVICE_REVOCATION_REQUESTED",
+        %identity_id,
+        %device_id,
+        "Realtime gateway received a frontend device revocation"
+    );
     let disconnected = state
         .connections
         .disconnect_device(identity_id, device_id, &event);
+    tracing::info!(
+        event = "FRONTEND_DEVICE_REVOCATION_SENT",
+        %identity_id,
+        %device_id,
+        disconnected,
+        "Realtime gateway delivered the frontend revocation event"
+    );
     (StatusCode::OK, Json(serde_json::json!({ "disconnected": disconnected }))).into_response()
 }
 

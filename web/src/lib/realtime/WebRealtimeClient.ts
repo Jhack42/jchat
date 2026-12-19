@@ -232,6 +232,9 @@ export class WebRealtimeClient {
       try {
         const parsed = JSON.parse(event.data) as { type?: string };
         if (parsed.type === "device_revoked") {
+          console.info("[JChat realtime] device_revoked recibido", {
+            deviceId: this.deviceId,
+          });
           this.stopped = true;
           this.socketGeneration += 1;
           this.clearTimers();

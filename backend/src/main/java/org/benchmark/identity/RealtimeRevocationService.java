@@ -25,20 +25,28 @@ public class RealtimeRevocationService {
     public void disconnect(UUID identityId, UUID deviceId) {
         if (identityId == null || deviceId == null
                 || realtimeAdminToken == null || realtimeAdminToken.isEmpty()) {
+            LOG.warnf(
+                    "Realtime revocation skipped: identityId=%s deviceId=%s adminTokenConfigured=%s",
+                    identityId,
+                    deviceId,
+                    realtimeAdminToken != null && !realtimeAdminToken.isEmpty());
             return;
         }
         String token = realtimeAdminToken.get();
-        if (token.length() < 32) return;
+        if (token.length() < 32) {
+            LOG.warn("Realtime revocation skipped: admin token is too short");
+            return;
+        }
         URI uri;
         try {
             uri = URI.create(realtimeBaseUrl.trim()).resolve(
                     "/admin/v1/devices/" + identityId + "/" + deviceId + "/disconnect");
         } catch (RuntimeException exception) {
-            LOG.warn("Realtime revocation URL is invalid");
+            LOG.warnf("Realtime revocation URL is invalid: baseUrl=%s", realtimeBaseUrl);
             return;
         }
         try {
-            HttpResponse<Void> response = HttpClient.newBuilder()
+            HttpResponse<String> response = HttpClient.newBuilder()
                     .connectTimeout(Duration.ofSeconds(3))
                     .build()
                     .send(
@@ -47,12 +55,30 @@ public class RealtimeRevocationService {
                                     .header("Authorization", "Bearer " + token)
                                     .POST(HttpRequest.BodyPublishers.noBody())
                                     .build(),
-                            HttpResponse.BodyHandlers.discarding());
+                            HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() >= 300) {
-                LOG.warnf("Realtime revocation returned HTTP %d", response.statusCode());
+                LOG.warnf(
+                        "Realtime revocation failed: identityId=%s deviceId=%s endpoint=%s httpStatus=%d",
+                        identityId,
+                        deviceId,
+                        uri,
+                        response.statusCode());
+            } else {
+                LOG.infof(
+                        "Realtime revocation sent: identityId=%s deviceId=%s endpoint=%s httpStatus=%d response=%s",
+                        identityId,
+                        deviceId,
+                        uri,
+                        response.statusCode(),
+                        response.body());
             }
         } catch (Exception exception) {
-            LOG.warn("Realtime revocation could not reach the gateway");
+            LOG.warnf(
+                    exception,
+                    "Realtime revocation could not reach gateway: identityId=%s deviceId=%s endpoint=%s",
+                    identityId,
+                    deviceId,
+                    uri);
         }
     }
 }
