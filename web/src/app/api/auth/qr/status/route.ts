@@ -37,6 +37,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  console.info(`[QR:${payload.challengeId.slice(0, 8)}] status recibido`, {
+    hasPollSecret: true,
+  });
   return proxyAuthRequest("qr/status", payload, {
     qrPollSecret: pollSecret,
     timeoutMs: 10_000,

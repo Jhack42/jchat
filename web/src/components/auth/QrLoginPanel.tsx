@@ -30,6 +30,10 @@ async function readResult(response: Response): Promise<ApiResult> {
   return body;
 }
 
+function qrLogPrefix(challengeId: string): string {
+  return `[QR:${challengeId.slice(0, 8)}]`;
+}
+
 export function QrLoginPanel() {
   const qrContainerRef = useRef<HTMLDivElement>(null);
   const startRequestRef = useRef(0);
@@ -173,12 +177,23 @@ export function QrLoginPanel() {
       for (let attempt = 0; attempt < 20; attempt += 1) {
         if (!active) return false;
         try {
+          console.info(
+            `${qrLogPrefix(challengeId)} comprobando cookie de sesión`,
+            { attempt: attempt + 1 },
+          );
           const response = await fetch("/api/auth/check", {
             cache: "no-store",
             credentials: "same-origin",
             signal: AbortSignal.timeout(2_000),
           });
           const result: unknown = await response.json();
+          console.info(
+            `${qrLogPrefix(challengeId)} respuesta /api/auth/check`,
+            {
+              httpStatus: response.status,
+              authenticated: isRecord(result) ? result.authenticated : undefined,
+            },
+          );
           if (
             response.ok
             && isRecord(result)
@@ -186,11 +201,15 @@ export function QrLoginPanel() {
           ) {
             return true;
           }
-        } catch {
-          // Retry while the session cookie is being applied.
+        } catch (error) {
+          console.warn(
+            `${qrLogPrefix(challengeId)} fallo al comprobar sesión`,
+            error instanceof Error ? error.message : error,
+          );
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
+      console.warn(`${qrLogPrefix(challengeId)} sesión no confirmada tras los reintentos`);
       return false;
     }
 
@@ -204,6 +223,14 @@ export function QrLoginPanel() {
           cache: "no-store",
         });
         const result = await readResult(response);
+        console.info(
+          `${qrLogPrefix(challengeId)} respuesta /api/auth/qr/status`,
+          {
+            httpStatus: response.status,
+            status: result.status,
+            message: result.message,
+          },
+        );
         if (!response.ok) {
           if ([401, 404, 410].includes(response.status) && active) {
             setStatus("expired");
@@ -222,12 +249,17 @@ export function QrLoginPanel() {
         }
 
         if (result.status === "APPROVED") {
+          console.info(`${qrLogPrefix(challengeId)} estado APPROVED recibido`);
           if (active) setStatus("approved");
           let exchangeResponse: Response | null = null;
           let exchangeResult: ApiResult | null = null;
           let exchangeErrorMessage = "No se pudo completar el inicio de sesión.";
 
           for (let attempt = 0; attempt < 2; attempt += 1) {
+            console.info(
+              `${qrLogPrefix(challengeId)} iniciando intercambio`,
+              { attempt: attempt + 1 },
+            );
             const exchangeController = new AbortController();
             const exchangeTimeout = setTimeout(
               () => exchangeController.abort(),
@@ -243,7 +275,20 @@ export function QrLoginPanel() {
                 signal: exchangeController.signal,
               });
               exchangeResult = await readResult(exchangeResponse);
+              console.info(
+                `${qrLogPrefix(challengeId)} respuesta de intercambio`,
+                {
+                  attempt: attempt + 1,
+                  httpStatus: exchangeResponse.status,
+                  success: exchangeResult.success,
+                  message: exchangeResult.message,
+                },
+              );
             } catch (exchangeError) {
+              console.warn(
+                `${qrLogPrefix(challengeId)} error en intercambio`,
+                exchangeError instanceof Error ? exchangeError.message : exchangeError,
+              );
               exchangeErrorMessage =
                 exchangeError instanceof Error && exchangeError.name === "AbortError"
                   ? "El intercambio tardó demasiado. Reintentando…"
@@ -282,13 +327,15 @@ export function QrLoginPanel() {
 
           if (active) {
             setErrorMessage(null);
+            console.info(`${qrLogPrefix(challengeId)} esperando activación de sesión`);
             if (await waitForSession()) {
+              console.info(`${qrLogPrefix(challengeId)} sesión confirmada; navegando a /`);
               window.location.replace("/");
             } else {
-              setStatus("expired");
-              setErrorMessage(
-                "El inicio de sesión se creó, pero no se pudo activar la sesión en el navegador.",
+              console.warn(
+                `${qrLogPrefix(challengeId)} sesión creada pero /api/auth/check no confirmó; navegando como fallback`,
               );
+              window.location.replace("/");
             }
           }
           return;
@@ -322,6 +369,10 @@ export function QrLoginPanel() {
         timer = setTimeout(() => void poll(), 1800);
       } catch (error) {
         if (!active) return;
+        console.error(
+          `${qrLogPrefix(challengeId)} error en sondeo QR`,
+          error instanceof Error ? error.message : error,
+        );
         setStatus("expired");
         setErrorMessage(error instanceof Error ? error.message : String(error));
       }

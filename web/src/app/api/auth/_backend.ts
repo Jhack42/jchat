@@ -136,6 +136,11 @@ export async function proxyAuthRequest(
       cache: "no-store",
       signal: AbortSignal.timeout(options.timeoutMs ?? 10_000),
     });
+    console.info(`[Auth] proxy POST ${endpoint}`, {
+      nginxOrigin: backendUrl.origin,
+      backendPath: backendUrl.pathname,
+      httpStatus: backendResponse.status,
+    });
   } catch (error) {
     if (error instanceof TypeError) {
       return errorResponse(
