@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useTransitionRouter } from "next-view-transitions";
 import { LoaderCircle, RefreshCw } from "lucide-react";
 
 type QrChallenge = {
@@ -32,7 +31,6 @@ async function readResult(response: Response): Promise<ApiResult> {
 }
 
 export function QrLoginPanel() {
-  const router = useTransitionRouter();
   const qrContainerRef = useRef<HTMLDivElement>(null);
   const startRequestRef = useRef(0);
   const [challenge, setChallenge] = useState<QrChallenge | null>(null);
@@ -171,6 +169,31 @@ export function QrLoginPanel() {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
 
+    async function waitForSession(): Promise<boolean> {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if (!active) return false;
+        try {
+          const response = await fetch("/api/auth/check", {
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: AbortSignal.timeout(2_000),
+          });
+          const result: unknown = await response.json();
+          if (
+            response.ok
+            && isRecord(result)
+            && result.authenticated === true
+          ) {
+            return true;
+          }
+        } catch {
+          // Retry while the session cookie is being applied.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      return false;
+    }
+
     async function poll() {
       try {
         const response = await fetch("/api/auth/qr/status", {
@@ -200,48 +223,73 @@ export function QrLoginPanel() {
 
         if (result.status === "APPROVED") {
           if (active) setStatus("approved");
-          const exchangeController = new AbortController();
-          const exchangeTimeout = setTimeout(() => exchangeController.abort(), 10_000);
-          let exchangeResponse: Response;
-          let exchangeResult: ApiResult;
-          try {
-            exchangeResponse = await fetch("/api/auth/qr/exchange", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ challengeId }),
-              credentials: "same-origin",
-              cache: "no-store",
-              signal: exchangeController.signal,
-            });
-            exchangeResult = await readResult(exchangeResponse);
-          } catch (exchangeError) {
-            if (active) {
-              setStatus("expired");
-              setErrorMessage(
+          let exchangeResponse: Response | null = null;
+          let exchangeResult: ApiResult | null = null;
+          let exchangeErrorMessage = "No se pudo completar el inicio de sesión.";
+
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const exchangeController = new AbortController();
+            const exchangeTimeout = setTimeout(
+              () => exchangeController.abort(),
+              12_000,
+            );
+            try {
+              exchangeResponse = await fetch("/api/auth/qr/exchange", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ challengeId }),
+                credentials: "same-origin",
+                cache: "no-store",
+                signal: exchangeController.signal,
+              });
+              exchangeResult = await readResult(exchangeResponse);
+            } catch (exchangeError) {
+              exchangeErrorMessage =
                 exchangeError instanceof Error && exchangeError.name === "AbortError"
-                  ? "El intercambio tardó demasiado. Genera otro código."
-                  : "No se pudo completar el inicio de sesión.",
-              );
+                  ? "El intercambio tardó demasiado. Reintentando…"
+                  : "No se pudo completar el inicio de sesión. Reintentando…";
+              clearTimeout(exchangeTimeout);
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              continue;
             }
             clearTimeout(exchangeTimeout);
-            return;
-          }
-          clearTimeout(exchangeTimeout);
-          if (!exchangeResponse.ok || exchangeResult.success !== true) {
-            const message =
+
+            if (exchangeResponse.ok && exchangeResult.success === true) {
+              break;
+            }
+
+            exchangeErrorMessage =
               typeof exchangeResult.message === "string"
                 ? exchangeResult.message
                 : exchangeResponse.statusText || String(exchangeResponse.status);
-            if (exchangeResponse.status < 500 && active) {
-              setStatus("expired");
-              setErrorMessage(message);
-              return;
+            if (exchangeResponse.status < 500) {
+              break;
             }
-            throw new Error(message);
+            await new Promise((resolve) => setTimeout(resolve, 500));
           }
+
+          if (
+            !exchangeResponse
+            || !exchangeResponse.ok
+            || exchangeResult?.success !== true
+          ) {
+            if (active) {
+              setStatus("expired");
+              setErrorMessage(exchangeErrorMessage);
+            }
+            return;
+          }
+
           if (active) {
-            router.replace("/");
-            router.refresh();
+            setErrorMessage(null);
+            if (await waitForSession()) {
+              window.location.replace("/");
+            } else {
+              setStatus("expired");
+              setErrorMessage(
+                "El inicio de sesión se creó, pero no se pudo activar la sesión en el navegador.",
+              );
+            }
           }
           return;
         }
@@ -274,8 +322,8 @@ export function QrLoginPanel() {
         timer = setTimeout(() => void poll(), 1800);
       } catch (error) {
         if (!active) return;
+        setStatus("expired");
         setErrorMessage(error instanceof Error ? error.message : String(error));
-        timer = setTimeout(() => void poll(), 3000);
       }
     }
 
@@ -284,7 +332,7 @@ export function QrLoginPanel() {
       active = false;
       clearTimeout(timer);
     };
-  }, [challenge, router, status]);
+  }, [challenge, status]);
 
   return (
     <div className="flex flex-col items-center text-center">

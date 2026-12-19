@@ -24,6 +24,19 @@ export async function POST(request: NextRequest) {
     throw error;
   }
 
+  if (
+    typeof payload !== "object"
+    || payload === null
+    || !("challengeId" in payload)
+    || typeof payload.challengeId !== "string"
+    || payload.challengeId.trim() === ""
+  ) {
+    return Response.json(
+      { success: false, message: "Solicitud QR inválida." },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
   const backendResponse = await proxyAuthRequest("qr/exchange", payload, {
     qrPollSecret: pollSecret,
     forwardCookies: true,
