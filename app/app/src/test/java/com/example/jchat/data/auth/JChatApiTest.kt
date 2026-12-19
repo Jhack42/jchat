@@ -65,7 +65,7 @@ class JChatApiTest {
             )
 
             val body = JSONObject(requestBody.get())
-            assertEquals("/api/identities/recovery-key/registration-challenges", requestPath.get())
+            assertEquals("/api/mobile/identities/recovery-key/registration-challenges", requestPath.get())
             assertEquals("Bearer session-token", authorization.get())
             assertEquals(IdentityProtocol.encode(ByteArray(32) { 7 }), body.getString("recoveryPublicKey"))
             assertFalse(body.has("phrase"))
@@ -133,7 +133,7 @@ class JChatApiTest {
             assertEquals("Autenticación requerida", failure.message)
             assertEquals(401, (failure as JChatApiException).statusCode)
             assertEquals("GET", failure.method)
-            assertEquals("/api/identities/recovery-key", failure.path)
+            assertEquals("/api/mobile/identities/recovery-key", failure.path)
             assertTrue(failure.responseBody.contains("Autenticación requerida"))
         } finally {
             server.stop(0)
@@ -144,7 +144,7 @@ class JChatApiTest {
     fun htmlErrorResponseHasAConciseMessageAndRetainsDiagnosticBody() = runBlocking {
         val html = "<!DOCTYPE html><html><body>Next.js not found</body></html>"
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/api/identities/realtime-route/42") { exchange ->
+        server.createContext("/api/mobile/identities/realtime-route/42") { exchange ->
             val payload = html.toByteArray(Charsets.UTF_8)
             exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
             exchange.sendResponseHeaders(404, payload.size.toLong())
@@ -222,7 +222,7 @@ class JChatApiTest {
                     "42"
                 )
 
-                assertEquals("/api/identities/realtime-route/42", requestPath.get())
+                assertEquals("/api/mobile/identities/realtime-route/42", requestPath.get())
                 assertEquals("Bearer session-token", authorization.get())
                 assertEquals("00000000-0000-4000-8000-000000000001", route.identityId)
                 assertEquals("00000000-0000-4000-8000-000000000002", route.deviceId)
@@ -244,7 +244,7 @@ class JChatApiTest {
             )
 
             assertEquals(
-                "/api/identities/devices/00000000-0000-4000-8000-000000000003/realtime-token",
+                "/api/mobile/identities/devices/00000000-0000-4000-8000-000000000003/realtime-token",
                 requestPath.get()
             )
             assertEquals("POST", requestMethod.get())
@@ -261,7 +261,7 @@ class JChatApiTest {
     fun currentIdentityMapsTheServerSessionAndIdentityIdentifiers() = runBlocking {
         val authorization = AtomicReference<String>()
         val server = testServer(
-            "/api/identities/current",
+            "/api/mobile/identities/current",
             200,
             JSONObject()
                 .put("configured", true)
@@ -278,7 +278,7 @@ class JChatApiTest {
         @Test
         fun currentIdentityMapsJsonNullDeviceAsMissing() = runBlocking {
             val server = testServer(
-                "/api/identities/current",
+                "/api/mobile/identities/current",
                 200,
                 JSONObject()
                     .put("configured", true)
@@ -330,7 +330,7 @@ class JChatApiTest {
         val requestPath = AtomicReference<String>()
         val authorization = AtomicReference<String>()
         val server = testServer(
-            "/api/identities/server",
+            "/api/mobile/identities/server",
             200,
             JSONObject().put("serverId", "server-1")
         ) {
@@ -408,7 +408,7 @@ class JChatApiTest {
 
         try {
             assertEquals("server-1", JChatApi.serverId(serverOrigin(server), "session-token"))
-            assertEquals("/api/identities/server", requestPath.get())
+            assertEquals("/api/mobile/identities/server", requestPath.get())
             assertEquals("Bearer session-token", authorization.get())
         } finally {
             server.stop(0)
@@ -422,7 +422,12 @@ class JChatApiTest {
         capture: (com.sun.net.httpserver.HttpExchange) -> Unit = {}
     ): HttpServer {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext(path) { exchange ->
+        val requestPath = if (path.startsWith("/api/identities/")) {
+            "/api/mobile/identities/" + path.removePrefix("/api/identities/")
+        } else {
+            path
+        }
+        server.createContext(requestPath) { exchange ->
             capture(exchange)
             val payload = response.toString().toByteArray(Charsets.UTF_8)
             exchange.responseHeaders.add("Content-Type", "application/json")

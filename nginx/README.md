@@ -14,11 +14,16 @@ Esta configuracion independiente vive en `nginx/` y enruta:
   llegan a Quarkus sin el prefijo `/bak`.
 - `/api/{ruta}` a Quarkus sin cambiar la ruta, para mantener compatibilidad
   con clientes existentes. La web nueva usa `/bak/api/...`.
+- `/api/mobile/identities/{ruta}` se reescribe como
+  `/api/identities/{ruta}` y va directamente a Quarkus en `127.0.0.1:9016`.
+  Android usa este prefijo para que sus llamadas de identidad no dependan del
+  proceso Next.js.
 - Las rutas implementadas por Next.js bajo `/api/status` y los prefijos
   `/api/auth/`, `/api/admin/`, `/api/federation/`, `/api/identities/` y
   `/api/public/` se enrutan a Next.js en `127.0.0.1:3016`. Esos Route Handlers
   consumen Quarkus internamente mediante `/bak/api/...`; no deben reenviarse
-  directamente a Quarkus desde el navegador.
+  directamente a Quarkus desde el navegador. El prefijo móvil anterior es una
+  excepción explícita que evita Next.js.
 - `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
   `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
 - Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
@@ -39,9 +44,10 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 - Inicia Quarkus en `9016` y Rust en `9020`. Next.js se ejecuta por separado;
   NGINX publica la aplicación y sus recursos de desarrollo desde `3016`.
 - Configura Android con el origen de NGINX (por ejemplo
-  `http://<IP-LAN>:8080`): `/api/...` llega a Quarkus y `/ws` se actualiza a
-  WebSocket hacia Rust. No configures la app con los puertos directos `9016` o
-  `9020`. En producción, usa el dominio HTTPS para que Android conecte por WSS.
+  `http://<IP-LAN>:8080`): `/api/...` y `/api/mobile/identities/...` llegan
+  directamente a Quarkus, y `/ws` se actualiza a WebSocket hacia Rust. No
+  configures la app con los puertos directos `9016` o `9020`. En producción, usa
+  el dominio HTTPS para que Android conecte por WSS.
 - Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
   origen al que el servidor Next.js llama para llegar a Quarkus mediante
   `/bak/api/...`; no apuntes la web directamente a Quarkus.

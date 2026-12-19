@@ -137,6 +137,9 @@ class JChatApiException(
     val responseContentType: String? = null
 ) : IllegalStateException(message)
 
+private const val IDENTITY_API_PREFIX = "/api/identities/"
+private const val MOBILE_IDENTITY_API_PREFIX = "/api/mobile/identities/"
+
 object JChatApi {
     suspend fun googleOAuthConfig(serverUrl: String): GoogleOAuthConfig {
         val response = request(serverUrl, "/api/mobile/auth/google/config", "GET")
@@ -811,17 +814,23 @@ object JChatApi {
         allowEmptyResponse: Boolean = false
     ): JSONObject = withContext(Dispatchers.IO) {
         val normalizedServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
-        val connection = (URL("${normalizedServerUrl.trimEnd('/')}$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = timeoutMillis
-            readTimeout = timeoutMillis
-            setRequestProperty("Accept", "application/json")
-            token?.let { setRequestProperty("Authorization", "Bearer $it") }
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
+        val requestPath = if (path.startsWith(IDENTITY_API_PREFIX)) {
+            MOBILE_IDENTITY_API_PREFIX + path.removePrefix(IDENTITY_API_PREFIX)
+        } else {
+            path
         }
+        val connection =
+            (URL("${normalizedServerUrl.trimEnd('/')}$requestPath").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = timeoutMillis
+                readTimeout = timeoutMillis
+                setRequestProperty("Accept", "application/json")
+                token?.let { setRequestProperty("Authorization", "Bearer $it") }
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
 
         try {
             body?.let { payload ->
@@ -843,7 +852,7 @@ object JChatApi {
                         responseBody = responseText,
                         message = responseText.errorMessageFor(statusCode, responseContentType),
                         method = method,
-                        path = path,
+                        path = requestPath,
                         responseContentType = responseContentType
                     )
                 }
@@ -859,7 +868,7 @@ object JChatApi {
                         "Error del servidor ($statusCode)."
                     },
                     method = method,
-                    path = path,
+                    path = requestPath,
                     responseContentType = responseContentType
                 )
             }

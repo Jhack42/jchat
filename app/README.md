@@ -348,9 +348,10 @@ están implementados. La sección de enlaces se deriva del texto local:
 
 La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.
 NGINX enruta `/api/` a Quarkus y `/ws` al gateway, preservando el encabezado
-de autorización y el protocolo WebSocket. Para producción, el origen público
-debe usar HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante del NGINX
-documentado).
+de autorización y el protocolo WebSocket. Las llamadas Android de identidad
+usan `/api/mobile/identities/`, que NGINX reescribe y envía directamente a
+Quarkus sin pasar por Next.js. Para producción, el origen público debe usar
+HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante del NGINX documentado).
 
 ## Requisitos y configuración
 
