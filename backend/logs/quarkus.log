@@ -1,4 +1,4 @@
-2026-12-19 11:15:03 [Quarkus Main Thread] INFO  org.hibernate.orm.info - HHH10001005: Database info:
+2026-12-19 12:43:13 [Quarkus Main Thread] INFO  org.hibernate.orm.info - HHH10001005: Database info:
 	Database JDBC URL [undefined/unknown]
 	Database driver: undefined/unknown
 	Database dialect: PostgreSQLDialect
@@ -10,9 +10,9 @@
 	Pool: undefined/unknown
 	Minimum pool size: undefined/unknown
 	Maximum pool size: undefined/unknown
-2026-12-19 11:15:03 [JPA Startup Thread] WARN  io.quarkus.hibernate.orm.runtime.FastBootHibernatePersistenceProvider - Persistence-unit [<default>] sets unsupported properties. These properties may not work correctly, and even if they do, that may change when upgrading to a newer version of Quarkus (even just a micro/patch version). Consider using a supported configuration property before falling back to unsupported ones. If there is no supported equivalent, make sure to file a feature request so that a supported configuration property can be added to Quarkus, and more importantly so that the configuration property is tested regularly. Unsupported properties being set: [hibernate.order_updates, hibernate.order_inserts]
-2026-12-19 11:15:03 [JPA Startup Thread] WARN  io.quarkus.hibernate.orm.runtime.FastBootHibernatePersistenceProvider - Persistence-unit [<default>] sets unsupported properties that override Quarkus' own settings. These properties may break assumptions in Quarkus code and cause malfunctions. If this override is absolutely necessary, make sure to file a feature request or bug report so that a solution can be implemented in Quarkus. Unsupported properties that override Quarkus' own settings: [hibernate.order_updates]
-2026-12-19 11:15:03 [JPA Startup Thread] INFO  org.hibernate.orm.info - HHH10001005: Database info:
+2026-12-19 12:43:13 [JPA Startup Thread] WARN  io.quarkus.hibernate.orm.runtime.FastBootHibernatePersistenceProvider - Persistence-unit [<default>] sets unsupported properties. These properties may not work correctly, and even if they do, that may change when upgrading to a newer version of Quarkus (even just a micro/patch version). Consider using a supported configuration property before falling back to unsupported ones. If there is no supported equivalent, make sure to file a feature request so that a supported configuration property can be added to Quarkus, and more importantly so that the configuration property is tested regularly. Unsupported properties being set: [hibernate.order_updates, hibernate.order_inserts]
+2026-12-19 12:43:13 [JPA Startup Thread] WARN  io.quarkus.hibernate.orm.runtime.FastBootHibernatePersistenceProvider - Persistence-unit [<default>] sets unsupported properties that override Quarkus' own settings. These properties may break assumptions in Quarkus code and cause malfunctions. If this override is absolutely necessary, make sure to file a feature request or bug report so that a solution can be implemented in Quarkus. Unsupported properties that override Quarkus' own settings: [hibernate.order_updates]
+2026-12-19 12:43:13 [JPA Startup Thread] INFO  org.hibernate.orm.info - HHH10001005: Database info:
 	Database JDBC URL [undefined/unknown]
 	Database driver: undefined/unknown
 	Database dialect: PostgreSQLDialect
@@ -24,13 +24,12 @@
 	Pool: undefined/unknown
 	Minimum pool size: undefined/unknown
 	Maximum pool size: undefined/unknown
-2026-12-19 11:15:04 [JPA Startup Thread] INFO  org.hibernate.orm.jdbc.batch - HHH100501: Automatic JDBC statement batching enabled (maximum batch size 20)
-2026-12-19 11:15:04 [Quarkus Main Thread] INFO  io.quarkus - demo-authorization-server 1.0.0-SNAPSHOT on JVM (powered by Quarkus 4.0.1) started in 4.543s. Listening on: http://0.0.0.0:9016
-2026-12-19 11:15:04 [Quarkus Main Thread] INFO  io.quarkus - Profile dev activated. Live Coding activated.
-2026-12-19 11:15:04 [Quarkus Main Thread] INFO  io.quarkus - Installed features: [agroal, cdi, compose, flyway, hibernate-accessor, hibernate-orm, hibernate-orm-panache, jdbc-postgresql, narayana-jta, rest, rest-jackson, smallrye-context-propagation, vertx]
-2026-12-19 11:15:04 [vert.x-worker-thread-1] INFO  io.quarkus.deployment.dev.RuntimeUpdatesProcessor - Live reload total time: 9.172s 
-2026-12-19 11:15:04 [vert.x-worker-thread-1] INFO  io.quarkus.deployment.dev.RuntimeUpdatesProcessor - Live reload took more than 4 seconds, you may want to enable instrumentation based reload (quarkus.live-reload.instrumentation=true). This allows small changes to take effect without restarting Quarkus.
-2026-12-19 11:15:04 [executor-thread-1] ERROR io.quarkus.vertx.http.runtime.QuarkusErrorHandler - HTTP Request to /api/mobile/auth/check failed, error id: 8df75ab5-5f3d-4e48-8cf8-4a99c5ae8968-1: tools.jackson.core.exc.JacksonIOException: Connection has been closed
+2026-12-19 12:43:14 [JPA Startup Thread] INFO  org.hibernate.orm.jdbc.batch - HHH100501: Automatic JDBC statement batching enabled (maximum batch size 20)
+2026-12-19 12:43:14 [Quarkus Main Thread] INFO  io.quarkus - demo-authorization-server 1.0.0-SNAPSHOT on JVM (powered by Quarkus 4.0.1) started in 2.368s. Listening on: http://0.0.0.0:9016
+2026-12-19 12:43:14 [Quarkus Main Thread] INFO  io.quarkus - Profile dev activated. Live Coding activated.
+2026-12-19 12:43:14 [Quarkus Main Thread] INFO  io.quarkus - Installed features: [agroal, cdi, compose, flyway, hibernate-accessor, hibernate-orm, hibernate-orm-panache, jdbc-postgresql, narayana-jta, rest, rest-jackson, smallrye-context-propagation, vertx]
+2026-12-19 12:43:14 [vert.x-worker-thread-3] INFO  io.quarkus.deployment.dev.RuntimeUpdatesProcessor - Live reload total time: 2.997s 
+2026-12-19 12:43:14 [executor-thread-1] ERROR io.quarkus.vertx.http.runtime.QuarkusErrorHandler - HTTP Request to /api/mobile/auth/check failed, error id: 8df75ab5-5f3d-4e48-8cf8-4a99c5ae8968-3: tools.jackson.core.exc.JacksonIOException: Connection has been closed
  at [No location information]
 	at tools.jackson.core.exc.JacksonIOException.construct(JacksonIOException.java:39)
 	at tools.jackson.core.JsonGenerator._wrapIOFailure(JsonGenerator.java:2472)
@@ -61,46 +60,4 @@ Caused by: java.io.IOException: Connection has been closed
 	at io.quarkus.vertx.utils.VertxOutputStream.write(VertxOutputStream.java:182)
 	at tools.jackson.core.json.UTF8JsonGenerator._flushBuffer(UTF8JsonGenerator.java:2341)
 	... 22 more
-
-2026-12-19 11:49:21 [executor-thread-1] ERROR io.quarkus.vertx.http.runtime.QuarkusErrorHandler - HTTP Request to /api/mobile/auth/google/config failed, error id: 8df75ab5-5f3d-4e48-8cf8-4a99c5ae8968-2: java.lang.IllegalStateException: No se pudo descifrar la contraseña SMTP. Verifica SMTP_CONFIG_ENCRYPTION_KEY.
-	at org.benchmark.auth.SmtpSecretCipher.decrypt(SmtpSecretCipher.java:64)
-	at org.benchmark.auth.SmtpSecretCipher_ClientProxy.decrypt(Unknown Source)
-	at org.benchmark.auth.GoogleOAuthConfigurationService.getRuntimeSettings(GoogleOAuthConfigurationService.java:99)
-	at org.benchmark.auth.GoogleOAuthConfigurationService_Subclass.getRuntimeSettings$$superforward(Unknown Source)
-	at org.benchmark.auth.GoogleOAuthConfigurationService_Subclass$0.apply(Unknown Source)
-	at io.quarkus.arc.impl.AroundInvokeInvocationContext.proceed(AroundInvokeInvocationContext.java:73)
-	at io.quarkus.arc.impl.AroundInvokeInvocationContext.proceed(AroundInvokeInvocationContext.java:62)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorBase.invokeInOurTx(TransactionalInterceptorBase.java:167)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorBase.invokeInOurTx(TransactionalInterceptorBase.java:138)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorRequired.doIntercept(TransactionalInterceptorRequired.java:37)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorBase.intercept(TransactionalInterceptorBase.java:82)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorRequired.intercept(TransactionalInterceptorRequired.java:31)
-	at io.quarkus.narayana.jta.runtime.interceptor.TransactionalInterceptorRequired_Bean.intercept(Unknown Source)
-	at io.quarkus.arc.impl.InterceptorInvocation.invoke(InterceptorInvocation.java:42)
-	at io.quarkus.arc.impl.AroundInvokeInvocationContext.perform(AroundInvokeInvocationContext.java:30)
-	at io.quarkus.arc.impl.InvocationContexts.performAroundInvoke(InvocationContexts.java:27)
-	at org.benchmark.auth.GoogleOAuthConfigurationService_Subclass.getRuntimeSettings(Unknown Source)
-	at org.benchmark.auth.GoogleOAuthConfigurationService_ClientProxy.getRuntimeSettings(Unknown Source)
-	at org.benchmark.controller.login.appkotlin.MobileOAuth2Controller.googleConfig(MobileOAuth2Controller.java:64)
-	at org.benchmark.controller.login.appkotlin.MobileOAuth2Controller$quarkusrestinvoker$googleConfig_930784d89bfae115a0fed2a79aab7d9f8751deaf.invoke(Unknown Source)
-	at org.jboss.resteasy.reactive.server.handlers.InvocationHandler.handle(InvocationHandler.java:29)
-	at io.quarkus.resteasy.reactive.server.runtime.ServerRestHandlerDispatcher$Generated.dispatch(Unknown Source)
-	at io.quarkus.resteasy.reactive.server.runtime.QuarkusResteasyReactiveRequestContext.invokeHandler(QuarkusResteasyReactiveRequestContext.java:167)
-	at org.jboss.resteasy.reactive.common.core.AbstractResteasyReactiveContext.run(AbstractResteasyReactiveContext.java:166)
-	at io.quarkus.vertx.core.runtime.VertxCoreRecorder$14.runWith(VertxCoreRecorder.java:859)
-	at io.quarkus.runtime.QuarkusContextHandler$1.runWith(QuarkusContextHandler.java:26)
-	at org.jboss.threads.EnhancedQueueExecutor$Task.doRunWith(EnhancedQueueExecutor.java:2658)
-	at org.jboss.threads.EnhancedQueueExecutor$Task.run(EnhancedQueueExecutor.java:2637)
-	at org.jboss.threads.EnhancedQueueExecutor.runThreadBody(EnhancedQueueExecutor.java:1629)
-	at org.jboss.threads.EnhancedQueueExecutor$ThreadBody.run(EnhancedQueueExecutor.java:1596)
-	at org.jboss.threads.DelegatingRunnable.run(DelegatingRunnable.java:11)
-	at org.jboss.threads.ThreadLocalResettingRunnable.run(ThreadLocalResettingRunnable.java:11)
-	at io.netty.util.concurrent.FastThreadLocalRunnable.run(FastThreadLocalRunnable.java:30)
-	at java.base/java.lang.Thread.run(Thread.java:1575)
-Caused by: javax.crypto.AEADBadTagException: Tag mismatch
-	at java.base/com.sun.crypto.provider.GaloisCounterMode$GCMDecrypt.doFinal(GaloisCounterMode.java:1518)
-	at java.base/com.sun.crypto.provider.GaloisCounterMode.engineDoFinal(GaloisCounterMode.java:415)
-	at java.base/javax.crypto.Cipher.doFinal(Cipher.java:2251)
-	at org.benchmark.auth.SmtpSecretCipher.decrypt(SmtpSecretCipher.java:62)
-	... 33 more
 

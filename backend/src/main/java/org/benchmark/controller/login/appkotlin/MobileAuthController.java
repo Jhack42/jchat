@@ -20,6 +20,7 @@ import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.LoginRequest;
 import org.benchmark.auth.AuthSession;
 import org.benchmark.identity.IdentityDevice;
+import org.benchmark.identity.IdentityOperationChallenge;
 import org.benchmark.identity.RealtimeRevocationService;
 import org.benchmark.identity.SessionRevocationConfirmationService;
 import org.jboss.logging.Logger;
@@ -79,6 +80,32 @@ public class MobileAuthController {
         return Response.ok(Map.of("success", true, "message", "Sesión cerrada exitosamente")).build();
     }
 
+    private UUID recoverWebDeviceId(Long userId) {
+        if (userId == null) return null;
+        java.util.List<IdentityOperationChallenge> challenges = entityManager.createQuery(
+                        "FROM IdentityOperationChallenge c "
+                                + "WHERE c.userId = :userId "
+                                + "AND c.operation = 'REGISTER_WEB_DEVICE' "
+                                + "AND c.consumedAt IS NOT NULL "
+                                + "ORDER BY c.createdAt DESC",
+                        IdentityOperationChallenge.class)
+                .setParameter("userId", userId)
+                .setMaxResults(10)
+                .getResultList();
+        java.util.Set<UUID> candidates = new java.util.LinkedHashSet<>();
+        for (IdentityOperationChallenge challenge : challenges) {
+            IdentityDevice device = entityManager.find(
+                    IdentityDevice.class,
+                    challenge.deviceId);
+            if (device != null
+                    && "WEB".equals(device.type)
+                    && "ACTIVE".equals(device.status)) {
+                candidates.add(device.id);
+            }
+        }
+        return candidates.size() == 1 ? candidates.iterator().next() : null;
+    }
+
     @GET
     @Path("/check")
     public Response check(@Context HttpHeaders headers) {
@@ -120,6 +147,22 @@ public class MobileAuthController {
             }
             if (session.revoked) {
                 throw new AuthService.AuthException(409, "La sesión ya fue cerrada");
+            }
+            if ("WEB".equals(session.deviceType) && session.deviceId == null) {
+                session.deviceId = recoverWebDeviceId(user.id);
+                if (session.deviceId != null) {
+                    LOG.infof(
+                            "Recovered Web device binding: sessionId=%s deviceId=%s",
+                            parsedSessionId,
+                            session.deviceId);
+                    IdentityDevice recovered = entityManager.find(
+                            IdentityDevice.class,
+                            session.deviceId);
+                    if (recovered != null) {
+                        session.identityId = recovered.identityId;
+                    }
+                    entityManager.merge(session);
+                }
             }
             revocationConfirmations.request(parsedSessionId.toString());
             RealtimeRevocationService.RevocationResult revocation =
