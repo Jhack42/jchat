@@ -6,16 +6,13 @@ import { useEffect, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
 import {
   Archive,
-  FileText,
   LockKeyhole,
   MessageCircle,
   MoreHorizontal,
-  Phone,
   Plus,
   Search,
   Send,
   ShieldCheck,
-  Sparkles,
   Users,
 } from "lucide-react";
 import type { AuthenticatedUser } from "../../types/auth";
