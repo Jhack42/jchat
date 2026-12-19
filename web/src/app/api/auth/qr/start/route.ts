@@ -24,6 +24,29 @@ function isStartedChallenge(value: unknown): value is StartedChallenge {
   );
 }
 
+const startQueueGlobal = globalThis as typeof globalThis & {
+  __jchatQrStartQueues?: Map<string, Promise<unknown>>;
+};
+const startQueues = startQueueGlobal.__jchatQrStartQueues
+  ?? new Map<string, Promise<unknown>>();
+startQueueGlobal.__jchatQrStartQueues = startQueues;
+
+async function runAfterPreviousStart<T>(
+  browserGeneration: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = startQueues.get(browserGeneration) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  startQueues.set(browserGeneration, current);
+  try {
+    return await current;
+  } finally {
+    if (startQueues.get(browserGeneration) === current) {
+      startQueues.delete(browserGeneration);
+    }
+  }
+}
+
 export async function POST(request: NextRequest) {
   const browser = request.headers.get("user-agent") ?? "Navegador web";
   const deviceName = `${new URL(request.url).host} · ${browser}`;
@@ -35,10 +58,13 @@ export async function POST(request: NextRequest) {
   if (!browserGeneration) {
     browserGeneration = randomUUID();
   }
-  const backendResponse = await proxyAuthRequest("qr/start", {}, {
-    qrDeviceName: deviceName,
-    qrBrowserGeneration: browserGeneration,
-  });
+  const backendResponse = await runAfterPreviousStart(
+    browserGeneration,
+    () => proxyAuthRequest("qr/start", {}, {
+      qrDeviceName: deviceName,
+      qrBrowserGeneration: browserGeneration,
+    }),
+  );
   if (!backendResponse.ok) return backendResponse;
 
   let challenge: unknown;
@@ -55,36 +81,6 @@ export async function POST(request: NextRequest) {
       { success: false, message: "El servidor devolvió un desafío QR incompleto." },
       { status: 502, headers: { "Cache-Control": "no-store" } },
     );
-  }
-
-  const statusResponse = await proxyAuthRequest(
-    "qr/status",
-    { challengeId: challenge.challengeId },
-    { qrPollSecret: challenge.browserSecret },
-  );
-  let statusResult: unknown;
-  try {
-    statusResult = await statusResponse.json();
-  } catch {
-    statusResult = null;
-  }
-  const isActive =
-    statusResponse.ok &&
-    typeof statusResult === "object" &&
-    statusResult !== null &&
-    "status" in statusResult &&
-    statusResult.status === "PENDING";
-
-  if (!isActive) {
-    const response = Response.json(
-      { success: false, message: "El código QR fue reemplazado por una solicitud más reciente." },
-      { status: 409, headers: { "Cache-Control": "no-store" } },
-    );
-    response.headers.append(
-      "Set-Cookie",
-      `jchat_qr_browser_generation=${browserGeneration}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
-    );
-    return response;
   }
 
   const response = Response.json(

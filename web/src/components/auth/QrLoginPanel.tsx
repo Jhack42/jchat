@@ -61,6 +61,11 @@ export function QrLoginPanel() {
             typeof result.message === "string"
               ? result.message
               : response.statusText || String(response.status);
+          if (response.status === 409 && active && requestId === startRequestRef.current) {
+            setStatus("loading");
+            setGeneration((value) => value + 1);
+            return;
+          }
           if ([401, 404, 410].includes(response.status)) {
             if (active && requestId === startRequestRef.current) {
               setStatus("expired");
@@ -194,13 +199,32 @@ export function QrLoginPanel() {
 
         if (result.status === "APPROVED") {
           if (active) setStatus("approved");
-          const exchangeResponse = await fetch("/api/auth/qr/exchange", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ challengeId }),
-            cache: "no-store",
-          });
-          const exchangeResult = await readResult(exchangeResponse);
+          const exchangeController = new AbortController();
+          const exchangeTimeout = setTimeout(() => exchangeController.abort(), 10_000);
+          let exchangeResponse: Response;
+          let exchangeResult: ApiResult;
+          try {
+            exchangeResponse = await fetch("/api/auth/qr/exchange", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ challengeId }),
+              cache: "no-store",
+              signal: exchangeController.signal,
+            });
+            exchangeResult = await readResult(exchangeResponse);
+          } catch (exchangeError) {
+            if (active) {
+              setStatus("expired");
+              setErrorMessage(
+                exchangeError instanceof Error && exchangeError.name === "AbortError"
+                  ? "El intercambio tardó demasiado. Genera otro código."
+                  : "No se pudo completar el inicio de sesión.",
+              );
+            }
+            clearTimeout(exchangeTimeout);
+            return;
+          }
+          clearTimeout(exchangeTimeout);
           if (!exchangeResponse.ok || exchangeResult.success !== true) {
             const message =
               typeof exchangeResult.message === "string"
