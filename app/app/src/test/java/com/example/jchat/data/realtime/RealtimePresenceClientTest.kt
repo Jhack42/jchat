@@ -121,6 +121,23 @@ class RealtimePresenceClientTest {
     }
 
     @Test
+    fun acknowledgmentMustMatchTheExpectedRecipientDevice() {
+        val acknowledgment = RealtimeInboundEvent.Acknowledgment(
+            messageId = "message",
+            operationId = "operation",
+            senderIdentityId = "sender",
+            senderDeviceId = "sender-device",
+            recipientIdentityId = "recipient",
+            recipientDeviceId = "web-device",
+            status = "delivered",
+            acceptedAt = 123L
+        )
+
+        assertTrue(acknowledgment.isForRecipient("recipient", "web-device"))
+        assertTrue(!acknowledgment.isForRecipient("recipient", "contact-device"))
+    }
+
+    @Test
     fun parsesEphemeralMessageDeletionAndRecipientAcknowledgment() {
         val deletion = client.parseInboundEvent(
             """{"type":"message_deleted","message_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100}"""

@@ -3828,11 +3828,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         for (change in changes) {
                             if (change.cursor <= cursor) continue
                             if (change.action == "DELETE") {
-                                recordHistoryTransferStatus(
-                                    "La sincronización Web está detenida: Rust aún no ofrece una operación firmada para propagar borrados."
+                                store.saveWebHistorySyncCursor(
+                                    accountId,
+                                    serverOrigin,
+                                    webDeviceId,
+                                    change.cursor
                                 )
-                                retryBatch = true
-                                break
+                                recordHistoryTransferStatus(
+                                    "Web no admite propagar borrados todavía; se omitió el borrado ${change.operationId} y continuará la sincronización."
+                                )
+                                continue
                             }
                             if (store.isWebHistoryOperationSynced(
                                     accountId,

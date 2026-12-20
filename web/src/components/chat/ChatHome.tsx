@@ -377,6 +377,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
         const text = new TextDecoder().decode(bytes);
         const operationId = delivery.operation_id || delivery.message_id;
+        const isMine = delivery.sender_identity_id === identityId;
         setAllMessages((current) => {
           if (current.some((message) => message.operationId === operationId)) return current;
           return [...current, {
@@ -391,10 +392,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             text,
             clientCreatedAt: delivery.client_created_at ?? Date.now(),
             deliveryState: "DELIVERED",
-            isMine: false,
+            isMine,
           }];
         });
-        if (delivery.sender_device_id) {
+        if (!isMine && delivery.sender_device_id) {
           getWebRealtimeClient().markRead(
             delivery.message_id,
             delivery.sender_identity_id,

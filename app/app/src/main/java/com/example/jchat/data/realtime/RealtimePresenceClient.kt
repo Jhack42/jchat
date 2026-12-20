@@ -253,6 +253,12 @@ sealed interface RealtimeSendResult {
     data object Timeout : RealtimeSendResult
 }
 
+internal fun RealtimeInboundEvent.Acknowledgment.isForRecipient(
+    identityId: String,
+    deviceId: String
+): Boolean =
+    recipientIdentityId == identityId && recipientDeviceId == deviceId
+
 data class RealtimePresenceStatus(
     val state: RealtimeConnectionState,
     val message: String,
@@ -268,6 +274,12 @@ data class RealtimePresenceStatus(
 }
 
 class RealtimePresenceClient {
+    private data class PendingAcknowledgment(
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val result: CompletableDeferred<RealtimeInboundEvent.Acknowledgment>
+    )
+
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -276,9 +288,9 @@ class RealtimePresenceClient {
     @Volatile
     private var socket: WebSocket? = null
     private val pendingAcknowledgments =
-        ConcurrentHashMap<String, CompletableDeferred<RealtimeInboundEvent.Acknowledgment>>()
+        ConcurrentHashMap<String, PendingAcknowledgment>()
     private val pendingDurableAcknowledgments =
-        ConcurrentHashMap<String, CompletableDeferred<RealtimeInboundEvent.Acknowledgment>>()
+        ConcurrentHashMap<String, PendingAcknowledgment>()
 
     suspend fun maintain(
         serverUrl: String,
@@ -499,7 +511,8 @@ class RealtimePresenceClient {
         operationId: String = messageId,
     ): RealtimeSendResult {
         val acknowledgment = CompletableDeferred<RealtimeInboundEvent.Acknowledgment>()
-        val previous = pendingAcknowledgments.putIfAbsent(operationId, acknowledgment)
+        val pending = PendingAcknowledgment(recipientIdentityId, recipientDeviceId, acknowledgment)
+        val previous = pendingAcknowledgments.putIfAbsent(operationId, pending)
         check(previous == null) { "Ya existe una confirmación pendiente para este mensaje." }
         if (!sendFrame(
                 messageId,
@@ -512,7 +525,7 @@ class RealtimePresenceClient {
                 operationId
             )
         ) {
-            pendingAcknowledgments.remove(operationId, acknowledgment)
+            pendingAcknowledgments.remove(operationId, pending)
             return RealtimeSendResult.NotConnected
         }
 
@@ -527,7 +540,7 @@ class RealtimePresenceClient {
             }
                 ?: RealtimeSendResult.Timeout
         } finally {
-            pendingAcknowledgments.remove(operationId, acknowledgment)
+            pendingAcknowledgments.remove(operationId, pending)
         }
 
     }
@@ -543,7 +556,8 @@ class RealtimePresenceClient {
         operationId: String = messageId
     ): RealtimeSendResult {
         val acknowledgment = CompletableDeferred<RealtimeInboundEvent.Acknowledgment>()
-        val previous = pendingDurableAcknowledgments.putIfAbsent(operationId, acknowledgment)
+        val pending = PendingAcknowledgment(recipientIdentityId, recipientDeviceId, acknowledgment)
+        val previous = pendingDurableAcknowledgments.putIfAbsent(operationId, pending)
         check(previous == null) { "Ya existe una confirmación persistente pendiente." }
         if (!sendFrame(
                 messageId,
@@ -556,7 +570,7 @@ class RealtimePresenceClient {
                 operationId
             )
         ) {
-            pendingDurableAcknowledgments.remove(operationId, acknowledgment)
+            pendingDurableAcknowledgments.remove(operationId, pending)
             return RealtimeSendResult.NotConnected
         }
         return try {
@@ -566,7 +580,7 @@ class RealtimePresenceClient {
                 RealtimeSendResult.Acknowledged(event.status, event.acceptedAt)
             } ?: RealtimeSendResult.Timeout
         } finally {
-            pendingDurableAcknowledgments.remove(operationId, acknowledgment)
+            pendingDurableAcknowledgments.remove(operationId, pending)
         }
     }
 
@@ -843,16 +857,27 @@ class RealtimePresenceClient {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val event = parseInboundEvent(text)
                 if (event is RealtimeInboundEvent.Acknowledgment) {
-                    pendingAcknowledgments.remove(event.operationId)?.complete(event)
+                    completePendingAcknowledgment(pendingAcknowledgments, event)
                     if (
                         event.status == "delivered" ||
                         event.status.startsWith("rejected_") ||
                         event.status == "recipient_offline"
                     ) {
-                        pendingDurableAcknowledgments.remove(event.operationId)?.complete(event)
+                        completePendingAcknowledgment(pendingDurableAcknowledgments, event)
                     }
                 }
                 event?.let(onInboundEvent)
+            }
+
+            private fun completePendingAcknowledgment(
+                pendingAcknowledgments: ConcurrentHashMap<String, PendingAcknowledgment>,
+                event: RealtimeInboundEvent.Acknowledgment
+            ) {
+                val pending = pendingAcknowledgments[event.operationId] ?: return
+                if (!event.isForRecipient(pending.recipientIdentityId, pending.recipientDeviceId)) return
+                if (pendingAcknowledgments.remove(event.operationId, pending)) {
+                    pending.result.complete(event)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
