@@ -100,6 +100,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [historyTransferId, setHistoryTransferId] = useState<string | null>(null);
   const [transferDiagnostics, setTransferDiagnostics] = useState<string[]>([]);
   const [diagnosticCopied, setDiagnosticCopied] = useState(false);
+  const [deviceRebindBusy, setDeviceRebindBusy] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const recordDiagnostic = useCallback((message: string) => {
@@ -146,6 +147,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const selectedConversation = conversations.find(
     (conversation) => conversation.conversationId === conversationId,
   );
+  const deviceRegistrationError = chatLoadError ?? realtimeError ?? "";
+  const deviceWasRevoked = /dispositivo web está revocado/i.test(deviceRegistrationError);
   const lastMessages = useMemo(() => {
     const latest = new Map<string, PersistedWebMessage>();
     for (const message of allMessages) {
@@ -493,6 +496,38 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     }
   };
 
+  const rebindRevokedDevice = async () => {
+    if (deviceRebindBusy || !deviceWasRevoked) return;
+    const confirmed = window.confirm(
+      "Este navegador fue revocado. ¿Quieres vincularlo de nuevo con una clave nueva? " +
+        "Los datos locales asociados al dispositivo anterior no se borrarán, pero el historial " +
+        "deberá importarse de nuevo en el dispositivo recién vinculado.",
+    );
+    if (!confirmed) return;
+
+    setDeviceRebindBusy(true);
+    setRealtimeError(null);
+    setChatLoadError(null);
+    recordDiagnostic("Se solicitó volver a vincular el navegador con una clave nueva.");
+    try {
+      const realtime = getWebRealtimeClient();
+      await realtime.rebindRevokedDevice();
+      await refreshChats();
+      recordDiagnostic(
+        `Navegador vinculado con una clave nueva. Dispositivo ${realtime.getDeviceId() ?? "desconocido"}.`,
+      );
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "No se pudo volver a vincular este navegador.";
+      setRealtimeError(message);
+      setChatLoadError(message);
+      recordDiagnostic(`Falló el nuevo vínculo Web: ${message}`);
+    } finally {
+      setDeviceRebindBusy(false);
+    }
+  };
+
   const cancelHistoryTransfer = async () => {
     if (!historyTransferId) return;
     try {
@@ -682,6 +717,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               role="alert"
             >
               No se pudieron cargar los chats: {chatLoadError ?? identityLoadError ?? realtimeError}
+              {deviceWasRevoked && (
+                <button
+                  className="mt-2 block rounded-md border border-red-400 px-2.5 py-1.5 font-medium transition hover:bg-red-100 disabled:opacity-50 dark:border-red-700 dark:hover:bg-red-950"
+                  disabled={deviceRebindBusy}
+                  onClick={() => void rebindRevokedDevice()}
+                  type="button"
+                >
+                  {deviceRebindBusy ? "Vinculando navegador…" : "Volver a vincular navegador"}
+                </button>
+              )}
             </div>
           )}
 

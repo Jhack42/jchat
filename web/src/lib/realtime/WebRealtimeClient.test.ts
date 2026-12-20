@@ -132,6 +132,56 @@ describe("WebRealtimeClient lifecycle", () => {
     await expect(starting).resolves.toBeUndefined();
   });
 
+  it("renueva solo la clave de firma revocada al volver a vincular el navegador", async () => {
+    await seedDeviceKeyPair();
+    const database = await openRealtimeDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("device-keys", "readwrite");
+      transaction.objectStore("device-keys").put({ preserved: true }, "history-aes-gcm-v1");
+      transaction.oncomplete = () => {
+        database.close();
+        resolve();
+      };
+      transaction.onerror = () => {
+        database.close();
+        reject(transaction.error ?? new Error("No se pudo preparar la clave histórica."));
+      };
+    });
+
+    const client = new WebRealtimeClient();
+    const close = vi.spyOn(client, "close");
+    const start = vi.spyOn(client, "start").mockResolvedValue();
+    await client.rebindRevokedDevice();
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+    const verifyDatabase = await openRealtimeDatabase();
+    let signingKeyResult: unknown;
+    let historyKeyResult: unknown;
+    await new Promise<void>((resolve, reject) => {
+      const transaction = verifyDatabase.transaction("device-keys", "readonly");
+      const store = transaction.objectStore("device-keys");
+      const signingKey = store.get("ed25519");
+      const historyKey = store.get("history-aes-gcm-v1");
+      signingKey.onsuccess = () => {
+        signingKeyResult = signingKey.result;
+      };
+      historyKey.onsuccess = () => {
+        historyKeyResult = historyKey.result;
+      };
+      transaction.oncomplete = () => {
+        verifyDatabase.close();
+        resolve();
+      };
+      transaction.onerror = () => {
+        verifyDatabase.close();
+        reject(transaction.error ?? new Error("No se pudieron comprobar las claves."));
+      };
+    });
+    expect(signingKeyResult).toBeUndefined();
+    expect(historyKeyResult).toEqual({ preserved: true });
+  });
+
   it("reutiliza una renovación JWT simultánea", async () => {
     let resolveFetch: ((value: Response) => void) | undefined;
     vi.mocked(fetch).mockImplementation(() => new Promise<Response>((resolve) => {

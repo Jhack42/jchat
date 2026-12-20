@@ -105,6 +105,26 @@ async function saveKeyPair(keyPair: CryptoKeyPair): Promise<void> {
   });
 }
 
+async function removeKeyPair(): Promise<void> {
+  const database = await openKeyDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, "readwrite");
+    transaction.objectStore(STORE_NAME).delete(KEY_NAME);
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo retirar la clave Web revocada."));
+    };
+    transaction.onabort = () => {
+      database.close();
+      reject(transaction.error ?? new Error("Se canceló la renovación de la clave Web."));
+    };
+  });
+}
+
 async function getEd25519KeyPair(): Promise<CryptoKeyPair> {
   const existing = await loadKeyPair();
   if (existing) return existing;
@@ -154,6 +174,14 @@ export class WebRealtimeClient {
 
   getIdentityId(): string | null {
     return this.identityId;
+  }
+
+  async rebindRevokedDevice(): Promise<void> {
+    this.close();
+    await removeKeyPair();
+    this.deviceId = null;
+    this.identityId = null;
+    await this.start();
   }
 
   async requestHistoryTransfer(
