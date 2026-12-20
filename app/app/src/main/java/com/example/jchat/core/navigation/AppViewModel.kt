@@ -190,6 +190,10 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private val webHistorySyncJobs = ConcurrentHashMap<String, Job>()
     private val _historyTransferStatus = MutableStateFlow<String?>(null)
     val historyTransferStatus: StateFlow<String?> = _historyTransferStatus.asStateFlow()
+    private val _historyTransferDiagnostics = MutableStateFlow<List<String>>(emptyList())
+    val historyTransferDiagnostics: StateFlow<List<String>> =
+        _historyTransferDiagnostics.asStateFlow()
+    private val historyTransferDiagnosticsLock = Any()
     private val _messageSendError = MutableStateFlow<String?>(null)
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _messageDeletionError = MutableStateFlow<String?>(null)
@@ -3401,7 +3405,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     createHistoryTransfer(store, accountId, event, identityId, deviceId)
                 }
                 sendHistoryTransferOffer(transfer)
-                _historyTransferStatus.value = "Snapshot preparado; esperando confirmación Web."
+                recordHistoryTransferStatus("Snapshot preparado; esperando confirmación Web.")
                 ensureHistoryTransferRetryLoop()
             }
             is RealtimeInboundEvent.HistoryTransferResume -> {
@@ -3480,7 +3484,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 )
                 store.removeHistoryTransfer(event.transferId)
                 clearHistoryTransferRuntimeState(event.transferId)
-                _historyTransferStatus.value = "La transferencia fue cancelada desde Web."
+                recordHistoryTransferStatus("La transferencia fue cancelada desde Web.")
             }
             is RealtimeInboundEvent.HistoryTransferComplete -> {
                 val transfer = requireNotNull(store.historyTransfer(event.transferId, accountId))
@@ -3511,7 +3515,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 )
                 store.removeHistoryTransfer(event.transferId)
                 clearHistoryTransferRuntimeState(event.transferId)
-                _historyTransferStatus.value = "Web confirmó que el snapshot quedó persistido."
+                recordHistoryTransferStatus("Web confirmó que el snapshot quedó persistido.")
                 startWebHistorySync(
                     accountId,
                     transfer.serverOrigin,
@@ -3651,8 +3655,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             val key = "${transfer.transferId}:${block.index}"
             inFlightHistoryBlocks[key] = System.currentTimeMillis()
             historyBlockAttempts.merge(key, 1, Int::plus)
-            _historyTransferStatus.value =
+            recordHistoryTransferStatus(
                 "Enviando snapshot: bloque ${block.index + 1}/${transfer.totalBlocks}."
+            )
         }
     }
 
@@ -3743,8 +3748,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         for (change in changes) {
                             if (change.cursor <= cursor) continue
                             if (change.action == "DELETE") {
-                                _historyTransferStatus.value =
+                                recordHistoryTransferStatus(
                                     "La sincronización Web está detenida: Rust aún no ofrece una operación firmada para propagar borrados."
+                                )
                                 retryBatch = true
                                 break
                             }
@@ -3790,8 +3796,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             if (result !is RealtimeSendResult.Acknowledged
                                 || result.status != "delivered"
                             ) {
-                                _historyTransferStatus.value =
+                                recordHistoryTransferStatus(
                                     "Esperando confirmación Web para ${message.operationId}."
+                                )
                                 retryBatch = true
                                 break
                             }
@@ -3813,8 +3820,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
-                    _historyTransferStatus.value = exception.message
-                        ?: "Falló la sincronización incremental Web."
+                    recordHistoryTransferStatus(
+                        exception.message ?: "Falló la sincronización incremental Web."
+                    )
                     Log.w(TAG, "Falló la sincronización incremental con Web.", exception)
                 } finally {
                     webHistorySyncJobs.remove(key)
@@ -3828,6 +3836,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         val prefix = "$transferId:"
         inFlightHistoryBlocks.keys.removeAll { it.startsWith(prefix) }
         historyBlockAttempts.keys.removeAll { it.startsWith(prefix) }
+    }
+
+    private fun recordHistoryTransferStatus(message: String) {
+        _historyTransferStatus.value = message
+        synchronized(historyTransferDiagnosticsLock) {
+            val timestampedMessage = "${java.time.Instant.now()} $message"
+            _historyTransferDiagnostics.value =
+                (_historyTransferDiagnostics.value + timestampedMessage).takeLast(100)
+        }
     }
 
     fun onRealtimeEvent(event: RealtimeInboundEvent) {
@@ -4294,8 +4311,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     event is RealtimeInboundEvent.HistoryTransferCancel ||
                     event is RealtimeInboundEvent.HistoryTransferComplete
                 ) {
-                    _historyTransferStatus.value = exception.message
-                        ?: "No se pudo procesar la transferencia de historial."
+                    recordHistoryTransferStatus(
+                        exception.message ?: "No se pudo procesar la transferencia de historial."
+                    )
                 }
                 transferId?.let { id ->
                     val transfer = eventStore?.let { store ->

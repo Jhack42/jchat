@@ -2,18 +2,23 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
 import type { AuthenticatedUser } from "@/types/auth";
 import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
-import { persistedMessages } from "@/lib/realtime/WebOperationStore";
-import { directConversationId } from "@/lib/conversation/ConversationIdentity";
+import {
+  persistedConversations,
+  persistedMessages,
+  type PersistedWebConversation,
+  type PersistedWebMessage,
+} from "@/lib/realtime/WebOperationStore";
 
 type IconName =
   | "archive"
+  | "copy"
   | "info"
   | "lock"
   | "message"
@@ -30,6 +35,7 @@ function Icon({
 }: Readonly<{ name: IconName; className?: string }>) {
   const paths: Record<IconName, React.ReactNode> = {
     archive: <><rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11h16V8M8 12h8" /></>,
+    copy: <><rect width="14" height="14" x="8" y="8" rx="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></>,
     info: <><circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" /></>,
     lock: <><rect width="16" height="11" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
     message: <><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z" /></>,
@@ -80,34 +86,91 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }>>([]);
   const [targetDeviceId, setTargetDeviceId] = useState("");
   const [identityId, setIdentityId] = useState("");
-  const [identityRef, setIdentityRef] = useState("");
   const [identityConfigured, setIdentityConfigured] = useState<boolean | null>(null);
   const [identityLoadError, setIdentityLoadError] = useState<string | null>(null);
   const [realtimeError, setRealtimeError] = useState<string | null>(null);
+  const [chatLoadError, setChatLoadError] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState("");
-  const [messages, setMessages] = useState<Array<{
-    id: string;
-    text: string;
-    mine: boolean;
-    createdAt: number;
-  }>>([]);
+  const [conversations, setConversations] = useState<PersistedWebConversation[]>([]);
+  const [allMessages, setAllMessages] = useState<PersistedWebMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [historyTransferStatus, setHistoryTransferStatus] = useState<string | null>(null);
   const [historyTransferBusy, setHistoryTransferBusy] = useState(false);
   const [historyTransferId, setHistoryTransferId] = useState<string | null>(null);
+  const [transferDiagnostics, setTransferDiagnostics] = useState<string[]>([]);
+  const [diagnosticCopied, setDiagnosticCopied] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const recordDiagnostic = useCallback((message: string) => {
+    const entry = `${new Date().toISOString()} ${message}`;
+    setTransferDiagnostics((current) => [...current, entry].slice(-100));
+  }, []);
+
+  const refreshChats = useCallback(async () => {
+    if (!identityId) return;
+    const realtime = getWebRealtimeClient();
+    const deviceId = realtime.getDeviceId();
+    if (!deviceId) throw new Error("Realtime no identificó este navegador.");
+    const scopeKey = `${identityId}:${deviceId}`;
+    const [storedConversations, storedMessages] = await Promise.all([
+      persistedConversations(scopeKey),
+      persistedMessages(scopeKey),
+    ]);
+    const orderedMessages = storedMessages.sort(
+      (left, right) => left.clientCreatedAt - right.clientCreatedAt,
+    );
+    const lastActivity = new Map<string, number>();
+    for (const message of orderedMessages) {
+      lastActivity.set(message.conversationId, message.clientCreatedAt);
+    }
+    const orderedConversations = storedConversations.sort(
+      (left, right) =>
+        (lastActivity.get(right.conversationId) ?? right.lastActivityAt) -
+        (lastActivity.get(left.conversationId) ?? left.lastActivityAt),
+    );
+    setConversations(orderedConversations);
+    setAllMessages(orderedMessages);
+    setChatLoadError(null);
+    setConversationId((current) =>
+      orderedConversations.some((conversation) => conversation.conversationId === current)
+        ? current
+        : orderedConversations[0]?.conversationId ?? "",
+    );
+  }, [identityId]);
+
+  const messages = useMemo(
+    () => allMessages.filter((message) => message.conversationId === conversationId),
+    [allMessages, conversationId],
+  );
+  const selectedConversation = conversations.find(
+    (conversation) => conversation.conversationId === conversationId,
+  );
+  const lastMessages = useMemo(() => {
+    const latest = new Map<string, PersistedWebMessage>();
+    for (const message of allMessages) {
+      const current = latest.get(message.conversationId);
+      if (!current || current.clientCreatedAt <= message.clientCreatedAt) {
+        latest.set(message.conversationId, message);
+      }
+    }
+    return latest;
+  }, [allMessages]);
 
   useEffect(() => {
     const realtime = getWebRealtimeClient();
     let active = true;
     if (identityConfigured === true) {
-      void realtime.start().catch((error: unknown) => {
+      void realtime.start().then(() => {
+        if (active) setRealtimeError(null);
+      }).catch((error: unknown) => {
         if (!active) return;
         realtime.close();
-        setRealtimeError(
-          error instanceof Error ? error.message : "No se pudo conectar con Realtime.",
-        );
+        const message = error instanceof Error
+          ? error.message
+          : "No se pudo conectar con Realtime.";
+        setRealtimeError(message);
+        setChatLoadError(message);
       });
     } else {
       realtime.close();
@@ -148,6 +211,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     let active = true;
     const loadDevices = async () => {
       setIdentityLoadError(null);
+      setChatLoadError(null);
       try {
         const identityResponse = await fetch("/bak/api/identities/current", {
           credentials: "same-origin",
@@ -156,7 +220,6 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         const identity = await readApiJson<{
           configured?: boolean;
           identityId?: string;
-          identityRef?: string;
           message?: string;
         }>(identityResponse, "Consulta de identidad");
         if (!identityResponse.ok) {
@@ -169,15 +232,17 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         if (identity.configured !== true) {
           setIdentityConfigured(false);
           setIdentityId("");
-          setIdentityRef("");
           setAndroidDevices([]);
           setTargetDeviceId("");
+          setConversations([]);
+          setAllMessages([]);
+          setConversationId("");
           return;
         }
 
-        if (typeof identity.identityId !== "string" || typeof identity.identityRef !== "string") {
+        if (typeof identity.identityId !== "string") {
           throw new Error(
-            "Quarkus indicó una identidad configurada, pero faltan sus identificadores.",
+            "Quarkus indicó una identidad configurada, pero falta su identificador.",
           );
         }
 
@@ -192,7 +257,6 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         if (devicesResponse.status === 409) {
           setIdentityConfigured(false);
           setIdentityId("");
-          setIdentityRef("");
           setAndroidDevices([]);
           setTargetDeviceId("");
           return;
@@ -224,103 +288,116 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             name: device.name?.trim() || "Dispositivo Android",
           }));
         setIdentityId(identity.identityId);
-        setIdentityRef(identity.identityRef);
         setIdentityConfigured(true);
         setAndroidDevices(android);
         setTargetDeviceId((current) => current || android[0]?.deviceId || "");
+        recordDiagnostic("Sesión Web y dispositivos autorizados cargados.");
       } catch (error) {
         if (!active) return;
         console.error("[JChat web] No se pudo cargar la identidad y sus dispositivos.", error);
         setIdentityConfigured(null);
-        setIdentityLoadError(
+        const message =
           error instanceof Error
             ? error.message
-            : "No se pudo verificar la identidad del servidor.",
-        );
+            : "No se pudo verificar la identidad del servidor.";
+        setIdentityLoadError(message);
+        setChatLoadError(message);
+        recordDiagnostic(`Error al cargar identidad/dispositivos: ${message}`);
         setIdentityId("");
-        setIdentityRef("");
         setAndroidDevices([]);
         setTargetDeviceId("");
       }
     };
     void loadDevices();
-
-    const handleMessage = (event: Event) => {
-      const delivery = (event as CustomEvent<{
-        message_id: string;
-        operation_id?: string;
-        sender_identity_id?: string;
-        sender_device_id?: string;
-        encrypted_payload: string;
-        client_created_at?: number;
-      }>).detail;
-      if (!delivery) return;
-      try {
-        const encoded = delivery.encrypted_payload.replace(/-/g, "+").replace(/_/g, "/");
-        const binary = atob(encoded);
-        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-        const text = new TextDecoder().decode(bytes);
-        setMessages((current) => {
-          if (current.some((message) => message.id === delivery.message_id)) return current;
-          return [...current, {
-            id: delivery.message_id,
-            text,
-            mine: false,
-            createdAt: delivery.client_created_at ?? Date.now(),
-          }];
-        });
-        if (delivery.sender_identity_id && delivery.sender_device_id) {
-          getWebRealtimeClient().markRead(
-            delivery.message_id,
-            delivery.sender_identity_id,
-            delivery.sender_device_id,
-            delivery.operation_id || delivery.message_id,
-          );
-        }
-      } catch {
-        return;
-      }
-    };
-    window.addEventListener("jchat:realtime-message", handleMessage);
     return () => {
       active = false;
-      window.removeEventListener("jchat:realtime-message", handleMessage);
     };
-  }, []);
+  }, [recordDiagnostic]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ block: "end" });
   }, [messages]);
 
   useEffect(() => {
-    if (!identityRef || typeof window === "undefined") return;
-    void directConversationId(window.location.origin, identityRef, identityRef)
-      .then(setConversationId)
-      .catch(() => setConversationId(""));
-  }, [identityRef]);
-
-  useEffect(() => {
-    if (!identityId || !conversationId) return;
+    if (!identityId || identityConfigured !== true) return;
     let active = true;
     void (async () => {
-      const realtime = getWebRealtimeClient();
-      await realtime.start().catch(() => undefined);
-      const scopeKey = `${identityId}:${realtime.getDeviceId() ?? "unknown"}`;
-      const persisted = await persistedMessages(scopeKey, conversationId);
-      if (!active) return;
-      setMessages(persisted
-        .sort((left, right) => left.clientCreatedAt - right.clientCreatedAt)
-        .map((message) => ({
-          id: message.messageId,
-          text: message.text,
-          mine: message.isMine,
-          createdAt: message.clientCreatedAt,
-        })));
+      try {
+        await getWebRealtimeClient().start();
+        await refreshChats();
+        if (active) {
+          setChatLoadError(null);
+          recordDiagnostic("Conversaciones locales cargadas desde IndexedDB.");
+        }
+      } catch (error) {
+        if (!active) return;
+        const message = error instanceof Error
+          ? error.message
+          : "No se pudieron cargar las conversaciones guardadas.";
+        setChatLoadError(message);
+        recordDiagnostic(`Error al cargar conversaciones: ${message}`);
+      }
     })();
     return () => {
       active = false;
     };
-  }, [identityId, conversationId]);
+  }, [identityId, identityConfigured, refreshChats, recordDiagnostic]);
+
+  useEffect(() => {
+    const handleMessage = (event: Event) => {
+      const delivery = (event as CustomEvent<{
+        message_id: string;
+        operation_id?: string;
+        conversation_id?: string;
+        sender_identity_id?: string;
+        sender_device_id?: string;
+        encrypted_payload: string;
+        client_created_at?: number;
+      }>).detail;
+      if (!delivery?.conversation_id || !delivery.sender_identity_id) return;
+      try {
+        const encoded = delivery.encrypted_payload.replace(/-/g, "+").replace(/_/g, "/");
+        const binary = atob(encoded);
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const text = new TextDecoder().decode(bytes);
+        const operationId = delivery.operation_id || delivery.message_id;
+        setAllMessages((current) => {
+          if (current.some((message) => message.operationId === operationId)) return current;
+          return [...current, {
+            scopeKey: `${identityId}:${getWebRealtimeClient().getDeviceId() ?? "unknown"}`,
+            messageId: delivery.message_id,
+            operationId,
+            conversationId: delivery.conversation_id!,
+            senderIdentityId: delivery.sender_identity_id!,
+            senderDeviceId: delivery.sender_device_id,
+            messageType: "TEXT",
+            encryptedPayload: delivery.encrypted_payload,
+            text,
+            clientCreatedAt: delivery.client_created_at ?? Date.now(),
+            deliveryState: "DELIVERED",
+            isMine: false,
+          }];
+        });
+        if (delivery.sender_device_id) {
+          getWebRealtimeClient().markRead(
+            delivery.message_id,
+            delivery.sender_identity_id,
+            delivery.sender_device_id,
+            operationId,
+          );
+        }
+        void refreshChats().catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : "No se pudieron actualizar los chats.";
+          setChatLoadError(message);
+          recordDiagnostic(`Error al actualizar conversaciones: ${message}`);
+        });
+      } catch (error) {
+        console.error("[JChat web] No se pudo mostrar el mensaje recibido.", error);
+      }
+    };
+    window.addEventListener("jchat:realtime-message", handleMessage);
+    return () => window.removeEventListener("jchat:realtime-message", handleMessage);
+  }, [identityId, recordDiagnostic, refreshChats]);
 
   useEffect(() => {
     const handleTransferStarted = (event: Event) => {
@@ -333,6 +410,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         `Recibiendo historial (${detail?.totalBlocks ?? 0} bloques)...`,
       );
       setHistoryTransferBusy(true);
+      recordDiagnostic(
+        `Transferencia iniciada: ${detail?.transferId ?? "sin ID"}; ${detail?.totalBlocks ?? 0} bloques.`,
+      );
     };
     const handleTransferProgress = (event: Event) => {
       const detail = (event as CustomEvent<{
@@ -343,39 +423,38 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         setHistoryTransferStatus(
           `Recibiendo historial: ${detail.blockIndex + 1}/${detail.totalBlocks}`,
         );
+        recordDiagnostic(`Bloque persistido ${detail.blockIndex + 1}/${detail.totalBlocks}.`);
       }
     };
     const handleTransferComplete = async () => {
       setHistoryTransferStatus("Historial importado y guardado en este navegador.");
       setHistoryTransferBusy(false);
       setHistoryTransferId(null);
-      if (!identityId || !conversationId) return;
       try {
-        const realtime = getWebRealtimeClient();
-        const scopeKey = `${identityId}:${realtime.getDeviceId() ?? "unknown"}`;
-        const persisted = await persistedMessages(scopeKey, conversationId);
-        setMessages(persisted
-          .sort((left, right) => left.clientCreatedAt - right.clientCreatedAt)
-          .map((message) => ({
-            id: message.messageId,
-            text: message.text,
-            mine: message.isMine,
-            createdAt: message.clientCreatedAt,
-          })));
+        await refreshChats();
+        recordDiagnostic("Snapshot completado y conversaciones recargadas.");
       } catch (error) {
         console.error("[JChat web] No se pudo recargar el historial importado.", error);
+        const message = error instanceof Error
+          ? error.message
+          : "No se pudo actualizar la vista.";
+        setChatLoadError(message);
         setHistoryTransferStatus("El historial se guardó, pero no se pudo actualizar la vista.");
+        recordDiagnostic(`Snapshot guardado; fallo al recargar la vista: ${message}`);
       }
     };
     const handleTransferError = (event: Event) => {
       const detail = (event as CustomEvent<{ message?: string }>).detail;
-      setHistoryTransferStatus(detail?.message ?? "Falló la transferencia del historial.");
+      const message = detail?.message ?? "Falló la transferencia del historial.";
+      setHistoryTransferStatus(message);
       setHistoryTransferBusy(false);
+      recordDiagnostic(`Error de transferencia: ${message}`);
     };
     const handleTransferCancelled = () => {
       setHistoryTransferStatus("La transferencia de historial fue cancelada.");
       setHistoryTransferBusy(false);
       setHistoryTransferId(null);
+      recordDiagnostic("Transferencia cancelada.");
     };
     window.addEventListener("jchat:history-transfer-started", handleTransferStarted);
     window.addEventListener("jchat:history-transfer-progress", handleTransferProgress);
@@ -389,20 +468,24 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       window.removeEventListener("jchat:history-transfer-error", handleTransferError);
       window.removeEventListener("jchat:history-transfer-cancelled", handleTransferCancelled);
     };
-  }, [identityId, conversationId]);
+  }, [recordDiagnostic, refreshChats]);
 
   const requestHistoryTransfer = async () => {
     if (!targetDeviceId) return;
     setHistoryTransferBusy(true);
     setHistoryTransferStatus("Solicitando el historial al dispositivo Android...");
+    recordDiagnostic(`Solicitud enviada al dispositivo Android ${targetDeviceId}.`);
     try {
       const transferId = await getWebRealtimeClient().requestHistoryTransfer(targetDeviceId);
       setHistoryTransferId(transferId);
+      recordDiagnostic(`Solicitud aceptada por Realtime; transferencia ${transferId}.`);
     } catch (error) {
       setHistoryTransferBusy(false);
-      setHistoryTransferStatus(
-        error instanceof Error ? error.message : "No se pudo solicitar el historial.",
-      );
+      const message = error instanceof Error
+        ? error.message
+        : "No se pudo solicitar el historial.";
+      setHistoryTransferStatus(message);
+      recordDiagnostic(`No se pudo solicitar el historial: ${message}`);
     }
   };
 
@@ -410,36 +493,64 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     if (!historyTransferId) return;
     try {
       await getWebRealtimeClient().cancelHistoryTransfer(historyTransferId);
+      recordDiagnostic(`Solicitud de cancelación enviada para ${historyTransferId}.`);
     } catch (error) {
-      setHistoryTransferStatus(
-        error instanceof Error ? error.message : "No se pudo cancelar la transferencia.",
-      );
+      const message = error instanceof Error
+        ? error.message
+        : "No se pudo cancelar la transferencia.";
+      setHistoryTransferStatus(message);
+      recordDiagnostic(`No se pudo cancelar la transferencia: ${message}`);
     }
   };
 
   const sendDraft = async () => {
-    if (!identityId || !targetDeviceId || !draft.trim() || !conversationId) return;
+    if (!identityId || !selectedConversation?.peerIdentityId
+      || !selectedConversation.peerDeviceId || !draft.trim() || !conversationId) return;
     const realtime = getWebRealtimeClient();
     const text = draft.trim();
     setSendError(null);
     try {
       const operation = await realtime.queueText(
-        identityId,
-        targetDeviceId,
+        selectedConversation.peerIdentityId,
+        selectedConversation.peerDeviceId,
         conversationId,
         text,
       );
       if (!operation) return;
-      setMessages((current) => [...current, {
-        id: operation.messageId,
+      setAllMessages((current) => [...current, {
+        scopeKey: `${identityId}:${realtime.getDeviceId() ?? "unknown"}`,
+        messageId: operation.messageId,
+        operationId: operation.operationId,
+        conversationId,
+        senderIdentityId: identityId,
+        recipientIdentityId: selectedConversation.peerIdentityId,
+        recipientDeviceId: selectedConversation.peerDeviceId,
+        messageType: "TEXT",
+        encryptedPayload: operation.encryptedPayload,
         text,
-        mine: true,
-        createdAt: operation.clientCreatedAt,
+        clientCreatedAt: operation.clientCreatedAt,
+        senderSequence: operation.senderSequence,
+        deliveryState: "PENDING",
+        isMine: true,
       }]);
       setDraft("");
     } catch (error) {
       console.error("[JChat web] No se pudo guardar el mensaje pendiente.", error);
       setSendError("No se pudo guardar el mensaje localmente. Inténtalo de nuevo.");
+    }
+  };
+
+  const copyTransferDiagnostics = async () => {
+    const text = transferDiagnostics.length > 0
+      ? transferDiagnostics.join("\n")
+      : "No hay eventos de transferencia en esta sesión.";
+    try {
+      await navigator.clipboard.writeText(text);
+      setDiagnosticCopied(true);
+      window.setTimeout(() => setDiagnosticCopied(false), 1_500);
+    } catch (error) {
+      console.error("[JChat web] No se pudo copiar el diagnóstico.", error);
+      setSendError("No se pudo copiar el diagnóstico desde este navegador.");
     }
   };
 
@@ -561,77 +672,45 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             </div>
           </header>
 
-          {identityConfigured === false && (
-            <div
-              className="mx-3 mb-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"
-              role="status"
-            >
-              <p className="font-semibold">Identidad no vinculada</p>
-              <p className="mt-1">
-                Esta cuenta todavía no tiene una identidad vinculada. Vincúlala desde JChat
-                Android y vuelve a cargar esta página.
-              </p>
-            </div>
-          )}
-          {identityLoadError && (
+          {(chatLoadError || identityLoadError || realtimeError) && (
             <div
               className="mx-3 mb-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
               role="alert"
             >
-              No se pudo verificar la identidad: {identityLoadError}
-            </div>
-          )}
-          {realtimeError && (
-            <div
-              className="mx-3 mb-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
-              role="alert"
-            >
-              No se pudo registrar o conectar este navegador a Realtime: {realtimeError}
+              No se pudieron cargar los chats: {chatLoadError ?? identityLoadError ?? realtimeError}
             </div>
           )}
 
-          <div className="px-3 pb-3">
-            <label className="flex h-[38px] items-center gap-3 rounded-lg bg-slate-100 px-3.5 text-slate-500 dark:bg-[#202c33] dark:text-[#8696a0]">
-              <Icon name="search" className="size-4 shrink-0" />
-              <input
-                aria-label="Buscar conversación"
-                className="w-full bg-transparent text-[13px] text-slate-800 outline-none placeholder:text-slate-500 disabled:cursor-not-allowed dark:text-[#e9edef] dark:placeholder:text-[#8696a0]"
-                disabled
-                placeholder="Buscar un chat o iniciar uno nuevo"
-                type="search"
-              />
-            </label>
-          </div>
-
-          <div className="flex items-center gap-2 overflow-x-auto px-3 pb-3">
-            <span className="shrink-0 rounded-full bg-emerald-100 px-3.5 py-1.5 text-xs font-medium text-emerald-800 dark:bg-[#005c4b] dark:text-[#d9fdd3]">
-              Todos
-            </span>
-            <span className="shrink-0 rounded-full border border-slate-200 px-3.5 py-1.5 text-xs text-slate-500 dark:border-[#374248] dark:text-[#aebac1]">
-              No leídos
-            </span>
-            <span className="shrink-0 rounded-full border border-slate-200 px-3.5 py-1.5 text-xs text-slate-500 dark:border-[#374248] dark:text-[#aebac1]">
-              Favoritos
-            </span>
-          </div>
-
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center border-t border-slate-200 px-7 text-center dark:border-[#26343b]">
-            <div className="mb-4 flex size-14 items-center justify-center rounded-full bg-emerald-50 text-emerald-700 dark:bg-[#202c33] dark:text-[#00a884]">
-              <Icon name="message" className="size-6" />
-            </div>
-            <h1 className="text-sm font-medium text-slate-900 dark:text-[#e9edef]">
-              Tus chats aparecerán aquí
-            </h1>
-            <p className="mt-2 max-w-[250px] text-xs leading-5 text-slate-500 dark:text-[#8696a0]">
-              Todavía no tienes conversaciones. Busca un contacto para empezar.
-            </p>
-            <Link
-              className="mt-4 inline-flex h-9 items-center gap-2 rounded-full bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-700 dark:bg-[#00a884] dark:text-[#062e25] dark:hover:bg-[#06cf9c]"
-              href="/dashboard/contacts"
-            >
-              <Icon name="users" className="size-4" />
-              Ver contactos
-            </Link>
+          <div className="min-h-0 flex-1 overflow-y-auto border-t border-slate-200 dark:border-[#26343b]">
+            {conversations.map((conversation) => {
+              const latest = lastMessages.get(conversation.conversationId);
+              const title = conversation.title.trim() || conversation.peerIdentityId || "Chat";
+              return (
+                <button
+                  aria-current={conversationId === conversation.conversationId ? "true" : undefined}
+                  className={`flex w-full items-center gap-3 border-b border-slate-100 px-4 py-3 text-left transition dark:border-[#26343b] ${
+                    conversationId === conversation.conversationId
+                      ? "bg-slate-100 dark:bg-[#2a3942]"
+                      : "hover:bg-slate-50 dark:hover:bg-[#202c33]"
+                  }`}
+                  key={conversation.conversationId}
+                  onClick={() => setConversationId(conversation.conversationId)}
+                  type="button"
+                >
+                  <span className="flex size-11 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#005c4b] dark:text-[#d9fdd3]">
+                    {getInitials(title)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium text-slate-900 dark:text-[#e9edef]">
+                      {title}
+                    </span>
+                    <span className="mt-1 block truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                      {latest?.text ?? ""}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <div className="hidden items-center justify-center gap-2 border-t border-slate-200 px-3 py-3 text-[11px] text-slate-500 dark:border-[#26343b] dark:text-[#8696a0] lg:flex">
@@ -672,11 +751,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 dark:border-[#26343b] dark:bg-[#202c33]">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
-                Dispositivo vinculado
+                {selectedConversation?.title || "Chats"}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8696a0]">
-                {androidDevices.find((device) => device.deviceId === targetDeviceId)?.name
-                  ?? "Esperando Android"}
+                {selectedConversation?.kind === "GROUP"
+                  ? "Grupo"
+                  : selectedConversation?.peerIdentityId ?? ""}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -694,6 +774,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   ))}
                 </select>
               )}
+              <button
+                aria-label="Copiar diagnóstico del proceso de transferencia"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium dark:border-[#374248]"
+                onClick={() => void copyTransferDiagnostics()}
+                title="Copiar proceso de transferencia"
+                type="button"
+              >
+                <Icon name="copy" className="size-4" />
+                <span>{diagnosticCopied ? "Copiado" : "Copiar proceso"}</span>
+              </button>
               <button
                 className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium disabled:opacity-50 dark:border-[#374248]"
                 disabled={!identityId || !targetDeviceId || historyTransferBusy}
@@ -715,24 +805,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           </header>
           <div className="relative z-10 flex min-h-0 flex-1 flex-col">
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-              {messages.length === 0 ? (
-                <div className="flex h-full items-center justify-center">
-                  <p className="max-w-xs text-center text-sm text-slate-500 dark:text-[#8696a0]">
-                    {androidDevices.length === 0
-                      ? "No hay ningún dispositivo Android activo."
-                      : "Todavía no hay mensajes. Escribe abajo para enviar el primero desde Web; lo recibirás en Android."}
-                  </p>
-                </div>
-              ) : (
+              {selectedConversation && (
                 <div className="mx-auto flex max-w-3xl flex-col gap-2">
                   {messages.map((message) => (
                     <div
-                      key={message.id}
-                      className={`flex ${message.mine ? "justify-end" : "justify-start"}`}
+                      key={message.operationId}
+                      className={`flex ${message.isMine ? "justify-end" : "justify-start"}`}
                     >
                       <div
                         className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm ${
-                          message.mine
+                          message.isMine
                             ? "bg-[#00a884] text-[#062e25]"
                             : "bg-white text-slate-900 shadow-sm dark:bg-[#202c33] dark:text-[#e9edef]"
                         }`}
@@ -745,7 +827,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 </div>
               )}
             </div>
-            <form
+            {selectedConversation && (
+              <form
               className="flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33]"
               onSubmit={(event) => {
                 event.preventDefault();
@@ -754,11 +837,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             >
               <textarea
                 aria-label="Mensaje"
-                className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
                 placeholder="Escribe un mensaje"
                 rows={1}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
+                disabled={!selectedConversation.peerIdentityId || !selectedConversation.peerDeviceId}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey) {
                     event.preventDefault();
@@ -769,12 +853,14 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               <button
                 aria-label="Enviar mensaje"
                 className="flex size-11 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={!identityId || !targetDeviceId || !draft.trim()}
+                disabled={!identityId || !selectedConversation.peerIdentityId
+                  || !selectedConversation.peerDeviceId || !draft.trim()}
                 type="submit"
               >
                 <Icon name="send" className="size-5" />
               </button>
-            </form>
+              </form>
+            )}
             {sendError && (
               <p className="px-4 pb-2 text-sm text-red-600 dark:text-red-400" role="alert">
                 {sendError}

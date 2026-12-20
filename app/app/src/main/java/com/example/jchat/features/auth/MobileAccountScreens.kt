@@ -321,6 +321,7 @@ private data class ApprovalPrompt(val qr: ScannedQr, val details: QrDeviceDetail
 fun LinkedDevicesScreen(
     serverUrl: String,
     token: String,
+    historyTransferDiagnostics: List<String> = emptyList(),
     onBack: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -335,7 +336,15 @@ fun LinkedDevicesScreen(
     var closingDevice by remember { mutableStateOf<LinkedDevice?>(null) }
     var closingDiagnostic by remember { mutableStateOf<String?>(null) }
     var closingStatus by remember { mutableStateOf<String?>(null) }
+    var historyDiagnosticCopied by remember { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
+
+    LaunchedEffect(historyDiagnosticCopied) {
+        if (historyDiagnosticCopied) {
+            delay(1_500)
+            historyDiagnosticCopied = false
+        }
+    }
 
     LaunchedEffect(token, refresh) {
         loading = true
@@ -474,6 +483,27 @@ fun LinkedDevicesScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            OutlinedButton(
+                onClick = {
+                    clipboardManager.setText(
+                        AnnotatedString(
+                            historyTransferDiagnostics.joinToString("\n")
+                                .ifBlank { "No hay eventos de transferencia de historial." }
+                        )
+                    )
+                    historyDiagnosticCopied = true
+                    feedback = "Proceso de transferencia copiado."
+                },
+                enabled = historyTransferDiagnostics.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                MaterialSymbol("content_copy", size = 18.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (historyDiagnosticCopied) "Proceso copiado"
+                    else "Copiar proceso de transferencia"
+                )
+            }
             if (loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
             } else if (devices.isEmpty()) {

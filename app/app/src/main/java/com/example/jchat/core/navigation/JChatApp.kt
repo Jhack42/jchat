@@ -671,6 +671,7 @@ private fun AuthenticatedJChatApp(
     val messageDeletionDiagnostics by appViewModel.messageDeletionDiagnostics.collectAsState()
     val fileTransferDiagnostics by appViewModel.fileTransferDiagnostics.collectAsState()
     val historyTransferStatus by appViewModel.historyTransferStatus.collectAsState()
+    val historyTransferDiagnostics by appViewModel.historyTransferDiagnostics.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
@@ -846,6 +847,7 @@ private fun AuthenticatedJChatApp(
                 LinkedDevicesScreen(
                     serverUrl = serverUrl,
                     token = token,
+                    historyTransferDiagnostics = historyTransferDiagnostics,
                     onBack = { navController.popBackStack() }
                 )
             }

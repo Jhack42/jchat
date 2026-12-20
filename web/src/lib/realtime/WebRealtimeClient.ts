@@ -160,8 +160,10 @@ export class WebRealtimeClient {
     recipientDeviceId: string,
     transferId = crypto.randomUUID(),
   ): Promise<string> {
-    if (!this.identityId || !this.deviceId || this.socket?.readyState !== WebSocket.OPEN) {
-      throw new Error("Conecta JChat Web antes de solicitar el historial.");
+    await this.start();
+    await this.waitForSocketOpen();
+    if (!this.identityId || !this.deviceId) {
+      throw new Error("No se pudo identificar este navegador en Realtime.");
     }
     const keyPair = await getEd25519KeyPair();
     const signature = await signDeviceOperation(
@@ -174,7 +176,12 @@ export class WebRealtimeClient {
         recipientDeviceId,
       ),
     );
-    this.socket.send(JSON.stringify({
+    await this.waitForSocketOpen();
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("La conexión Realtime se interrumpió antes de enviar la solicitud.");
+    }
+    socket.send(JSON.stringify({
       type: "history_transfer_request",
       transfer_id: transferId,
       recipient_identity_id: this.identityId,
@@ -328,9 +335,11 @@ export class WebRealtimeClient {
   }
 
   start(): Promise<void> {
-    if (this.socket?.readyState === WebSocket.OPEN
-      || this.socket?.readyState === WebSocket.CONNECTING) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
       return Promise.resolve();
+    }
+    if (this.socket?.readyState === WebSocket.CONNECTING) {
+      return this.waitForSocketOpen();
     }
     this.stopped = false;
     if (this.startPromise) return this.startPromise;
@@ -342,6 +351,39 @@ export class WebRealtimeClient {
       });
     this.startPromise = starting;
     return starting;
+  }
+
+  private waitForSocketOpen(timeoutMs = 15_000): Promise<void> {
+    const socket = this.socket;
+    if (socket?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (!socket || socket.readyState === WebSocket.CLOSED
+      || socket.readyState === WebSocket.CLOSING) {
+      return Promise.reject(new Error("La conexión Realtime no está disponible."));
+    }
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolve, reject) => {
+      const checkSocket = () => {
+        if (this.socket !== socket) {
+          reject(new Error("La conexión Realtime se interrumpió."));
+          return;
+        }
+        if (socket.readyState === WebSocket.OPEN) {
+          resolve();
+          return;
+        }
+        if (socket.readyState === WebSocket.CLOSED
+          || socket.readyState === WebSocket.CLOSING) {
+          reject(new Error("La conexión Realtime se cerró antes de completar la solicitud."));
+          return;
+        }
+        if (Date.now() >= deadline) {
+          reject(new Error("Realtime tardó demasiado en conectarse. Inténtalo de nuevo."));
+          return;
+        }
+        setTimeout(checkSocket, 50);
+      };
+      checkSocket();
+    });
   }
 
   close(): void {

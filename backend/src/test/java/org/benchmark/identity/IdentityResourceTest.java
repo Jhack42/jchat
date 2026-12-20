@@ -16,6 +16,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IdentityResourceTest {
@@ -186,6 +187,79 @@ class IdentityResourceTest {
         assertTrue(persisted.stream().anyMatch(IdentityOperationChallenge.class::isInstance));
     }
 
+    @Test
+    void webDeviceRegistrationCreatesAProofChallengeForAnActiveKey() throws Exception {
+        UserAccount user = new UserAccount();
+        user.id = 1L;
+        AuthSession session = new AuthSession();
+        session.id = "new-web-session";
+        session.userId = user.id;
+        session.deviceType = "WEB";
+        UUID identityId = UUID.randomUUID();
+        Identity identity = new Identity();
+        identity.id = identityId;
+        identity.status = "ACTIVE";
+        UserIdentityLink link = new UserIdentityLink();
+        link.userId = user.id;
+        link.identityId = identityId;
+        byte[] signingPublicKey = new byte[32];
+        signingPublicKey[0] = 9;
+        IdentityDevice device = new IdentityDevice();
+        device.id = UUID.randomUUID();
+        device.identityId = identityId;
+        device.signingPublicKey = signingPublicKey;
+        device.name = "Navegador web";
+        device.type = "WEB";
+        device.status = "ACTIVE";
+        List<Object> persisted = new ArrayList<>();
+
+        IdentityResource resource = new IdentityResource() {
+            @Override
+            UUID localServerId() {
+                return UUID.randomUUID();
+            }
+        };
+        resource.auth = new AuthService() {
+            @Override
+            public AuthenticationResult authenticateSession(String token) {
+                return new AuthenticationResult(user, session, null);
+            }
+        };
+        resource.authControllerSupport = new AuthControllerSupport() {
+            @Override
+            public String tokenFrom(HttpHeaders headers) {
+                return "new-web-session";
+            }
+        };
+        resource.entityManager = (EntityManager) Proxy.newProxyInstance(
+                EntityManager.class.getClassLoader(),
+                new Class<?>[]{EntityManager.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "find" -> args[0] == UserIdentityLink.class ? link
+                            : args[0] == Identity.class ? identity : null;
+                    case "createQuery" -> activeDeviceQuery(device);
+                    case "persist" -> {
+                        persisted.add(args[0]);
+                        yield null;
+                    }
+                    case "toString" -> "test-entity-manager";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+
+        java.util.Map<String, Object> response = resource.requestWebDevice(
+                null,
+                new IdentityResource.WebDeviceRegistrationRequest(
+                        IdentityCrypto.encode(signingPublicKey),
+                        "Navegador web"));
+
+        assertEquals(false, response.get("registered"));
+        assertEquals(device.id, response.get("deviceId"));
+        assertTrue(response.get("challengeId") instanceof UUID);
+        assertTrue(persisted.stream().anyMatch(IdentityOperationChallenge.class::isInstance));
+        assertNull(session.identityId);
+        assertNull(session.deviceId);
+    }
+
     private static EntityManager entityManager(
             UserAccount user,
             List<Object> persisted,
@@ -225,6 +299,21 @@ class IdentityResourceTest {
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         return (TypedQuery<Object>) self[0];
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TypedQuery<IdentityDevice> activeDeviceQuery(IdentityDevice device) {
+        Object[] self = new Object[1];
+        self[0] = Proxy.newProxyInstance(
+                TypedQuery.class.getClassLoader(),
+                new Class<?>[]{TypedQuery.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "setParameter", "setLockMode" -> self[0];
+                    case "getResultList" -> List.of(device);
+                    case "toString" -> "active-device-query";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        return (TypedQuery<IdentityDevice>) self[0];
     }
 
 }

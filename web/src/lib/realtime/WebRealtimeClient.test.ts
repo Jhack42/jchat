@@ -35,6 +35,8 @@ type TestableClient = {
   getRealtimeToken: () => Promise<{ accessToken: string; expiresAt: number }>;
   renewalInProgress: boolean;
   renewalPromise: Promise<{ accessToken: string; expiresAt: number }> | null;
+  start: () => Promise<void>;
+  socket: MockWebSocket | null;
   close: () => void;
   scheduleReconnect: () => void;
 };
@@ -105,6 +107,22 @@ describe("WebRealtimeClient lifecycle", () => {
     request.onerror = () => console.error("No se pudo limpiar IndexedDB de pruebas.");
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("espera a que el WebSocket esté abierto antes de considerar conectado Realtime", async () => {
+    const client = new WebRealtimeClient() as unknown as TestableClient;
+    const socket = new MockWebSocket("ws://localhost/ws", []);
+    Object.assign(client, { socket });
+    const starting = client.start();
+    let resolved = false;
+    void starting.then(() => {
+      resolved = true;
+    });
+
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    socket.readyState = MockWebSocket.OPEN;
+    await expect(starting).resolves.toBeUndefined();
   });
 
   it("reutiliza una renovación JWT simultánea", async () => {

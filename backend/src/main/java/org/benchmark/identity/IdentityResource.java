@@ -496,6 +496,7 @@ public class IdentityResource {
         if (session.deviceId != null) {
             IdentityDevice existing = entityManager.find(IdentityDevice.class, session.deviceId);
             require(existing != null && existing.identityId.equals(identity.id)
+                            && identity.id.equals(session.identityId)
                             && "ACTIVE".equals(existing.status) && "WEB".equals(existing.type),
                     403, "La sesión está vinculada a un dispositivo diferente");
             require(request != null && request.signingPublicKey() != null,
@@ -515,18 +516,51 @@ public class IdentityResource {
                     "serverId", localServerId());
         }
 
+        require(session.identityId == null || identity.id.equals(session.identityId),
+                403, "La sesión está vinculada a una identidad diferente");
         require(request != null && request.signingPublicKey() != null,
                 400, "Clave pública de dispositivo requerida");
         byte[] signingKey = decodeKey(request.signingPublicKey());
-        require(deviceKeyIsUnused(identity.id, signingKey),
-                409, "La clave de dispositivo ya está registrada");
+        List<IdentityDevice> matchingDevices = entityManager.createQuery(
+                        "SELECT d FROM IdentityDevice d WHERE d.identityId = :identityId "
+                                + "AND d.signingPublicKey = :key",
+                        IdentityDevice.class)
+                .setParameter("identityId", identity.id)
+                .setParameter("key", signingKey)
+                .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+                .getResultList();
+        if (!matchingDevices.isEmpty()) {
+            IdentityDevice existing = matchingDevices.get(0);
+            require("WEB".equals(existing.type), 409,
+                    "Esta clave ya pertenece a otro tipo de dispositivo.");
+            if ("ACTIVE".equals(existing.status)) {
+                return createWebDeviceChallenge(user, identity, session, existing);
+            }
+            require("PENDING".equals(existing.status), 409,
+                    "El dispositivo Web está revocado y no se puede reutilizar.");
+            IdentityOperationChallenge pendingChallenge = entityManager.createQuery(
+                            "SELECT c FROM IdentityOperationChallenge c "
+                                    + "WHERE c.deviceId = :deviceId AND c.identityId = :identityId "
+                                    + "AND c.sessionId = :sessionId AND c.operation = :operation "
+                                    + "AND c.consumedAt IS NULL ORDER BY c.createdAt DESC",
+                            IdentityOperationChallenge.class)
+                    .setParameter("deviceId", existing.id)
+                    .setParameter("identityId", identity.id)
+                    .setParameter("sessionId", session.id)
+                    .setParameter("operation", "REGISTER_WEB_DEVICE")
+                    .setMaxResults(1)
+                    .getResultStream()
+                    .findFirst()
+                    .orElse(null);
+            if (pendingChallenge != null && pendingChallenge.expiresAt.isAfter(Instant.now())) {
+                return webDeviceChallengeResponse(
+                        user, identity, session, existing, pendingChallenge);
+            }
+            return createWebDeviceChallenge(user, identity, session, existing);
+        }
 
         UUID deviceId = UUID.randomUUID();
-        UUID serverId = localServerId();
-        byte[] nonce = new byte[32];
-        new SecureRandom().nextBytes(nonce);
         Instant now = Instant.now();
-        Instant expiresAt = now.plusSeconds(CHALLENGE_TTL_SECONDS);
 
         IdentityDevice device = new IdentityDevice();
         device.id = deviceId;
@@ -540,13 +574,27 @@ public class IdentityResource {
         // The challenge has a foreign key to the newly reserved device.
         entityManager.flush();
 
+        return createWebDeviceChallenge(user, identity, session, device);
+    }
+
+    private Map<String, Object> createWebDeviceChallenge(
+            UserAccount user,
+            Identity identity,
+            AuthSession session,
+            IdentityDevice device
+    ) throws Exception {
+        UUID serverId = localServerId();
+        byte[] nonce = new byte[32];
+        new SecureRandom().nextBytes(nonce);
+        Instant now = Instant.now();
+        Instant expiresAt = now.plusSeconds(CHALLENGE_TTL_SECONDS);
         IdentityOperationChallenge challenge = new IdentityOperationChallenge();
         challenge.id = UUID.randomUUID();
         challenge.userId = user.id;
         challenge.identityId = identity.id;
         challenge.sessionId = session.id;
         challenge.operation = "REGISTER_WEB_DEVICE";
-        challenge.deviceId = deviceId;
+        challenge.deviceId = device.id;
         challenge.serverId = serverId;
         challenge.nonceHash = IdentityCrypto.sha256(nonce);
         challenge.nonce = nonce;
@@ -554,16 +602,26 @@ public class IdentityResource {
         challenge.expiresAt = expiresAt;
         entityManager.persist(challenge);
 
+        return webDeviceChallengeResponse(user, identity, session, device, challenge);
+    }
+
+    private Map<String, Object> webDeviceChallengeResponse(
+            UserAccount user,
+            Identity identity,
+            AuthSession session,
+            IdentityDevice device,
+            IdentityOperationChallenge challenge
+    ) {
         return Map.of(
                 "registered", false,
-                "deviceId", deviceId,
+                "deviceId", device.id,
                 "challengeId", challenge.id,
-                "nonce", IdentityCrypto.encode(nonce),
-                "expiresAt", expiresAt.getEpochSecond(),
+                "nonce", IdentityCrypto.encode(challenge.nonce),
+                "expiresAt", challenge.expiresAt.getEpochSecond(),
                 "userId", user.id,
                 "identityId", identity.id,
                 "sessionId", session.id,
-                "serverId", serverId);
+                "serverId", challenge.serverId);
     }
 
     @POST
@@ -602,9 +660,9 @@ public class IdentityResource {
                 LockModeType.PESSIMISTIC_WRITE);
         require(device != null
                         && device.identityId.equals(identity.id)
-                        && "PENDING".equals(device.status)
+                        && ("PENDING".equals(device.status) || "ACTIVE".equals(device.status))
                         && "WEB".equals(device.type),
-                409, "El dispositivo ya no está pendiente");
+                409, "El dispositivo ya no está disponible para vincularse.");
         require(MessageDigest.isEqual(challenge.nonceHash,
                         IdentityCrypto.sha256(challenge.nonce)),
                 400, "Desafío inválido");
@@ -625,9 +683,11 @@ public class IdentityResource {
                         proof),
                 401, "Prueba de posesión del dispositivo Web inválida");
 
-        device.status = "ACTIVE";
-        device.authorizedAt = Instant.now();
-        entityManager.merge(device);
+        if ("PENDING".equals(device.status)) {
+            device.status = "ACTIVE";
+            device.authorizedAt = Instant.now();
+            entityManager.merge(device);
+        }
         challenge.consumedAt = Instant.now();
         entityManager.merge(challenge);
         String accessToken = auth.bindCurrentSessionToDevice(
