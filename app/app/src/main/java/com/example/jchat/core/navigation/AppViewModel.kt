@@ -3946,6 +3946,10 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             if (latest?.status != "CONFIRMED") {
                                 _messageDeletionError.value = event.message
                             }
+                        } else if (event.code.startsWith("history_transfer_")) {
+                            recordHistoryTransferStatus(
+                                "Realtime respondió ${event.code}: ${event.message}"
+                            )
                         } else {
                             val pendingTransfer = _fileTransfers.value.firstOrNull {
                                 it.direction == "SEND" &&

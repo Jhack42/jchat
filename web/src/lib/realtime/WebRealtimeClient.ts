@@ -615,6 +615,8 @@ export class WebRealtimeClient {
             } catch (error: unknown) {
               this.dispatchHistoryTransferEvent("jchat:history-transfer-error", {
                 message: error instanceof Error ? error.message : "Bloque de historial inválido.",
+                transferId: parsed.transfer_id,
+                blockIndex: parsed.block_index,
               });
               throw error;
             }
@@ -895,6 +897,12 @@ export class WebRealtimeClient {
     const senderIdentityId = event.sender_identity_id;
     const senderDeviceId = event.sender_device_id;
     const signature = event.signature;
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+      transferId,
+      blockIndex,
+      totalBlocks,
+      stage: "block_received",
+    });
     if (
       typeof transferId !== "string"
       || typeof snapshotId !== "string"
@@ -930,6 +938,12 @@ export class WebRealtimeClient {
     ) {
       throw new Error("El bloque no pertenece a una transferencia activa.");
     }
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+      transferId,
+      blockIndex,
+      totalBlocks,
+      stage: "block_validated",
+    });
     const processingId = `${scopeKey}:${transferId}:${blockIndex}`;
     if (this.processingHistoryBlockIds.has(processingId)) return;
     this.processingHistoryBlockIds.add(processingId);
@@ -945,11 +959,23 @@ export class WebRealtimeClient {
       }), signature)) {
         throw new Error("La firma del bloque de historial no es válida.");
       }
+      this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+        transferId,
+        blockIndex,
+        totalBlocks,
+        stage: "block_signature_verified",
+      });
       const decodedPayload = decodeBase64Url(payload);
       if (decodedPayload.length === 0 || decodedPayload.length > 256 * 1024
         || await sha256Hex(decodedPayload) !== blockHash) {
         throw new Error("La integridad del bloque de historial no coincide.");
       }
+      this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+        transferId,
+        blockIndex,
+        totalBlocks,
+        stage: "block_integrity_verified",
+      });
       await persistHistoryBlock({
         scopeKey,
         transferId,
@@ -988,6 +1014,7 @@ export class WebRealtimeClient {
       });
       this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
         transferId,
+        stage: "ack_sent",
         blockIndex,
         totalBlocks,
       });

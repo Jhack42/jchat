@@ -427,6 +427,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         totalBlocks?: number;
         stage?: string;
         snapshotId?: string;
+        transferId?: string;
       }>).detail;
       if (detail?.stage === "offer_received") {
         setHistoryTransferStatus(
@@ -434,6 +435,30 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         );
         recordDiagnostic(
           `Oferta firmada recibida; snapshot ${detail.snapshotId ?? "sin ID"} con ${detail.totalBlocks ?? 0} bloque(s).`,
+        );
+        return;
+      }
+      if (detail?.stage === "block_received"
+        && detail.blockIndex !== undefined
+        && detail.totalBlocks !== undefined) {
+        setHistoryTransferStatus(
+          `Bloque ${detail.blockIndex + 1}/${detail.totalBlocks} recibido; validando.`,
+        );
+        recordDiagnostic(
+          `Bloque ${detail.blockIndex + 1}/${detail.totalBlocks} recibido desde Realtime; validando transferencia ${detail.transferId ?? "sin ID"}.`,
+        );
+        return;
+      }
+      if (detail?.stage === "block_validated"
+        || detail?.stage === "block_signature_verified"
+        || detail?.stage === "block_integrity_verified") {
+        const stageMessage = detail.stage === "block_validated"
+          ? "pertenencia a transferencia validada"
+          : detail.stage === "block_signature_verified"
+            ? "firma Ed25519 verificada"
+            : "hash SHA-256 verificado";
+        recordDiagnostic(
+          `Bloque ${detail.blockIndex !== undefined ? detail.blockIndex + 1 : "?"}: ${stageMessage}.`,
         );
         return;
       }
@@ -445,6 +470,17 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         );
         recordDiagnostic(
           `Bloque ${detail.blockIndex + 1}/${detail.totalBlocks} persistido en IndexedDB; enviando ACK firmado.`,
+        );
+        return;
+      }
+      if (detail?.stage === "ack_sent"
+        && detail.blockIndex !== undefined
+        && detail.totalBlocks !== undefined) {
+        setHistoryTransferStatus(
+          `ACK enviado para bloque ${detail.blockIndex + 1}/${detail.totalBlocks}; esperando confirmación de Android.`,
+        );
+        recordDiagnostic(
+          `ACK firmado del bloque ${detail.blockIndex + 1}/${detail.totalBlocks} enviado a Realtime.`,
         );
         return;
       }
@@ -473,11 +509,17 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       }
     };
     const handleTransferError = (event: Event) => {
-      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      const detail = (event as CustomEvent<{
+        message?: string;
+        transferId?: string;
+        blockIndex?: number;
+      }>).detail;
       const message = detail?.message ?? "Falló la transferencia del historial.";
       setHistoryTransferStatus(message);
       setHistoryTransferBusy(false);
-      recordDiagnostic(`Error de transferencia: ${message}`);
+      recordDiagnostic(
+        `Error de transferencia${detail?.transferId ? ` ${detail.transferId}` : ""}${detail?.blockIndex !== undefined ? `, bloque ${detail.blockIndex + 1}` : ""}: ${message}`,
+      );
     };
     const handleTransferCancelled = () => {
       setHistoryTransferStatus("La transferencia de historial fue cancelada.");
