@@ -7,6 +7,7 @@ import { useTransitionRouter } from "next-view-transitions";
 import type { AuthenticatedUser } from "@/types/auth";
 import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
+import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
 import { directConversationId } from "@/lib/conversation/ConversationIdentity";
 
@@ -146,12 +147,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           credentials: "same-origin",
           cache: "no-store",
         });
-        const identity = await identityResponse.json() as {
+        const identity = await readApiJson<{
           configured?: boolean;
           identityId?: string;
           identityRef?: string;
           message?: string;
-        };
+        }>(identityResponse, "Consulta de identidad");
         if (!identityResponse.ok) {
           throw new Error(
             identity.message ??
@@ -178,7 +179,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           credentials: "same-origin",
           cache: "no-store",
         });
-        const devicesBody = await devicesResponse.json() as unknown;
+        const devicesBody = await readApiJson<unknown>(
+          devicesResponse,
+          "Consulta de dispositivos",
+        );
         if (devicesResponse.status === 409) {
           setIdentityConfigured(false);
           setIdentityId("");

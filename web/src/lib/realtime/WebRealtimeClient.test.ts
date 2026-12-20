@@ -44,6 +44,34 @@ class MockCustomEvent<T> {
   }
 }
 
+async function seedDeviceKeyPair() {
+  const database = await openRealtimeDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction("device-keys", "readwrite");
+    transaction.objectStore("device-keys").put(
+      { publicKey: {}, privateKey: {} },
+      "ed25519",
+    );
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo preparar la clave de prueba."));
+    };
+  });
+}
+
+function stubDeviceCrypto() {
+  vi.stubGlobal("crypto", {
+    subtle: {
+      exportKey: vi.fn(async () => new Uint8Array(32).buffer),
+      sign: vi.fn(async () => new Uint8Array(64).buffer),
+    },
+  });
+}
+
 describe("WebRealtimeClient lifecycle", () => {
   beforeEach(() => {
     vi.stubGlobal("indexedDB", new IDBFactory());
@@ -95,29 +123,22 @@ describe("WebRealtimeClient lifecycle", () => {
     await expect(first).resolves.toMatchObject({ accessToken: "jwt" });
   });
 
+  it("reporta estado HTTP cuando el backend responde sin JSON", async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(null, {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const client = new WebRealtimeClient() as unknown as TestableClient;
+    Object.assign(client, { deviceId: "device-1" });
+
+    await expect(client.getRealtimeToken()).rejects.toThrow(
+      "Obtención del token Realtime: el servidor devolvió una respuesta vacía (HTTP 500; Content-Type: application/json).",
+    );
+  });
+
   it("registra el dispositivo Web directamente por la ruta NGINX /bak", async () => {
-    const database = await openRealtimeDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction("device-keys", "readwrite");
-      transaction.objectStore("device-keys").put(
-        { publicKey: {}, privateKey: {} },
-        "ed25519",
-      );
-      transaction.oncomplete = () => {
-        database.close();
-        resolve();
-      };
-      transaction.onerror = () => {
-        database.close();
-        reject(transaction.error ?? new Error("No se pudo preparar la clave de prueba."));
-      };
-    });
-    vi.stubGlobal("crypto", {
-      subtle: {
-        exportKey: vi.fn(async () => new Uint8Array(32).buffer),
-        sign: vi.fn(async () => new Uint8Array(64).buffer),
-      },
-    });
+    await seedDeviceKeyPair();
+    stubDeviceCrypto();
     vi.mocked(fetch)
       .mockResolvedValueOnce(Response.json({
         registered: false,
@@ -155,6 +176,22 @@ describe("WebRealtimeClient lifecycle", () => {
         method: "POST",
         credentials: "same-origin",
       }),
+    );
+  });
+
+  it("muestra el HTTP status si el registro devuelve una respuesta vacía", async () => {
+    await seedDeviceKeyPair();
+    stubDeviceCrypto();
+    vi.mocked(fetch).mockResolvedValue(new Response(null, {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const client = new WebRealtimeClient() as unknown as {
+      registerDevice: () => Promise<void>;
+    };
+
+    await expect(client.registerDevice()).rejects.toThrow(
+      "Registro del dispositivo Web: el servidor devolvió una respuesta vacía (HTTP 500; Content-Type: application/json).",
     );
   });
 

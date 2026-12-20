@@ -10,6 +10,7 @@ import {
   saveInboundOperation,
   type PendingWebOperation,
 } from "./WebOperationStore";
+import { readApiJson } from "../apiResponse";
 
 type WebDeviceChallenge = {
   registered?: boolean;
@@ -274,9 +275,14 @@ export class WebRealtimeClient {
         cache: "no-store",
       },
     );
-    const challenge = await requestResponse.json() as WebDeviceChallenge & { message?: string };
+    const challenge = await readApiJson<WebDeviceChallenge & { message?: string }>(
+      requestResponse,
+      "Registro del dispositivo Web",
+    );
     if (!requestResponse.ok) {
-      throw new Error(challenge.message ?? "No se pudo registrar el dispositivo Web.");
+      throw new Error(
+        challenge.message ?? `No se pudo registrar el dispositivo Web (HTTP ${requestResponse.status}).`,
+      );
     }
     if (challenge.registered === true && typeof challenge.deviceId === "string") {
       this.deviceId = challenge.deviceId;
@@ -324,9 +330,16 @@ export class WebRealtimeClient {
         cache: "no-store",
       },
     );
-    const confirmed = await confirmResponse.json() as { success?: boolean; deviceId?: string; message?: string };
+    const confirmed = await readApiJson<{
+      success?: boolean;
+      deviceId?: string;
+      message?: string;
+    }>(confirmResponse, "Confirmación del dispositivo Web");
     if (!confirmResponse.ok || confirmed.success !== true || typeof confirmed.deviceId !== "string") {
-      throw new Error(confirmed.message ?? "No se pudo confirmar el dispositivo Web.");
+      throw new Error(
+        confirmed.message ??
+          `No se pudo confirmar el dispositivo Web (HTTP ${confirmResponse.status}).`,
+      );
     }
     this.deviceId = confirmed.deviceId;
   }
@@ -611,21 +624,28 @@ export class WebRealtimeClient {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         },
       );
-      const token = await tokenResponse.json() as RealtimeToken & { message?: string };
+      const token = await readApiJson<RealtimeToken & { message?: string }>(
+        tokenResponse,
+        "Obtención del token Realtime",
+      );
       if (!tokenResponse.ok || typeof token.accessToken !== "string") {
-        throw new Error(token.message ?? "No se pudo obtener el token Realtime.");
+        throw new Error(
+          token.message ?? `No se pudo obtener el token Realtime (HTTP ${tokenResponse.status}).`,
+        );
       }
       return token as RealtimeToken & { accessToken: string };
     })();
 
-    void this.renewalPromise.finally(() => {
+    const renewalPromise = this.renewalPromise;
+    const clearRenewal = () => {
       if (this.renewalController === controller) {
         this.renewalController = null;
+        this.renewalPromise = null;
+        this.renewalInProgress = false;
       }
-      this.renewalPromise = null;
-      this.renewalInProgress = false;
-    });
-    return this.renewalPromise;
+    };
+    void renewalPromise.then(clearRenewal, clearRenewal);
+    return renewalPromise;
   }
 
   private scheduleTokenRenewal(expiresAt?: number): void {
