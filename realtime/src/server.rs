@@ -9,7 +9,7 @@ use crate::{
     delivery_store::{MessageDeliveryStore, NoPersistenceStore, PendingMessage, RamMessageStore},
     file_transfer::{
         BINARY_HEADER_BYTES, BinaryChunk, FileTransferMetadata, FileTransferRegistry,
-        TransferError, is_lower_sha256, raw_sha256_hex,
+        TransferError, is_lower_sha256, raw_sha256_hex, sha256_hex,
     },
     history_transfer::{
         HistoryTransferRegistry, MAX_HISTORY_BLOCK_BYTES, ack_signing_bytes, block_signing_bytes,
@@ -2464,7 +2464,7 @@ fn handle_client_event(
                     "history_transfer_invalid_block_hash",
                     "El hash del bloque tiene un formato inválido",
                 ))
-            } else if raw_sha256_hex(&payload_bytes) != block_hash {
+            } else if !history_block_hash_matches(&payload_bytes, &block_hash) {
                 Some((
                     "history_transfer_block_hash_mismatch",
                     "El hash SHA-256 no coincide con el contenido del bloque",
@@ -3552,18 +3552,34 @@ fn valid_profile_hash(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn history_block_hash_matches(payload: &[u8], expected_hash: &str) -> bool {
+    sha256_hex(payload) == expected_hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AuthorizationOutcome, MESSAGE_DELETE_WINDOW_MILLIS, RealtimeAuthorizationRequest,
         RealtimeAuthorizationResponse, admin_error, bearer_token, classify_authorization_response,
-        has_valid_admin_bearer, is_within_message_delete_window,
+        has_valid_admin_bearer, history_block_hash_matches, is_within_message_delete_window,
     };
     use axum::{
         body::to_bytes,
         http::{HeaderMap, HeaderValue, StatusCode, header},
     };
     use uuid::Uuid;
+
+    #[test]
+    fn history_blocks_are_validated_against_the_sha256_digest_of_the_payload() {
+        let payload = "snapshot con acentos: conversación".as_bytes();
+        let expected_hash = crate::file_transfer::sha256_hex(payload);
+
+        assert!(history_block_hash_matches(payload, &expected_hash));
+        assert!(!history_block_hash_matches(
+            payload,
+            &crate::file_transfer::raw_sha256_hex(payload),
+        ));
+    }
 
     #[tokio::test]
     async fn admin_auth_errors_include_a_copyable_json_reason() {
