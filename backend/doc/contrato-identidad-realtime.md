@@ -125,6 +125,13 @@ asociación porque Quarkus calcula `identityRef` desde la clave de identidad y
 solo incluye dispositivos `ACTIVE` vinculados a esa identidad. Un evento
 Realtime no es por sí solo una fuente de claves confiable.
 
+Al aceptar un mensaje, Rust lo entrega a la ruta de dispositivo solicitada y
+también lo replica a los demás dispositivos autenticados de esa identidad que
+estén conectados. Cada copia conserva la identidad y el dispositivo originales
+del remitente y lleva el `recipient_device_id` del dispositivo receptor, con
+confirmación de entrega independiente. La cola offline existente sigue aplicando
+a la ruta de dispositivo solicitada.
+
 Los tokens emitidos antes de revocar un dispositivo pueden seguir siendo
 válidos hasta cinco minutos. No existe todavía una lista distribuida de
 revocación o cierre remoto de WebSockets.
