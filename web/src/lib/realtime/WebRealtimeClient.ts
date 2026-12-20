@@ -62,6 +62,7 @@ const KEY_NAME = "ed25519";
 const BACKEND_API_PREFIX = "/bak/api/identities";
 const WEB_DEVICE_REGISTER_REQUEST = "/api/identities/web-device/register/request";
 const WEB_DEVICE_REGISTER_CONFIRM = "/api/identities/web-device/register/confirm";
+const WEB_DEVICE_REALTIME_TOKEN = "/api/identities/web-device/realtime-token";
 
 function base64Url(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -1379,12 +1380,12 @@ export class WebRealtimeClient {
     const controller = this.renewalController;
     this.renewalPromise = (async () => {
       const tokenResponse = await fetch(
-        `${BACKEND_API_PREFIX}/devices/${encodeURIComponent(deviceId)}/realtime-token`,
+        WEB_DEVICE_REALTIME_TOKEN,
         {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
+          body: JSON.stringify({ deviceId }),
           cache: "no-store",
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         },

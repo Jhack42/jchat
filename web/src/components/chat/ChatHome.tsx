@@ -528,6 +528,30 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     }
   };
 
+  const retryRealtimeConnection = async () => {
+    if (deviceRebindBusy) return;
+    setDeviceRebindBusy(true);
+    setRealtimeError(null);
+    setChatLoadError(null);
+    recordDiagnostic("Se reintentó el registro y la conexión Realtime con la clave actual.");
+    try {
+      const realtime = getWebRealtimeClient();
+      realtime.close();
+      await realtime.start();
+      await refreshChats();
+      recordDiagnostic(`Realtime conectado con el dispositivo ${realtime.getDeviceId() ?? "desconocido"}.`);
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "No se pudo restablecer la conexión Realtime.";
+      setRealtimeError(message);
+      setChatLoadError(message);
+      recordDiagnostic(`Falló el reintento de Realtime: ${message}`);
+    } finally {
+      setDeviceRebindBusy(false);
+    }
+  };
+
   const cancelHistoryTransfer = async () => {
     if (!historyTransferId) return;
     try {
@@ -725,6 +749,16 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   type="button"
                 >
                   {deviceRebindBusy ? "Vinculando navegador…" : "Volver a vincular navegador"}
+                </button>
+              )}
+              {!deviceWasRevoked && /HTTP 403/i.test(deviceRegistrationError) && (
+                <button
+                  className="mt-2 block rounded-md border border-red-400 px-2.5 py-1.5 font-medium transition hover:bg-red-100 disabled:opacity-50 dark:border-red-700 dark:hover:bg-red-950"
+                  disabled={deviceRebindBusy}
+                  onClick={() => void retryRealtimeConnection()}
+                  type="button"
+                >
+                  {deviceRebindBusy ? "Reintentando conexión…" : "Reintentar registro y conexión"}
                 </button>
               )}
             </div>

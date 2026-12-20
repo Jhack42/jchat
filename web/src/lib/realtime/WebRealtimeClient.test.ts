@@ -196,10 +196,11 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(first).toBe(second);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(
-      "/bak/api/identities/devices/device-1/realtime-token",
+      "/api/identities/web-device/realtime-token",
       expect.objectContaining({
         method: "POST",
         credentials: "same-origin",
+        body: JSON.stringify({ deviceId: "device-1" }),
       }),
     );
 
