@@ -13,6 +13,7 @@ import android.os.Build
 import android.util.Log
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.example.jchat.data.push.CallNotificationPublisher
 import com.example.jchat.data.realtime.CallEventType
 import com.example.jchat.data.realtime.CallSignal
 import com.example.jchat.data.realtime.RealtimeInboundEvent
@@ -58,7 +59,8 @@ internal data class CallUiState(
 
 internal class CallManager(
     context: Context,
-    private val signaling: CallSignalingClient
+    private val signaling: CallSignalingClient,
+    private val onCallSessionStarting: (CallManager) -> Unit = {}
 ) : AutoCloseable, WebRtcClient.Listener {
     companion object {
         private const val HEARTBEAT_INTERVAL_MILLIS = 25_000L
@@ -85,6 +87,7 @@ internal class CallManager(
     private var connectionSignalSent = false
     private var microphoneMuted = false
     private var speakerEnabled = false
+    private var telecomSpeakerRouteHandler: ((Boolean) -> Unit)? = null
     private var savedAudioMode: Int? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var ringtone: Ringtone? = null
@@ -186,6 +189,7 @@ internal class CallManager(
                         isIncoming = false,
                         message = "Llamando…"
                     )
+                    onCallSessionStarting(this@CallManager)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -222,7 +226,9 @@ internal class CallManager(
                 ensureMediaConnection()
                 accepted = true
                 stopRingtone()
+                CallNotificationPublisher.cancel(appContext, invite.callId)
                 setStatus(CallUiStatus.CONNECTING, "Conectando…")
+                onCallSessionStarting(this@CallManager)
                 if (!signaling.sendCallEvent(CallEventType.ACCEPT, invite)) {
                     throw IllegalStateException("No se pudo enviar la aceptación.")
                 }
@@ -294,6 +300,16 @@ internal class CallManager(
         speakerEnabled = !speakerEnabled
         setSpeakerphoneEnabled(speakerEnabled)
         _state.value = _state.value?.copy(speakerEnabled = speakerEnabled)
+    }
+
+    fun setTelecomSpeakerRouteHandler(handler: ((Boolean) -> Unit)?) {
+        telecomSpeakerRouteHandler = handler
+        handler?.invoke(speakerEnabled)
+    }
+
+    fun updateTelecomSpeakerRoute(enabled: Boolean) {
+        speakerEnabled = enabled
+        _state.value = _state.value?.copy(speakerEnabled = enabled)
     }
 
     override fun onLocalIceCandidate(candidate: IceCandidate) {
@@ -758,7 +774,12 @@ internal class CallManager(
 
     @Suppress("DEPRECATION")
     private fun setSpeakerphoneEnabled(enabled: Boolean) {
-        audioManager.isSpeakerphoneOn = enabled
+        val routeHandler = telecomSpeakerRouteHandler
+        if (routeHandler != null) {
+            routeHandler(enabled)
+        } else {
+            audioManager.isSpeakerphoneOn = enabled
+        }
     }
 
     private fun releaseAudioFocus() {
@@ -784,6 +805,9 @@ internal class CallManager(
     private fun finish(status: CallUiStatus, message: String) {
         val callId = _state.value?.callId
         recordDiagnostic("call_finished", "status=${status.name}; message=$message")
+        if (!callId.isNullOrBlank()) {
+            CallNotificationPublisher.cancel(appContext, callId)
+        }
         cancelOfflineRetry()
         stopRingtone()
         heartbeatJob?.cancel()

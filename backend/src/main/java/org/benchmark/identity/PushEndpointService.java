@@ -73,6 +73,21 @@ public class PushEndpointService {
     }
 
     @Transactional
+    public List<UUID> activeDeviceIdsFor(UUID identityId, UUID deviceId) {
+        var query = entityManager.createQuery(
+                        "SELECT DISTINCT p.deviceId FROM PushEndpoint p "
+                                + "WHERE p.provider = 'FCM' AND p.revokedAt IS NULL "
+                                + "AND EXISTS (FROM IdentityDevice d WHERE d.id = p.deviceId "
+                                + "AND d.identityId = :identityId AND d.status = 'ACTIVE') "
+                                + "AND (:deviceId IS NULL OR p.deviceId = :deviceId)",
+                        UUID.class)
+                .setParameter("identityId", identityId)
+                .setParameter("deviceId", deviceId)
+                .setMaxResults(64);
+        return query.getResultList();
+    }
+
+    @Transactional
     public void revokeInvalid(PushEndpoint endpoint) {
         endpoint.revokedAt = Instant.now();
         endpoint.updatedAt = endpoint.revokedAt;

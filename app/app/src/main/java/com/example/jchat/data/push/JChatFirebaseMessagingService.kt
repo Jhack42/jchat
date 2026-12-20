@@ -7,6 +7,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.example.jchat.JChatApplication
+import com.example.jchat.data.realtime.JChatRealtimeService
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
@@ -74,17 +75,84 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val kind = message.data["kind"]
-        val messageId = message.data["message_id"]
-        val conversationId = message.data["conversation_id"]
-        if (kind != "message_pending") {
+        when (kind) {
+            "call_invite" -> {
+                handleIncomingCall(message)
+                return
+            }
+            "message_pending" -> handlePendingMessages(message)
+            else -> {
+                NotificationDiagnosticStore.record(
+                    applicationContext,
+                    "FCM_RECEIVE",
+                    "IGNORED",
+                    "Llegó un mensaje FCM de tipo no reconocido."
+                )
+                return
+            }
+        }
+    }
+
+    private fun handleIncomingCall(message: RemoteMessage) {
+        val call = IncomingCallPush.parse(message.data, System.currentTimeMillis())
+        if (call == null) {
             NotificationDiagnosticStore.record(
                 applicationContext,
-                "FCM_RECEIVE",
-                "IGNORED",
-                "Llegó un mensaje FCM de tipo no reconocido."
+                "CALL_FCM_RECEIVE",
+                "REJECTED",
+                "La invitación FCM de llamada era inválida o ya había expirado."
             )
             return
         }
+
+        try {
+            CallNotificationPublisher.showIncoming(applicationContext, call)
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "CALL_NOTIFICATION",
+                "PUBLISHED",
+                "Se publicó una notificación de llamada entrante."
+            )
+        } catch (exception: Exception) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "CALL_NOTIFICATION",
+                "ERROR",
+                "No se pudo publicar la llamada: ${exception.javaClass.simpleName}."
+            )
+            Log.e(TAG, "No se pudo publicar la notificación de llamada.", exception)
+        }
+
+        val application = applicationContext as JChatApplication
+        if (
+            application.isForeground ||
+            JChatRealtimeService.isConnectionOwnerActive ||
+            message.priority != RemoteMessage.PRIORITY_HIGH
+        ) {
+            return
+        }
+        try {
+            JChatRealtimeService.start(applicationContext)
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "CALL_REALTIME_RECOVERY",
+                "STARTED",
+                "Se inició la conexión Realtime para resolver la invitación temporal."
+            )
+        } catch (exception: RuntimeException) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "CALL_REALTIME_RECOVERY",
+                "BLOCKED",
+                "Android no permitió iniciar Realtime: ${exception.javaClass.simpleName}."
+            )
+            Log.w(TAG, "No se pudo iniciar Realtime para resolver la llamada.", exception)
+        }
+    }
+
+    private fun handlePendingMessages(message: RemoteMessage) {
+        val messageId = message.data["message_id"]
+        val conversationId = message.data["conversation_id"]
         Log.i(TAG, "ANDROID_FCM_RECEIVED message_id_present=${!messageId.isNullOrBlank()}")
         NotificationDiagnosticStore.record(
             applicationContext,
@@ -124,7 +192,19 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
             Log.e(TAG, "No se pudo preparar la notificación FCM.", exception)
         }
         Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
-        scheduleRecovery()
+        if (JChatRealtimeService.isConnectionOwnerActive) return
+        try {
+            JChatRealtimeService.start(applicationContext)
+        } catch (exception: RuntimeException) {
+            NotificationDiagnosticStore.record(
+                applicationContext,
+                "REALTIME_SERVICE",
+                "START_BLOCKED",
+                "Android no permitió iniciar el servicio: ${exception.javaClass.simpleName}."
+            )
+            Log.w(TAG, "No se pudo iniciar el servicio Realtime desde FCM.", exception)
+            scheduleRecovery()
+        }
     }
 
     private fun scheduleRecovery() {

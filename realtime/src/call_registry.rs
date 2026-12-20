@@ -40,6 +40,8 @@ struct ActiveCall {
     sender_identity_id: Uuid,
     sender_device_id: Uuid,
     recipient_identity_id: Uuid,
+    invitation_event_id: Uuid,
+    invitation_created_at: u64,
     invited_devices: HashMap<Uuid, InvitationState>,
     accepted_device_id: Option<Uuid>,
     kind: CallKind,
@@ -125,6 +127,19 @@ pub struct ExpiredCall {
     pub recipient_identity_id: Uuid,
     pub invited_devices: Vec<Uuid>,
     pub accepted_device_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingCallInvitation {
+    pub call_id: Uuid,
+    pub event_id: Uuid,
+    pub sender_identity_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub recipient_identity_id: Uuid,
+    pub recipient_device_id: Uuid,
+    pub kind: CallKind,
+    pub created_at: u64,
+    pub expires_at: u64,
 }
 
 #[derive(Default)]
@@ -216,6 +231,8 @@ impl CallRegistry {
                 sender_identity_id,
                 sender_device_id,
                 recipient_identity_id: envelope.recipient_identity_id,
+                invitation_event_id: envelope.event_id,
+                invitation_created_at: now_millis,
                 invited_devices,
                 accepted_device_id: None,
                 kind: envelope.kind,
@@ -821,6 +838,38 @@ impl CallRegistry {
         self.inner.lock().expect("call registry mutex").calls.len()
     }
 
+    pub fn pending_invitations_for(
+        &self,
+        identity_id: Uuid,
+        device_id: Uuid,
+        now_millis: u64,
+    ) -> Vec<PendingCallInvitation> {
+        self.inner
+            .lock()
+            .expect("call registry mutex")
+            .calls
+            .iter()
+            .filter_map(|(call_id, call)| {
+                (call.recipient_identity_id == identity_id
+                    && call.state == CallState::Ringing
+                    && call.accepted_device_id.is_none()
+                    && call.invitation_expires_at > now_millis
+                    && call.invited_devices.get(&device_id) == Some(&InvitationState::Pending))
+                .then_some(PendingCallInvitation {
+                    call_id: *call_id,
+                    event_id: call.invitation_event_id,
+                    sender_identity_id: call.sender_identity_id,
+                    sender_device_id: call.sender_device_id,
+                    recipient_identity_id: call.recipient_identity_id,
+                    recipient_device_id: device_id,
+                    kind: call.kind,
+                    created_at: call.invitation_created_at,
+                    expires_at: call.invitation_expires_at,
+                })
+            })
+            .collect()
+    }
+
     pub fn sender_for_call(&self, call_id: Uuid) -> Option<(Uuid, Uuid)> {
         self.inner
             .lock()
@@ -907,6 +956,7 @@ mod tests {
                 result
             }));
         }
+
         barrier.wait();
 
         let outcomes: Vec<_> = handles
@@ -924,6 +974,45 @@ mod tests {
             outcomes
                 .iter()
                 .any(|result| { matches!(result, Err(CallError::CallAlreadyAccepted)) })
+        );
+    }
+
+    #[test]
+    fn pending_invite_replay_is_device_bound_and_expires_with_the_invitation() {
+        let registry = CallRegistry::new(1, 120, 30);
+        let sender_identity = Uuid::from_u128(31);
+        let sender_device = Uuid::from_u128(32);
+        let recipient = Uuid::from_u128(33);
+        let device = Uuid::from_u128(34);
+        let call_id = Uuid::from_u128(35);
+        let event_id = Uuid::from_u128(36);
+
+        assert!(matches!(
+            registry.invite_at(
+                &envelope(call_id, event_id, recipient),
+                sender_identity,
+                sender_device,
+                vec![device],
+                1_000,
+            ),
+            Ok(CallOutcome::Invited { .. })
+        ));
+
+        let pending = registry.pending_invitations_for(recipient, device, 1_999);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].call_id, call_id);
+        assert_eq!(pending[0].event_id, event_id);
+        assert_eq!(pending[0].created_at, 1_000);
+        assert_eq!(pending[0].expires_at, 2_000);
+        assert!(
+            registry
+                .pending_invitations_for(recipient, Uuid::from_u128(37), 1_999)
+                .is_empty()
+        );
+        assert!(
+            registry
+                .pending_invitations_for(recipient, device, 2_000)
+                .is_empty()
         );
     }
 

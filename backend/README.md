@@ -64,11 +64,12 @@ unset DATABASE_PASSWORD
 
 ## Realtime administration
 
-En esta etapa Rust admite eventos de señalización de llamadas de voz y video,
-pero Quarkus todavía no expone credenciales TURN ni endpoints específicos para
-llamadas. Quarkus continúa reutilizando el mismo JWT Realtime RS256 y sus claims
-existentes; no se agregaron tablas, migraciones, historial ni credenciales de
-llamada persistentes.
+Rust admite eventos de señalización de llamadas de voz y video directamente
+por WebSocket; Quarkus no retransmite la señalización ni expone credenciales
+TURN. Para despertar dispositivos Android desconectados, el flujo FCM de voz
+usa las rutas internas descritas abajo. Quarkus reutiliza el JWT Realtime RS256
+y sus claims existentes; no se agregan tablas, migraciones, historial ni
+credenciales de llamada persistentes.
 
 ## Push notifications
 
@@ -84,6 +85,16 @@ The authenticated Android endpoints are `POST /api/mobile/push/register` and
 `POST /api/internal/realtime/message-pending` with the shared
 `REALTIME_ADMIN_TOKEN` only after queuing a message in RAM. The request contains
 identity, device and message identifiers but no payload or plaintext.
+For voice calls only, Rust resolves active FCM-registered devices through
+`POST /api/internal/realtime/call-targets`, then dispatches
+`POST /api/internal/realtime/call-pending` after recording the invite in its
+bounded, TTL-limited RAM registry. Call pushes are high priority and their FCM
+TTL is capped below the remaining invite lifetime. They contain only the opaque
+call ID, `kind=call_invite`, caller/recipient identity and device IDs,
+`call_type=VOICE`, and creation/expiry timestamps; they never include signaling,
+media, or message content. Video calls do not use this push path. Both internal
+routes require the shared admin bearer token, and push targets are rechecked
+against the recipient's active device binding.
 The existing `dispositivo_push_endpoints` table is reused; this implementation
 does not create migrations or modify PostgreSQL.
 

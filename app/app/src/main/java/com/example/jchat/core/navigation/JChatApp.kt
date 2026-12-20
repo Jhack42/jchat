@@ -2,10 +2,10 @@ package com.example.jchat.core.navigation
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import android.Manifest
-import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -39,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.jchat.BuildConfig
 import com.example.jchat.JChatApplication
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -55,9 +54,9 @@ import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimePresenceStatus
-import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.call.CallManager
 import com.example.jchat.data.call.CallUiStatus
+import com.example.jchat.data.call.JChatCallForegroundService
 import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.media.PrivateMediaFileManager
 import com.example.jchat.data.settings.ThemeModeStore
@@ -68,6 +67,7 @@ import com.example.jchat.data.realtime.JChatRealtimeService
 import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
+import com.example.jchat.MainActivity
 import com.example.jchat.features.ContactsScreen
 import com.example.jchat.features.DetailScreen
 import com.example.jchat.features.DevelopmentModeScreen
@@ -111,7 +111,10 @@ private val destinations = listOf(
 @Composable
 fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val context = LocalContext.current
-    val localChatStore = remember(context) { (context.applicationContext as JChatApplication).localChatStore }
+    val application = remember(context) {
+        context.applicationContext as JChatApplication
+    }
+    val localChatStore = remember(application) { application.localChatStore }
     val localProfilePhotoStore = remember(context, localChatStore) {
         LocalProfilePhotoStore(context, localChatStore)
     }
@@ -120,7 +123,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
     val serverStore = remember(context) { ServerConfigStore(context) }
     val themeModeStore = remember(context) { ThemeModeStore(context) }
     val developmentModeStore = remember(context) { DevelopmentModeStore(context) }
-    val realtimePresenceClient = remember { RealtimePresenceClient() }
+    val realtimePresenceClient = application.realtimePresenceClient
     val scope = rememberCoroutineScope()
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val themeMode = ThemeMode.fromDarkSetting(darkSetting)
@@ -415,18 +418,22 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         }
     }
 
-    LaunchedEffect(gate) {
-        if (gate == AppGate.AUTHENTICATED) {
-            JChatRealtimeService.start(context)
+    DisposableEffect(application, appViewModel, gate) {
+        val registration = if (gate == AppGate.AUTHENTICATED) {
+            application.registerRealtimeCallbacks(
+                onEvent = appViewModel::onRealtimeEvent,
+                onConnected = appViewModel::onRealtimeConnected,
+                bindSession = appViewModel::bindRealtimeSession
+            )
         } else {
-            JChatRealtimeService.stop(context)
+            null
         }
+        onDispose { registration?.let(application::releaseRealtimeCallbacks) }
     }
 
     LaunchedEffect(gate, serverUrl, activeAccountId) {
         if (gate != AppGate.AUTHENTICATED) return@LaunchedEffect
         PushTokenRegistrar.registerCurrent(context)
-        if (!BuildConfig.FCM_ENABLED) return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && ContextCompat.checkSelfPermission(
                 context,
@@ -435,10 +442,6 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-    }
-
-    DisposableEffect(realtimePresenceClient) {
-        onDispose { realtimePresenceClient.close() }
     }
 
     LaunchedEffect(gate, serverUrl, mobileToken, activeAccountId) {
@@ -457,13 +460,14 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                     ?.let { tokenStore.writeToken(it, updatedToken) }
             }
         )
-        realtimePresenceClient.maintain(
-            serverUrl,
-            sessionToken,
-            appViewModel::onRealtimeEvent,
-            appViewModel::onRealtimeConnected,
-            appViewModel::bindRealtimeSession
-        )
+    }
+
+    LaunchedEffect(gate, serverUrl, activeAccountId) {
+        if (gate == AppGate.AUTHENTICATED) {
+            JChatRealtimeService.start(context, serverUrl, activeAccountId)
+        } else if (gate == AppGate.LOGIN) {
+            JChatRealtimeService.stop(context)
+        }
     }
 
     LaunchedEffect(gate, serverUrl) {
@@ -497,7 +501,10 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
             serverConnected = connectionState == ServerConnectionState.CONNECTED,
             loginNotice = loginNotice,
             loginDiagnostic = loginDiagnostic,
-            onConfigureServer = { gate = AppGate.SERVER },
+            onConfigureServer = {
+                JChatRealtimeService.stop(context)
+                gate = AppGate.SERVER
+            },
             onCancel = if (addingAccount && !mobileToken.isNullOrBlank()) {
                 { addingAccount = false; gate = AppGate.AUTHENTICATED }
             } else null,
@@ -637,7 +644,9 @@ private fun AuthenticatedJChatApp(
 ) {
     val context = LocalContext.current
     val callManager = remember(context, activeAccountId) {
-        CallManager(context.applicationContext, appViewModel)
+        CallManager(context.applicationContext, appViewModel) { manager ->
+            JChatCallForegroundService.start(context, manager, appViewModel)
+        }
     }
     val callState by callManager.state.collectAsState()
     val activeCallSignal by appViewModel.activeCallSignal.collectAsState()
@@ -651,11 +660,18 @@ private fun AuthenticatedJChatApp(
         callManager.observeActiveSignal(activeCallSignal)
     }
     DisposableEffect(callManager) {
-        onDispose { callManager.close() }
+        val application = context.applicationContext as JChatApplication
+        onDispose {
+            if (application.activeCallManager !== callManager) {
+                callManager.close()
+            }
+        }
     }
     val navController = rememberNavController()
     var mediaPickerTab by rememberSaveable { mutableIntStateOf(0) }
-    val activity = LocalContext.current as? Activity
+    val activity = LocalActivity.current as? MainActivity
+    val pendingCallAction = activity?.pendingCallAction
+    var notificationAnswerCallId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(navController) {
         val conversationId = activity?.intent?.getStringExtra(
             "jchat.extra.conversation_id"
@@ -677,7 +693,12 @@ private fun AuthenticatedJChatApp(
     val route = entry?.destination?.route.orEmpty()
     val callRouteName = entry?.arguments?.getString("name")
     val showNavigation = route in destinations.map { it.route }
-    LaunchedEffect(callState?.callId, callState?.status, callRouteName) {
+    LaunchedEffect(
+        callState?.callId,
+        callState?.status,
+        callRouteName,
+        pendingCallAction
+    ) {
         val activeCall = callState
         if (
             activeCall?.isIncoming == true &&
@@ -686,6 +707,20 @@ private fun AuthenticatedJChatApp(
         ) {
             navController.navigate("call/incoming-${activeCall.callId}") {
                 launchSingleTop = true
+            }
+        }
+        val action = pendingCallAction
+        if (
+            activeCall?.isIncoming == true &&
+            activeCall.status == CallUiStatus.INCOMING_RINGING &&
+            action?.callId == activeCall.callId
+        ) {
+            activity?.consumeCallAction(action)
+            when (action.action) {
+                com.example.jchat.data.push.CallNotificationPublisher.ACTION_ANSWER ->
+                    notificationAnswerCallId = action.callId
+                com.example.jchat.data.push.CallNotificationPublisher.ACTION_DECLINE ->
+                    callManager.rejectIncoming()
             }
         }
     }
@@ -1019,7 +1054,8 @@ private fun AuthenticatedJChatApp(
             composable("call/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {
                 CallScreen(
                     "call:${it.arguments?.getString("name")}",
-                    callManager
+                    callManager,
+                    answerRequested = notificationAnswerCallId == callState?.callId
                 ) { navController.popBackStack() }
             }
             composable("video/{name}", arguments = listOf(navArgument("name") { type = NavType.StringType })) {

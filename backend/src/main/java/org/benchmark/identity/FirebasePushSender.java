@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -24,6 +25,7 @@ import java.util.UUID;
 public class FirebasePushSender {
     private static final Logger LOG = Logger.getLogger(FirebasePushSender.class);
     private static final String APP_NAME = "jchat-push";
+    private static final long CALL_PUSH_TTL_SAFETY_MILLIS = 5_000;
 
     @Inject
     PushEndpointService endpoints;
@@ -82,6 +84,118 @@ public class FirebasePushSender {
                         code == null ? "unknown" : code.name());
             }
         }
+    }
+
+    public void sendIncomingCall(
+            UUID recipientIdentityId,
+            UUID recipientDeviceId,
+            UUID callId,
+            UUID senderIdentityId,
+            UUID senderDeviceId,
+            String callType,
+            long createdAt,
+            long expiresAt) {
+        IncomingCallPayload payload = incomingCallPayload(
+                callId,
+                recipientIdentityId,
+                recipientDeviceId,
+                senderIdentityId,
+                senderDeviceId,
+                callType,
+                createdAt,
+                expiresAt,
+                System.currentTimeMillis());
+        if (payload == null) {
+            return;
+        }
+        LOG.infof(
+                "CALL_PUSH_EVENT_RECEIVED call_id=%s recipient_device_id=%s",
+                callId, recipientDeviceId);
+        FirebaseMessaging messaging = messaging();
+        if (messaging == null) {
+            LOG.warn("Firebase está deshabilitado: no se enviará una notificación de llamada.");
+            return;
+        }
+        List<PushEndpoint> activeEndpoints = endpoints.activeFor(
+                recipientIdentityId, recipientDeviceId);
+        for (PushEndpoint endpoint : activeEndpoints) {
+            String token;
+            try {
+                token = cipher.decrypt(endpoint.encryptedToken);
+            } catch (IllegalStateException exception) {
+                endpoints.revokeInvalid(endpoint);
+                LOG.warn("Se revocó un endpoint FCM cuyo token no pudo descifrarse.");
+                continue;
+            }
+            try {
+                messaging.send(incomingCallMessage(
+                        token,
+                        payload));
+                LOG.infof("CALL_PUSH_SEND_ACCEPTED call_id=%s", callId);
+            } catch (FirebaseMessagingException exception) {
+                MessagingErrorCode code = exception.getMessagingErrorCode();
+                if (code == MessagingErrorCode.UNREGISTERED
+                        || code == MessagingErrorCode.INVALID_ARGUMENT) {
+                    endpoints.revokeInvalid(endpoint);
+                    LOG.warn("FCM_TOKEN_INVALID endpoint revoked");
+                }
+                LOG.warnf(
+                        "CALL_PUSH_SEND_FAILED code=%s",
+                        code == null ? "unknown" : code.name());
+            }
+        }
+    }
+
+    static IncomingCallPayload incomingCallPayload(
+            UUID callId,
+            UUID recipientIdentityId,
+            UUID recipientDeviceId,
+            UUID senderIdentityId,
+            UUID senderDeviceId,
+            String callType,
+            long createdAt,
+            long expiresAt,
+            long nowMillis) {
+        long ttlMillis = expiresAt - nowMillis - CALL_PUSH_TTL_SAFETY_MILLIS;
+        if (!"VOICE".equals(callType)
+                || ttlMillis <= 0
+                || ttlMillis > 300_000
+                || createdAt < nowMillis - 300_000
+                || createdAt > nowMillis + 5_000
+                || expiresAt <= createdAt
+                || expiresAt - createdAt > 300_000) {
+            return null;
+        }
+        return new IncomingCallPayload(
+                AndroidConfig.Priority.HIGH,
+                ttlMillis,
+                Map.of(
+                        "kind", "call_invite",
+                        "call_id", callId.toString(),
+                        "recipient_identity_id", recipientIdentityId.toString(),
+                        "recipient_device_id", recipientDeviceId.toString(),
+                        "sender_identity_id", senderIdentityId.toString(),
+                        "sender_device_id", senderDeviceId.toString(),
+                        "call_type", "VOICE",
+                        "created_at", Long.toString(createdAt),
+                        "expires_at", Long.toString(expiresAt)));
+    }
+
+    static Message incomingCallMessage(String token, IncomingCallPayload payload) {
+        return Message.builder()
+                .setToken(token)
+                .setAndroidConfig(AndroidConfig.builder()
+                        .setPriority(payload.priority())
+                        .setTtl(payload.ttlMillis())
+                        .build())
+                .putAllData(payload.data())
+                .build();
+    }
+
+    record IncomingCallPayload(
+            AndroidConfig.Priority priority,
+            long ttlMillis,
+            Map<String, String> data) {
     }
 
     private FirebaseMessaging messaging() {

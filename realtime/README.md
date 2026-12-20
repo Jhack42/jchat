@@ -350,16 +350,32 @@ Estas reglas son específicas de cada instalación Android; no se sincronizan
 entre dispositivos. Una app receptora modificada puede omitir la comprobación,
 por lo que este control no constituye autorización impuesta por el servidor.
 Si el destinatario no tiene dispositivos conectados, Rust responde
-`call_recipient_offline`; no conserva una invitación pendiente bajo `NONE`.
+`call_recipient_offline`, salvo invitaciones `VOICE` con un dispositivo activo
+registrado para FCM. En ese caso Rust conserva únicamente el estado de llamada
+en su registro RAM acotado y con TTL normal; consulta los dispositivos push
+activos en Quarkus y envía a FCM solo `kind=call_invite`, `call_id`,
+identidades/dispositivos de caller y recipient, `call_type`, `created_at` y
+`expires_at`. El TTL FCM no supera el tiempo restante de la invitación. El push
+es solo una pista para despertar/notificar: al reconectar, el dispositivo
+autenticado recibe de Rust el `call_invite` pendiente reenviado con la identidad
+del caller validada por el principal original. Rust conserva solo los metadatos
+de invitación necesarios para ese reenvío; ni invitaciones ni señalización se
+persisten, y SDP/ICE, medios o contenido de mensajes no se envían en push. Android
+debe ignorar pushes expirados y deduplicar por `call_id`. Solo el primer
+dispositivo autorizado que acepte en Rust gana la llamada. Este fallback es solo
+para voz; vídeo conserva el comportamiento WebSocket existente.
 
 Android ya tiene señalización y una capa WebRTC para audio con heartbeat,
-detección de cambios de red y reinicio ICE. La validación entre dispositivos
-físicos sigue pendiente; sin TURN la conexión P2P no funciona en todas las
-combinaciones de NAT/firewall. Videollamadas, credenciales TURN, servicio en
-segundo plano y notificaciones de llamada siguen pendientes. Los eventos de
-llamada perdida/recibida/rechazada deberán pasar por el pipeline de mensajes y
-respetar la política activa (`NONE` actualmente), sin convertir el estado
-WebRTC en historial.
+detección de cambios de red y reinicio ICE. También procesa el FCM de voz,
+publica notificaciones CallStyle y usa un servicio foreground integrado con
+Core-Telecom cuando una llamada se acepta o se inicia; las señales recibidas
+en segundo plano no se descartan. Android puede aplazar o suprimir conexiones
+y notificaciones, especialmente después de «Forzar detención», y la validación
+entre dispositivos físicos sigue pendiente. Sin TURN la conexión P2P no
+funciona en todas las combinaciones de NAT/firewall. Videollamadas y
+credenciales TURN siguen pendientes. Los eventos de llamada perdida/recibida/
+rechazada deberán pasar por el pipeline de mensajes y respetar la política
+activa (`NONE` actualmente), sin convertir el estado WebRTC en historial.
 
 La configuración Android actual consulta `stun.l.google.com:19302/UDP`.
 Después, ICE intenta transportar el audio directamente entre los dispositivos

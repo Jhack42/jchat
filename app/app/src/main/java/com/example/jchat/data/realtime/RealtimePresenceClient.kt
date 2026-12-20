@@ -9,13 +9,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,7 +35,10 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 sealed interface RealtimeInboundEvent {
     data class Error(
@@ -274,6 +280,12 @@ data class RealtimePresenceStatus(
 }
 
 class RealtimePresenceClient {
+    private enum class SocketOwner {
+        NONE,
+        PERSISTENT,
+        RECOVERY
+    }
+
     private data class PendingAcknowledgment(
         val recipientIdentityId: String,
         val recipientDeviceId: String,
@@ -291,6 +303,7 @@ class RealtimePresenceClient {
         ConcurrentHashMap<String, PendingAcknowledgment>()
     private val pendingDurableAcknowledgments =
         ConcurrentHashMap<String, PendingAcknowledgment>()
+    private val socketOwner = AtomicReference(SocketOwner.NONE)
 
     suspend fun maintain(
         serverUrl: String,
@@ -299,6 +312,17 @@ class RealtimePresenceClient {
         onConnected: () -> Unit = {},
         bindSessionDevice: suspend (RemoteIdentityStatus) -> String = { sessionToken }
     ) {
+        while (true) {
+            when (socketOwner.get()) {
+                SocketOwner.NONE -> {
+                    if (socketOwner.compareAndSet(SocketOwner.NONE, SocketOwner.PERSISTENT)) {
+                        break
+                    }
+                }
+                SocketOwner.RECOVERY, SocketOwner.PERSISTENT ->
+                    delay(RECOVERY_OWNER_WAIT_MILLIS)
+            }
+        }
         var retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
         var activeSessionToken = sessionToken
         try {
@@ -318,7 +342,7 @@ class RealtimePresenceClient {
                             "Quarkus respondió identity_configured=false.",
                             diagnostic
                         )
-                        delay(MAX_RETRY_DELAY_MILLIS)
+                        delay(jitteredRetryDelayMillis(MAX_RETRY_DELAY_MILLIS))
                         continue
                     }
                     val deviceId = identity.sessionDeviceId
@@ -332,7 +356,7 @@ class RealtimePresenceClient {
                                 "Esta sesión todavía no está vinculada a un dispositivo.",
                                 diagnostic
                             )
-                            delay(MAX_RETRY_DELAY_MILLIS)
+                            delay(jitteredRetryDelayMillis(MAX_RETRY_DELAY_MILLIS))
                             continue
                         }
                         val boundIdentity = JChatApi.currentIdentity(serverUrl, boundToken)
@@ -352,14 +376,25 @@ class RealtimePresenceClient {
                             RealtimeConnectionState.CONNECTING,
                             "Intentando el handshake WebSocket con Rust."
                         )
+                        val connectedAtNanos = AtomicLong(0L)
                         val connected = awaitSocket(
                             serverUrl,
                             accessToken,
                             onInboundEvent,
-                            onConnected
+                            {
+                                connectedAtNanos.set(System.nanoTime())
+                                onConnected()
+                            }
                         )
-                        if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
-                        delay(INITIAL_RETRY_DELAY_MILLIS)
+                        val connectedForMillis = connectedDurationMillis(connectedAtNanos.get())
+                        if (connected && connectedForMillis >= STABLE_CONNECTION_MILLIS) {
+                            retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
+                        }
+                        delay(jitteredRetryDelayMillis(retryDelayMillis))
+                        retryDelayMillis = nextReconnectDelayMillis(
+                            retryDelayMillis,
+                            connectedForMillis
+                        )
                         continue
                     }
                     step = "POST /bak/api/identities/devices/$deviceId/realtime-token"
@@ -374,9 +409,25 @@ class RealtimePresenceClient {
                         RealtimeConnectionState.CONNECTING,
                         "Intentando el handshake WebSocket con Rust."
                     )
-                    val connected = awaitSocket(serverUrl, accessToken, onInboundEvent, onConnected)
-                    if (connected) retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
-                    delay(INITIAL_RETRY_DELAY_MILLIS)
+                    val connectedAtNanos = AtomicLong(0L)
+                    val connected = awaitSocket(
+                        serverUrl,
+                        accessToken,
+                        onInboundEvent,
+                        {
+                            connectedAtNanos.set(System.nanoTime())
+                            onConnected()
+                        }
+                    )
+                    val connectedForMillis = connectedDurationMillis(connectedAtNanos.get())
+                    if (connected && connectedForMillis >= STABLE_CONNECTION_MILLIS) {
+                        retryDelayMillis = INITIAL_RETRY_DELAY_MILLIS
+                    }
+                    delay(jitteredRetryDelayMillis(retryDelayMillis))
+                    retryDelayMillis = nextReconnectDelayMillis(
+                        retryDelayMillis,
+                        connectedForMillis
+                    )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
@@ -397,20 +448,42 @@ class RealtimePresenceClient {
                         "Realtime no está conectado; se volverá a intentar.\n$diagnostic",
                         exception
                     )
-                    delay(retryDelayMillis)
-                    retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(MAX_RETRY_DELAY_MILLIS)
+                    delay(jitteredRetryDelayMillis(retryDelayMillis))
+                    retryDelayMillis = nextReconnectDelayMillis(retryDelayMillis, 0L)
                 }
             }
         } finally {
             mutableStatus.value = RealtimePresenceStatus.IDLE
+            socketOwner.compareAndSet(SocketOwner.PERSISTENT, SocketOwner.NONE)
         }
     }
 
     fun close() {
         httpClient.dispatcher.cancelAll()
         httpClient.connectionPool.evictAll()
-        httpClient.dispatcher.executorService.shutdown()
     }
+
+    private fun connectedDurationMillis(connectedAtNanos: Long): Long =
+        if (connectedAtNanos == 0L) {
+            0L
+        } else {
+            (System.nanoTime() - connectedAtNanos).coerceAtLeast(0L) / 1_000_000L
+        }
+
+    private fun jitteredRetryDelayMillis(baseDelayMillis: Long): Long {
+        val minimumDelay = (baseDelayMillis * RETRY_JITTER_MIN_PERCENT / 100L).coerceAtLeast(1L)
+        return Random.nextLong(minimumDelay, baseDelayMillis + 1L)
+    }
+
+    internal fun nextReconnectDelayMillis(
+        currentDelayMillis: Long,
+        connectedForMillis: Long
+    ): Long =
+        if (connectedForMillis >= STABLE_CONNECTION_MILLIS) {
+            INITIAL_RETRY_DELAY_MILLIS
+        } else {
+            (currentDelayMillis * 2).coerceAtMost(MAX_RETRY_DELAY_MILLIS)
+        }
 
     fun closeSocket() {
         socket?.close(1000, "Recovery complete")
@@ -589,6 +662,9 @@ class RealtimePresenceClient {
         accessToken: String,
         onInboundEvent: (RealtimeInboundEvent) -> Unit
     ): Boolean {
+        if (!socketOwner.compareAndSet(SocketOwner.NONE, SocketOwner.RECOVERY)) {
+            return false
+        }
         val opened = CompletableDeferred<Unit>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val socketTask = scope.async {
@@ -608,8 +684,11 @@ class RealtimePresenceClient {
             socketTask.await()
             true
         } finally {
-            socketTask.cancel()
-            scope.cancel()
+            withContext(NonCancellable) {
+                socketTask.cancelAndJoin()
+                scope.cancel()
+                socketOwner.compareAndSet(SocketOwner.RECOVERY, SocketOwner.NONE)
+            }
         }
     }
 
@@ -1270,6 +1349,9 @@ class RealtimePresenceClient {
         const val RECOVERY_DRAIN_TIMEOUT_MILLIS = 5_000L
         const val INITIAL_RETRY_DELAY_MILLIS = 1_000L
         const val MAX_RETRY_DELAY_MILLIS = 30_000L
+        const val STABLE_CONNECTION_MILLIS = 60_000L
+        const val RETRY_JITTER_MIN_PERCENT = 80L
+        const val RECOVERY_OWNER_WAIT_MILLIS = 250L
         const val MAX_DIAGNOSTIC_BODY_BYTES = 4_096L
         const val MAX_DIAGNOSTIC_BODY_CHARS = 4_096
         const val MAX_STACK_TRACE_CHARS = 6_000

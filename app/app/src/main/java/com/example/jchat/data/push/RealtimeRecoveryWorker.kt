@@ -8,17 +8,19 @@ import com.example.jchat.JChatApplication
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.SecureTokenStore
 import com.example.jchat.data.auth.ServerConfigStore
-import com.example.jchat.data.local.SqlCipherChatStore
-import com.example.jchat.data.local.ChatMessagePayload
 import com.example.jchat.data.realtime.RealtimeInboundEvent
-import com.example.jchat.data.realtime.RealtimePresenceClient
-import java.util.Base64
+import com.example.jchat.data.realtime.JChatRealtimeService
+import com.example.jchat.data.realtime.RealtimeDeliveryReceiver
+import kotlinx.coroutines.CancellationException
 
 class RealtimeRecoveryWorker(
     context: Context,
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        if (JChatRealtimeService.isConnectionOwnerActive) {
+            return Result.success()
+        }
         Log.i(TAG, "ANDROID_MESSAGE_SYNC_STARTED")
         val appContext = applicationContext
         NotificationDiagnosticStore.record(
@@ -50,7 +52,8 @@ class RealtimeRecoveryWorker(
             )
             return Result.success()
         }
-        val client = RealtimePresenceClient()
+        val application = appContext as JChatApplication
+        val client = application.realtimePresenceClient
         return try {
             val identity = JChatApi.currentIdentity(serverUrl, sessionToken)
             val deviceId = identity.sessionDeviceId
@@ -64,10 +67,17 @@ class RealtimeRecoveryWorker(
                 return Result.retry()
             }
             val accessToken = JChatApi.realtimeAccessToken(serverUrl, sessionToken, deviceId)
-            val store = (appContext as JChatApplication).localChatStore
+            val store = application.localChatStore
             val recovered = client.recoverOnce(serverUrl, accessToken) { event ->
                 if (event is RealtimeInboundEvent.Delivery) {
-                    receiveDelivery(store, account.id, serverUrl, event, client)
+                    RealtimeDeliveryReceiver.receive(
+                        appContext,
+                        store,
+                        account.id,
+                        serverUrl,
+                        event,
+                        client
+                    )
                 }
             }
             if (recovered) {
@@ -79,6 +89,14 @@ class RealtimeRecoveryWorker(
                     "La sesión de recuperación terminó correctamente."
                 )
                 Result.success()
+            } else if (JChatRealtimeService.isConnectionOwnerActive) {
+                NotificationDiagnosticStore.record(
+                    appContext,
+                    "MESSAGE_RECOVERY",
+                    "SKIPPED",
+                    "El servicio Realtime tomó la conexión persistente."
+                )
+                Result.success()
             } else {
                 NotificationDiagnosticStore.record(
                     appContext,
@@ -88,6 +106,8 @@ class RealtimeRecoveryWorker(
                 )
                 Result.retry()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (exception: Exception) {
             NotificationDiagnosticStore.record(
                 appContext,
@@ -97,94 +117,6 @@ class RealtimeRecoveryWorker(
             )
             Log.w(TAG, "No se pudo recuperar mensajes pendientes.", exception)
             Result.retry()
-        } finally {
-            client.close()
-        }
-    }
-
-    private fun receiveDelivery(
-        store: SqlCipherChatStore,
-        accountId: String,
-        serverOrigin: String,
-        event: RealtimeInboundEvent.Delivery,
-        client: RealtimePresenceClient
-    ) {
-        val conversation = store.conversationForPeerIdentity(accountId, event.senderIdentityId)
-        if (conversation == null) {
-            NotificationDiagnosticStore.record(
-                applicationContext,
-                "MESSAGE_RECOVERY",
-                "BLOCKED",
-                "No se encontró una conversación local para la identidad remitente."
-            )
-            return
-        }
-        val payload = try {
-            Base64.getUrlDecoder().decode(event.encryptedPayload)
-        } catch (exception: IllegalArgumentException) {
-            NotificationDiagnosticStore.record(
-                applicationContext,
-                "MESSAGE_RECOVERY",
-                "ERROR",
-                "El payload recuperado no es Base64URL válido."
-            )
-            return
-        }
-        val plaintext = ChatMessagePayload.displayText(payload)
-        val now = System.currentTimeMillis()
-        val inserted = store.saveMessage(
-            messageId = event.messageId,
-            operationId = event.operationId,
-            conversationId = conversation.id,
-            senderIdentityRef = event.senderIdentityId,
-            senderDeviceId = event.senderDeviceId,
-            createdAt = event.clientCreatedAt ?: now,
-            plaintext = plaintext,
-            encryptedEnvelope = payload,
-            deliveryState = "DELIVERED",
-            isMine = false,
-            clientCreatedAt = event.clientCreatedAt ?: now,
-            senderSequence = event.senderSequence,
-            acceptedAt = event.acceptedAt,
-            deliveredAt = now
-        )
-        NotificationDiagnosticStore.record(
-            applicationContext,
-            "MESSAGE_STORAGE",
-            if (inserted) "STORED" else "DUPLICATE",
-            if (inserted) {
-                "El mensaje se guardó localmente."
-            } else {
-                "El mensaje ya existía localmente y no se insertó de nuevo."
-            }
-        )
-        Log.i(TAG, "ANDROID_MESSAGE_STORED inserted=$inserted")
-        val acknowledged = client.acknowledge(
-            event.messageId,
-            event.senderIdentityId,
-            event.senderDeviceId,
-            event.operationId
-        )
-        NotificationDiagnosticStore.record(
-            applicationContext,
-            "MESSAGE_ACKNOWLEDGMENT",
-            if (acknowledged) "SENT" else "FAILED",
-            if (acknowledged) {
-                "El ACK de recepción se envió por Realtime."
-            } else {
-                "No se pudo enviar el ACK de recepción por Realtime."
-            }
-        )
-        Log.i(TAG, "ANDROID_MESSAGE_ACKNOWLEDGED sent=$acknowledged")
-        if (inserted) {
-            ChatNotificationPublisher.showRecovered(
-                applicationContext,
-                store,
-                serverOrigin,
-                accountId,
-                conversation.id
-            )
-            Log.i(TAG, "ANDROID_NOTIFICATION_PUBLISH_ATTEMPTED")
         }
     }
 

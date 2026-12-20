@@ -1135,6 +1135,7 @@ fun MyProfileScreen(
 internal fun CallScreen(
     route: String,
     callManager: CallManager,
+    answerRequested: Boolean = false,
     onBack: () -> Unit
 ) {
     val videoCall = route.startsWith("video:")
@@ -1152,6 +1153,7 @@ internal fun CallScreen(
         )
     }
     var permissionError by remember { mutableStateOf<String?>(null) }
+    var autoAnswerHandled by remember(callState?.callId) { mutableStateOf(false) }
     val microphonePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -1180,6 +1182,24 @@ internal fun CallScreen(
             } else {
                 microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
+        }
+    }
+    LaunchedEffect(
+        incoming,
+        answerRequested,
+        callState?.callId,
+        callState?.status,
+        microphonePermission
+    ) {
+        if (
+            incoming &&
+            answerRequested &&
+            !autoAnswerHandled &&
+            callState?.status == CallUiStatus.INCOMING_RINGING
+        ) {
+            autoAnswerHandled = true
+            if (microphonePermission) callManager.acceptIncoming()
+            else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 

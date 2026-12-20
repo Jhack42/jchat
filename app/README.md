@@ -110,15 +110,21 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   localmente; las políticas y manifiestos se conservan en SQLCipher. Rust
   mantiene solo metadatos y solicitudes temporales en memoria.
 - Tema claro/oscuro y colores dinámicos.
-- Notificaciones FCM opcionales con recuperación de mensajes pendientes mediante
-  WorkManager. El token se registra en Quarkus asociado a la sesión y dispositivo
-  autorizado. FCM transporta solo identificadores técnicos; Android publica una
-  notificación genérica al recibir el evento y la actualiza con los mensajes
-  entrantes recuperados desde Rust. Las notificaciones se agrupan por servidor,
-  cuenta y conversación, y se cancelan al leer el chat o desactivar sus avisos.
-  La recepción directa por Realtime también actualiza el aviso local después de
-  guardar el mensaje. Si la app está visible, no se muestra una notificación del
-  sistema. Los mensajes E2EE conservan una vista previa genérica.
+- Conexión Realtime en primer y segundo plano mediante un único cliente
+  propiedad del servicio foreground. La notificación persistente refleja si el
+  socket está conectado, conectando o reintentando; cerrar o quitar la actividad
+  de Recientes no cierra deliberadamente el socket. Los reintentos usan backoff
+  exponencial con jitter y vuelven al intervalo inicial después de una conexión
+  estable. Al cerrar sesión o cambiar de servidor, el servicio se detiene.
+- Notificaciones FCM opcionales como señal de recuperación. El token se registra
+  en Quarkus asociado a la sesión y dispositivo autorizado. FCM transporta solo
+  identificadores técnicos; si el servicio foreground no está activo, Android
+  intenta iniciarlo y WorkManager queda como alternativa cuando Android bloquea
+  ese inicio. Los mensajes recibidos con la app en segundo plano se guardan en
+  el almacenamiento local y se confirman por el socket; las notificaciones se
+  agrupan por servidor, cuenta y conversación, y se cancelan al leer el chat o
+  desactivar sus avisos. Si la app está visible, no se muestra una notificación
+  del sistema. Los mensajes E2EE conservan una vista previa genérica.
 
 Para habilitar FCM, coloca el archivo generado por Firebase en
 `app/app/google-services.json` (junto al `build.gradle.kts` del módulo Android)
@@ -126,9 +132,10 @@ y usa un proyecto cuya app Android tenga el identificador `com.example.jchat`.
 El archivo debe estar presente al compilar: si falta, `FCM_ENABLED` queda en
 `false`, no se registra ningún token y no pueden llegar notificaciones remotas.
 El estado se informa en Logcat con la etiqueta `JChatPush`. Sin la configuración,
-la app compila y funciona sin push; tampoco solicita el permiso de notificaciones.
-Con FCM habilitado, Android solicita permiso de notificaciones en Android 13+;
-denegarlo no afecta mensajería ni almacenamiento local.
+la app compila y funciona sin push. En Android 13+, JChat solicita permiso de
+notificaciones para mostrar el estado persistente del servicio y los avisos de
+mensajes; denegarlo no detiene la conexión, pero Android puede no mostrar la
+notificación en el panel habitual.
 La pantalla Ajustes > Notificaciones muestra el estado de FCM, permiso y canal,
 además de un historial local por etapas: recepción FCM, recuperación del mensaje
 y resultado de publicación. También busca avisos de JChat que sigan activos en
@@ -137,18 +144,15 @@ permite consultar desde esta pantalla avisos que ya fueron descartados. El
 botón de prueba publica avisos locales usando conversaciones con mensajes no
 leídos, sin probar el transporte FCM. El historial no guarda tokens ni contenido
 del chat; se puede copiar o limpiar.
-Si el usuario fuerza la detención de la aplicación o restringe su actividad en
-segundo plano, Android puede impedir que el servicio FCM y WorkManager ejecuten
-la recuperación. JChat no promete entrega inmediata en esos casos; al abrir la
-app, el WebSocket vuelve a sincronizar los mensajes pendientes disponibles.
-La entrega en segundo plano usa mensajes FCM exclusivos de datos para que
-Firebase invoque el servicio de recepción; la notificación se crea en Android
-antes de iniciar WorkManager y no incluye texto ni contenido E2EE. Tras recuperar
-los mensajes, Android actualiza el estilo de mensajería y el resumen agrupado.
-Al tocar una notificación, la app abre la conversación correspondiente. Si la
-app está visible, no se muestran notificaciones emergentes. Para verificar una
-notificación push, prueba con la app en segundo plano, permiso concedido y el
-canal «Mensajes» habilitado en los ajustes de Android.
+Android puede suspender o terminar procesos por batería, restricciones del
+fabricante, falta de red o “Forzar detención”. JChat no puede garantizar que el
+socket siga vivo ni que FCM llegue durante una detención forzada; al abrir la
+app, el servicio restablece la conexión y sincroniza los mensajes que Rust aún
+pueda entregar conforme a `NONE` o `RAM`. El FCM de datos no incluye texto ni
+contenido E2EE. Tras recibir mensajes, Android actualiza el estilo de mensajería
+y el resumen agrupado. Al tocar una notificación, la app abre la conversación
+correspondiente. Para probar FCM, usa la app en segundo plano, permiso concedido
+y el canal «Mensajes» habilitado en los ajustes de Android.
 
 La lista de servidores permite guardar y seleccionar instancias, pero **no
 mantiene conexiones simultáneas a todas ellas**.
@@ -194,15 +198,33 @@ por WebRTC con DTLS-SRTP; esto cifra el transporte, pero no equivale a E2EE.
 SDP y candidatos ICE se mantienen en memoria, no se escriben en la base local y
 JChat no los registra deliberadamente en sus logs.
 
+Para llamadas de voz entrantes, Rust conserva la invitación y su vencimiento
+solo en RAM. Si el dispositivo no tiene WebSocket activo, Rust consulta a
+Quarkus por sus dispositivos con FCM registrado y solicita un push de prioridad
+alta con metadatos mínimos (IDs y vencimiento, nunca SDP, ICE ni contenido de
+audio). Al reconectar, Rust vuelve a entregar la invitación autenticada desde
+su registro temporal. Quarkus valida la vinculación activa del dispositivo y
+envía el push sin guardar el estado de la llamada.
+
+Android muestra una notificación de llamada entrante y, al aceptar o iniciar
+una llamada, mantiene el servicio foreground con los tipos de teléfono y
+micrófono permitidos e integra la sesión con Core-Telecom. Esto permite que la
+sesión de voz continúe al minimizar o cerrar la pantalla de la app; el WebSocket
+Realtime sigue siendo la señalización directa con Rust. La entrega en segundo
+plano depende de la configuración de FCM, los permisos y las políticas de
+Android. No se garantiza después de «Forzar detención»; el acceso a pantalla
+completa puede estar restringido y, en ese caso, Android muestra la notificación
+normal. JChat todavía no soporta poner una llamada en espera: si Telecom solicita
+esa transición, la llamada se finaliza para evitar transmitir audio mientras
+Android la considera inactiva.
+
 La configuración actual usa STUN público y no incluye TURN, por lo que la
 conexión directa no está garantizada en redes con NAT/firewalls restrictivos.
-La llamada solo está integrada mientras la app está activa; todavía no hay
-servicio foreground de llamadas, notificación de llamada entrante en segundo
-plano, credenciales TURN, videollamadas ni prueba entre dispositivos físicos.
-Por ello, la voz está implementada en código pero aún no se certifica como
-funcional en producción. `call_connected` es un reporte autenticado del cliente:
-Rust valida participantes y transición, pero no puede verificar el estado real
-del PeerConnection remoto.
+Las videollamadas y las pruebas entre dispositivos físicos siguen pendientes;
+por ello, la voz aún no se certifica como funcional en producción.
+`call_connected` es un reporte autenticado del cliente: Rust valida
+participantes y transición, pero no puede verificar el estado real del
+PeerConnection remoto.
 Durante una llamada activa o terminada, la pantalla incluye «Copiar diagnóstico
 de la llamada». El texto registra estados, eventos de señalización, errores
 Realtime, permisos de micrófono, estados ICE/WebRTC y la configuración de STUN/

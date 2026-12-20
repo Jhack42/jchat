@@ -18,8 +18,8 @@ use crate::{
     },
     profile::{MAX_AVATAR_BYTES, PendingProfileSync, ProfileMetadataRegistry},
     protocol::{
-        CALL_MAX_PAYLOAD_BYTES, CALL_PROTOCOL_VERSION, CallClientEnvelope, CallServerEnvelope,
-        ClientEvent, ServerEvent,
+        CALL_MAX_PAYLOAD_BYTES, CALL_PROTOCOL_VERSION, CallClientEnvelope, CallKind,
+        CallServerEnvelope, ClientEvent, ServerEvent,
     },
 };
 use axum::{
@@ -61,6 +61,25 @@ struct RealtimeAuthorizationResponse {
     authorized: bool,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CallTargetResponse {
+    #[serde(default, rename = "deviceIds")]
+    device_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingCallPushRequest {
+    call_id: Uuid,
+    recipient_identity_id: Uuid,
+    recipient_device_id: Uuid,
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    call_type: &'static str,
+    created_at: u64,
+    expires_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -427,6 +446,39 @@ async fn handle_socket(
         device_id: principal.device_id,
     };
     let _ = outbound.try_send(connected.json());
+    for invitation in state.calls.pending_invitations_for(
+        principal.identity_id,
+        principal.device_id,
+        now_millis(),
+    ) {
+        let envelope = CallClientEnvelope {
+            protocol_version: CALL_PROTOCOL_VERSION,
+            call_id: invitation.call_id,
+            event_id: invitation.event_id,
+            recipient_identity_id: invitation.recipient_identity_id,
+            recipient_device_id: Some(invitation.recipient_device_id),
+            kind: invitation.kind,
+            created_at: invitation.created_at,
+            expires_at: invitation.expires_at,
+        };
+        let event = ServerEvent::CallInvite {
+            envelope: call_server_envelope_from_ids(
+                invitation.sender_identity_id,
+                invitation.sender_device_id,
+                &envelope,
+                Some(invitation.recipient_device_id),
+            ),
+            payload: None,
+        }
+        .json();
+        if outbound.try_send(event).is_err() {
+            tracing::warn!(
+                event = "CALL_INVITATION_REPLAY_BACKPRESSURE",
+                call_id = %invitation.call_id,
+                recipient_device_id = %invitation.recipient_device_id
+            );
+        }
+    }
 
     let mut heartbeat =
         tokio::time::interval(Duration::from_secs(state.settings.heartbeat_seconds));
@@ -705,12 +757,26 @@ fn call_server_envelope(
     envelope: &CallClientEnvelope,
     recipient_device_id: Option<Uuid>,
 ) -> CallServerEnvelope {
+    call_server_envelope_from_ids(
+        principal.identity_id,
+        principal.device_id,
+        envelope,
+        recipient_device_id,
+    )
+}
+
+fn call_server_envelope_from_ids(
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    envelope: &CallClientEnvelope,
+    recipient_device_id: Option<Uuid>,
+) -> CallServerEnvelope {
     CallServerEnvelope {
         protocol_version: envelope.protocol_version,
         call_id: envelope.call_id,
         event_id: envelope.event_id,
-        sender_identity_id: principal.identity_id,
-        sender_device_id: principal.device_id,
+        sender_identity_id,
+        sender_device_id,
         recipient_identity_id: envelope.recipient_identity_id,
         recipient_device_id,
         kind: envelope.kind,
@@ -843,6 +909,255 @@ fn call_error_code(error: crate::call_registry::CallError) -> (&'static str, &'s
     }
 }
 
+async fn dispatch_call_invite(
+    state: AppState,
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    envelope: CallClientEnvelope,
+    payload: Option<serde_json::Value>,
+    outbound: mpsc::Sender<String>,
+) {
+    if envelope.expires_at <= now_millis() {
+        send_call_error(
+            &outbound,
+            "call_protocol_invalid",
+            "La invitación expiró antes de ser procesada",
+        );
+        return;
+    }
+    let connected_devices = if let Some(device_id) = envelope.recipient_device_id {
+        if state
+            .connections
+            .connections_for_device(envelope.recipient_identity_id, device_id)
+            > 0
+        {
+            vec![device_id]
+        } else {
+            Vec::new()
+        }
+    } else {
+        state
+            .connections
+            .device_ids_for_identity(envelope.recipient_identity_id)
+    };
+
+    let push_targets = if envelope.kind == CallKind::Voice {
+        fetch_call_push_targets(&state, &envelope).await
+    } else {
+        Vec::new()
+    };
+    if envelope.expires_at <= now_millis() {
+        send_call_error(
+            &outbound,
+            "call_protocol_invalid",
+            "La invitación expiró antes de ser procesada",
+        );
+        return;
+    }
+    let mut recipient_devices = connected_devices.clone();
+    for device_id in &push_targets {
+        if !recipient_devices.contains(device_id) {
+            recipient_devices.push(*device_id);
+        }
+    }
+    if recipient_devices.is_empty() {
+        send_call_error(
+            &outbound,
+            "call_recipient_offline",
+            "El destinatario no tiene dispositivos conectados",
+        );
+        return;
+    }
+
+    match state.calls.invite(
+        &envelope,
+        sender_identity_id,
+        sender_device_id,
+        recipient_devices,
+    ) {
+        Ok(CallOutcome::Invited {
+            recipient_devices,
+            created_at,
+            expires_at,
+        }) => {
+            let mut routed_envelope = envelope.clone();
+            routed_envelope.created_at = created_at;
+            routed_envelope.expires_at = expires_at;
+            for recipient_device_id in &recipient_devices {
+                if state.connections.connections_for_device(
+                    routed_envelope.recipient_identity_id,
+                    *recipient_device_id,
+                ) == 0
+                {
+                    continue;
+                }
+                let event = ServerEvent::CallInvite {
+                    envelope: call_server_envelope_from_ids(
+                        sender_identity_id,
+                        sender_device_id,
+                        &routed_envelope,
+                        Some(*recipient_device_id),
+                    ),
+                    payload: payload.clone(),
+                }
+                .json();
+                state.connections.deliver(
+                    routed_envelope.recipient_identity_id,
+                    *recipient_device_id,
+                    &event,
+                );
+            }
+            if envelope.kind == CallKind::Voice {
+                for recipient_device_id in push_targets {
+                    if state
+                        .connections
+                        .connections_for_device(envelope.recipient_identity_id, recipient_device_id)
+                        == 0
+                    {
+                        notify_incoming_call(
+                            state.clone(),
+                            &routed_envelope,
+                            sender_identity_id,
+                            sender_device_id,
+                            recipient_device_id,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(_) => send_call_error(
+            &outbound,
+            "call_invalid_state",
+            "No se pudo crear la invitación",
+        ),
+        Err(error) => {
+            let (code, message) = call_error_code(error);
+            send_call_error(&outbound, code, message);
+        }
+    }
+}
+
+async fn fetch_call_push_targets(state: &AppState, envelope: &CallClientEnvelope) -> Vec<Uuid> {
+    let Some(token) = state.settings.admin_token.clone() else {
+        return Vec::new();
+    };
+    let url = format!(
+        "{}/api/internal/realtime/call-targets",
+        state.settings.notification_base_url.trim_end_matches('/')
+    );
+    let response = state
+        .notification_client
+        .post(url)
+        .timeout(Duration::from_secs(3))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "identityId": envelope.recipient_identity_id,
+            "deviceId": envelope.recipient_device_id
+        }))
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            tracing::warn!(
+                event = "CALL_PUSH_TARGETS_REJECTED",
+                status = response.status().as_u16()
+            );
+            return Vec::new();
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "CALL_PUSH_TARGETS_UNAVAILABLE",
+                error = %error
+            );
+            return Vec::new();
+        }
+    };
+    match response.json::<CallTargetResponse>().await {
+        Ok(targets) => targets
+            .device_ids
+            .into_iter()
+            .filter(|device_id| {
+                !device_id.is_nil()
+                    && envelope
+                        .recipient_device_id
+                        .is_none_or(|requested| requested == *device_id)
+            })
+            .take(64)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(
+                event = "CALL_PUSH_TARGETS_INVALID",
+                error = %error
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn notify_incoming_call(
+    state: AppState,
+    envelope: &CallClientEnvelope,
+    sender_identity_id: Uuid,
+    sender_device_id: Uuid,
+    recipient_device_id: Uuid,
+) {
+    let Some(token) = state.settings.admin_token.clone() else {
+        return;
+    };
+    let url = format!(
+        "{}/api/internal/realtime/call-pending",
+        state.settings.notification_base_url.trim_end_matches('/')
+    );
+    let call_id = envelope.call_id;
+    let recipient_identity_id = envelope.recipient_identity_id;
+    let created_at = envelope.created_at;
+    let expires_at = envelope.expires_at;
+    let request = IncomingCallPushRequest {
+        call_id,
+        recipient_identity_id,
+        recipient_device_id,
+        sender_identity_id,
+        sender_device_id,
+        call_type: "VOICE",
+        created_at,
+        expires_at,
+    };
+    tokio::spawn(async move {
+        let response = state
+            .notification_client
+            .post(url)
+            .timeout(Duration::from_secs(3))
+            .bearer_auth(token)
+            .json(&request)
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => {
+                tracing::info!(
+                    event = "CALL_PUSH_DISPATCHED",
+                    call_id = %call_id,
+                    recipient_identity_id = %recipient_identity_id
+                );
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    event = "CALL_PUSH_REJECTED",
+                    call_id = %call_id,
+                    status = response.status().as_u16()
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "CALL_PUSH_UNAVAILABLE",
+                    call_id = %call_id,
+                    error = %error
+                );
+            }
+        }
+    });
+}
+
 fn handle_call_event(
     state: &AppState,
     principal: &Principal,
@@ -893,70 +1208,23 @@ fn handle_call_event(
 
     match event_name {
         "call_invite" => {
-            let recipient_devices = if let Some(device_id) = envelope.recipient_device_id {
-                if state
-                    .connections
-                    .connections_for_device(envelope.recipient_identity_id, device_id)
-                    == 0
-                {
-                    Vec::new()
-                } else {
-                    vec![device_id]
-                }
-            } else {
-                state
-                    .connections
-                    .device_ids_for_identity(envelope.recipient_identity_id)
-            };
-            if recipient_devices.is_empty() {
-                send_call_error(
+            let state = state.clone();
+            let envelope = envelope.clone();
+            let payload = payload.clone();
+            let outbound = outbound.clone();
+            let sender_identity_id = principal.identity_id;
+            let sender_device_id = principal.device_id;
+            tokio::spawn(async move {
+                dispatch_call_invite(
+                    state,
+                    sender_identity_id,
+                    sender_device_id,
+                    envelope,
+                    payload,
                     outbound,
-                    "call_recipient_offline",
-                    "El destinatario no tiene dispositivos conectados",
-                );
-                return;
-            }
-            match state.calls.invite(
-                &envelope,
-                principal.identity_id,
-                principal.device_id,
-                recipient_devices.clone(),
-            ) {
-                Ok(CallOutcome::Invited {
-                    recipient_devices,
-                    created_at,
-                    expires_at,
-                }) => {
-                    let mut routed_envelope = envelope.clone();
-                    routed_envelope.created_at = created_at;
-                    routed_envelope.expires_at = expires_at;
-                    for recipient_device_id in recipient_devices {
-                        let event = ServerEvent::CallInvite {
-                            envelope: call_server_envelope(
-                                principal,
-                                &routed_envelope,
-                                Some(recipient_device_id),
-                            ),
-                            payload: payload.clone(),
-                        }
-                        .json();
-                        state.connections.deliver(
-                            routed_envelope.recipient_identity_id,
-                            recipient_device_id,
-                            &event,
-                        );
-                    }
-                }
-                Ok(_) => send_call_error(
-                    outbound,
-                    "call_invalid_state",
-                    "No se pudo crear la invitación",
-                ),
-                Err(error) => {
-                    let (code, message) = call_error_code(error);
-                    send_call_error(outbound, code, message);
-                }
-            }
+                )
+                .await;
+            });
         }
         "call_ringing" => {
             match state
@@ -3680,8 +3948,9 @@ fn history_block_hash_matches(payload: &[u8], expected_hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthorizationOutcome, MESSAGE_DELETE_WINDOW_MILLIS, RealtimeAuthorizationRequest,
-        RealtimeAuthorizationResponse, admin_error, bearer_token, classify_authorization_response,
+        AuthorizationOutcome, CallTargetResponse, IncomingCallPushRequest,
+        MESSAGE_DELETE_WINDOW_MILLIS, RealtimeAuthorizationRequest, RealtimeAuthorizationResponse,
+        admin_error, bearer_token, classify_authorization_response,
         fanout_message_to_connected_devices, fanout_message_to_sender_devices,
         has_valid_admin_bearer, history_block_hash_matches, is_within_message_delete_window,
     };
@@ -3722,6 +3991,41 @@ mod tests {
             3,
         ));
         receiver
+    }
+
+    #[test]
+    fn incoming_call_push_contract_contains_only_call_routing_metadata() {
+        let call_id = Uuid::new_v4();
+        let request = IncomingCallPushRequest {
+            call_id,
+            recipient_identity_id: Uuid::new_v4(),
+            recipient_device_id: Uuid::new_v4(),
+            sender_identity_id: Uuid::new_v4(),
+            sender_device_id: Uuid::new_v4(),
+            call_type: "VOICE",
+            created_at: 1_700_000_000_000,
+            expires_at: 1_700_000_030_000,
+        };
+        let value = serde_json::to_value(request).expect("serializable push request");
+        let object = value.as_object().expect("push request object");
+        assert_eq!(object.len(), 8);
+        assert_eq!(value["callId"], call_id.to_string());
+        assert_eq!(value["callType"], "VOICE");
+        assert_eq!(value["createdAt"], 1_700_000_000_000u64);
+        assert_eq!(value["expiresAt"], 1_700_000_030_000u64);
+        assert!(value.get("payload").is_none());
+        assert!(value.get("sdp").is_none());
+        assert!(value.get("ice").is_none());
+    }
+
+    #[test]
+    fn call_target_response_accepts_backend_camel_case() {
+        let device_id = Uuid::new_v4();
+        let response: CallTargetResponse = serde_json::from_value(serde_json::json!({
+            "deviceIds": [device_id]
+        }))
+        .expect("backend target response");
+        assert_eq!(response.device_ids, vec![device_id]);
     }
 
     #[test]

@@ -9,6 +9,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
+import com.example.jchat.JChatApplication
 import com.example.jchat.data.local.LocalConversation
 import com.example.jchat.data.local.LocalFileTransfer
 import com.example.jchat.data.local.AudioTransferMode
@@ -32,6 +33,8 @@ import com.example.jchat.data.local.LocalHistoryTransfer
 import com.example.jchat.data.local.LocalHistoryTransferBlock
 import com.example.jchat.data.local.CallAccessRule
 import com.example.jchat.data.call.CallSignalingClient
+import com.example.jchat.data.push.CallNotificationPublisher
+import com.example.jchat.data.push.IncomingCallPush
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.IdentityKeyService
@@ -39,6 +42,7 @@ import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.auth.RealtimeMessagePolicy
 import com.example.jchat.data.auth.ServerConfigStore
 import com.example.jchat.data.realtime.RealtimeInboundEvent
+import com.example.jchat.data.realtime.RealtimeConnectionState
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
 import com.example.jchat.data.realtime.CallEventType
@@ -70,8 +74,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -157,6 +164,11 @@ private data class CallRuleScope(
 )
 
 class AppViewModel : ViewModel(), CallSignalingClient {
+    private val callEventScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var callSessionRetained = false
+    @Volatile
+    private var viewModelWasCleared = false
     private var chatStore: SqlCipherChatStore? = null
     private var appContext: Context? = null
     private var localProfilePhotoStore: LocalProfilePhotoStore? = null
@@ -1396,12 +1408,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 ) {
                     Log.w(TAG, "No se pudo responder ocupado a una segunda llamada.")
                 }
+                appContext?.let { CallNotificationPublisher.cancel(it, signal.callId) }
                 return
             }
             if (realtimeClient?.sendCallResponse(CallEventType.RINGING, signal) != true) {
                 Log.w(TAG, "No se pudo confirmar la invitación autorizada.")
+                appContext?.let { CallNotificationPublisher.cancel(it, signal.callId) }
                 return
             }
+            publishIncomingCallNotification(signal)
             _activeCallSignal.value = signal
             _callSignals.tryEmit(signal)
             return
@@ -1416,6 +1431,19 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         val activeCall = _activeCallSignal.value ?: return
         if (activeCall.callId != signal.callId) return
 
+        if (
+            signal.type in setOf(
+                CallEventType.ACCEPT,
+                CallEventType.REJECT,
+                CallEventType.BUSY,
+                CallEventType.END,
+                CallEventType.CANCEL,
+                CallEventType.TIMEOUT,
+                CallEventType.INVITATION_CANCELLED
+            )
+        ) {
+            appContext?.let { CallNotificationPublisher.cancel(it, signal.callId) }
+        }
         _callSignals.tryEmit(signal)
         _activeCallSignal.value = if (
             signal.type in setOf(
@@ -1434,6 +1462,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     }
 
     private fun rejectCallInvite(signal: CallSignal, reason: String = "unavailable") {
+        appContext?.let { CallNotificationPublisher.cancel(it, signal.callId) }
         val unavailable = JSONObject().put("reason", reason)
         if (realtimeClient?.sendCallResponse(
                 CallEventType.REJECT,
@@ -1442,6 +1471,39 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             ) != true
         ) {
             Log.w(TAG, "No se pudo enviar el rechazo automático de llamada.")
+        }
+    }
+
+    private fun publishIncomingCallNotification(signal: CallSignal) {
+        val context = appContext ?: return
+        val application = context.applicationContext as? JChatApplication ?: return
+        if (application.isForeground) return
+        try {
+            CallNotificationPublisher.showIncoming(
+                context,
+                IncomingCallPush(
+                    callId = signal.callId,
+                    senderIdentityId = signal.senderIdentityId,
+                    recipientIdentityId = signal.recipientIdentityId,
+                    recipientDeviceId = signal.recipientDeviceId,
+                    callType = signal.kind.wireValue,
+                    expiresAt = signal.expiresAt
+                )
+            )
+            NotificationDiagnosticStore.record(
+                context,
+                "CALL_NOTIFICATION",
+                "PUBLISHED",
+                "Se publicó una llamada entrante autorizada."
+            )
+        } catch (exception: Exception) {
+            NotificationDiagnosticStore.record(
+                context,
+                "CALL_NOTIFICATION",
+                "ERROR",
+                "Falló la notificación de llamada: ${exception.javaClass.simpleName}."
+            )
+            Log.e(TAG, "No se pudo notificar una llamada entrante.", exception)
         }
     }
 
@@ -3237,6 +3299,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         realtimeClient = client
         realtimeRemoteUserId = remoteUserId
         onRealtimeSessionTokenUpdated = onSessionTokenUpdated
+        if (client.status.value.state == RealtimeConnectionState.CONNECTED) {
+            onRealtimeConnected()
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureLocalRealtimeIdentity()
@@ -3262,6 +3327,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         resumePendingFileTransfers()
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                activeAccountId?.let { accountId ->
+                    chatStore?.let { refreshActiveConversation(it, accountId) }
+                }
                 ensureLocalRealtimeIdentity()
                 activeAccountId?.let { accountId ->
                     purgeSelfConversations(requireNotNull(chatStore), accountId)
@@ -3961,7 +4029,12 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     }
 
     fun onRealtimeEvent(event: RealtimeInboundEvent) {
-        viewModelScope.launch(Dispatchers.IO) {
+        val scope = if (event is RealtimeInboundEvent.CallEvent) {
+            callEventScope
+        } else {
+            viewModelScope
+        }
+        scope.launch(Dispatchers.IO) {
             var eventStore: SqlCipherChatStore? = null
             var eventAccountId: String? = null
             try {
@@ -4040,6 +4113,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                                 )
                             }
                         }
+
                     }
                     is RealtimeInboundEvent.CallEvent -> {
                         handleCallSignal(store, accountId, event.signal)
@@ -4450,6 +4524,21 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 Log.w(TAG, "No se pudo procesar un evento Realtime.", exception)
             }
         }
+    }
+
+    fun retainCallSession() {
+        callSessionRetained = true
+    }
+
+    fun releaseCallSession() {
+        callSessionRetained = false
+        if (viewModelWasCleared) callEventScope.cancel()
+    }
+
+    override fun onCleared() {
+        viewModelWasCleared = true
+        if (!callSessionRetained) callEventScope.cancel()
+        super.onCleared()
     }
 
     fun markVisibleMessagesRead(

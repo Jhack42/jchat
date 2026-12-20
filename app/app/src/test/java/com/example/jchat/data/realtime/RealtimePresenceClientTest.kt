@@ -138,6 +138,22 @@ class RealtimePresenceClientTest {
     }
 
     @Test
+    fun reconnectDelayUsesBackoffForShortConnectionsAndResetsAfterStableConnections() {
+        assertEquals(
+            2_000L,
+            client.nextReconnectDelayMillis(1_000L, 10_000L)
+        )
+        assertEquals(
+            30_000L,
+            client.nextReconnectDelayMillis(20_000L, 10_000L)
+        )
+        assertEquals(
+            1_000L,
+            client.nextReconnectDelayMillis(30_000L, 60_000L)
+        )
+    }
+
+    @Test
     fun parsesEphemeralMessageDeletionAndRecipientAcknowledgment() {
         val deletion = client.parseInboundEvent(
             """{"type":"message_deleted","message_id":"00000000-0000-4000-8000-000000000001","conversation_id":"conversation-1","sender_identity_id":"00000000-0000-4000-8000-000000000002","sender_device_id":"00000000-0000-4000-8000-000000000003","recipient_identity_id":"00000000-0000-4000-8000-000000000004","client_created_at":1700000000000,"deleted_at":1700000000100}"""
