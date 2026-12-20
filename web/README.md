@@ -3,88 +3,149 @@
 Interfaz web de JChat construida con Next.js App Router, TypeScript y Tailwind
 CSS.
 
-## Desarrollo
+## Arquitectura y separación
 
-Configura en `web/.env` el origen de NGINX:
+Android, la web y el backend son clientes y procesos independientes. Android no
+carga ni llama a Next.js. Next.js tampoco es el backend de la app: los datos de
+cuentas, identidades y chats se consultan en Quarkus; los eventos en tiempo real
+se transportan mediante Realtime (Rust). Ningún cliente debe depender del otro
+cliente para acceder a estos servicios.
+
+NGINX es el punto de entrada compartido y mantiene estas rutas:
+
+- `/` envía la web y sus rutas al proceso Next.js en `127.0.0.1:3016`.
+- `/bak/` envía al backend Quarkus en `127.0.0.1:9016`, quitando únicamente el
+  prefijo `/bak/`.
+- `/nginx/` abre el panel de diagnóstico.
+- `/ws` envía la conexión WebSocket a Realtime (Rust) en `127.0.0.1:9020`.
+
+NGINX no define una ruta independiente `/api`. Las solicitudes web a `/api/...`
+son Route Handlers de Next.js porque llegan por la ruta web `/`. Cuando un
+Route Handler necesita el backend, el servidor Next.js llama al origen NGINX
+usando `/bak/` más la ruta definida por Quarkus. Por ejemplo, el endpoint
+Quarkus `/api/auth/login` se solicita a NGINX como `/bak/api/auth/login`;
+NGINX quita `/bak/` y reenvía `/api/auth/login` a Quarkus.
+
+Android usa el mismo prefijo `/bak/` para llamar directamente al backend y
+`/ws` para Realtime. No pasa por Next.js. La web y Android pueden intercambiar
+información solo a través de Quarkus o Realtime. Si Next.js se cae, Android
+puede seguir usando esos servicios mientras NGINX, Quarkus y Realtime estén
+disponibles; una caída de esos servicios compartidos sí afecta a ambos.
+
+El navegador usa `/ws` a través de NGINX para Realtime; no se conecta al puerto
+Rust directamente. Los Route Handlers de Next.js obtienen del backend los datos
+de sesión y los tokens que necesita el flujo web.
+
+## Configuración
+
+Configura `web/.env` con el origen de NGINX al que puede acceder el proceso
+Next.js:
 
 ```env
 NGINX_API_URL=http://127.0.0.1:8080
 ```
 
-La variable solo se usa en el servidor Next.js y no se expone al navegador.
-Next.js envía las peticiones de backend a `/bak/api/...` en NGINX; NGINX quita
-`/bak` y las reenvía a Quarkus en `9016`. El valor de la variable es el origen,
-sin `/bak` ni `/api`. Las rutas de la web como `/api/admin/realtime/*` siguen
-siendo Route Handlers de Next.js. Para Rust, NGINX conserva `/ws` para el
-WebSocket y quita ese prefijo de `/ws/{ruta Rust}` antes de reenviar a
-`9020`; la web nunca se conecta directamente a Quarkus ni a Rust.
-El Route Handler `/api/auth/login` reenvía las credenciales a
-`/api/auth/login` del backend y conserva la cookie HttpOnly de sesión.
-El registro se envía desde `/register` a `/api/auth/register`; la asignación del
-rol inicial se decide en Quarkus. Los mensajes de autenticación usan Sileo.
-La respuesta del registro incluye `message`, `notificationTitle`, `accountStatus`,
-`emailSent` y `emailStatus` (`sent`, `failed` o `unknown`); la notificación
-muestra el título y el mensaje devueltos por el backend. `unknown` significa
-que SMTP no confirmó la aceptación y el correo podría haberse entregado.
-Desde el diálogo de verificación se puede solicitar que el correo se envíe
-varias veces. Cada reenvío genera un token nuevo, por lo que solo el enlace
-más reciente seguirá vigente.
-Los iconos de la interfaz se implementan con `lucide-react`. El indicador del
-login consulta `/api/auth/check` mediante `/api/status` cada 30 segundos y
-muestra el estado de conexión sin requerir una sesión. El inicio de sesión
-muestra primero un QR temporal; el acceso por correo y contraseña sigue
-disponible como alternativa. El QR se aprueba únicamente desde una sesión
-autenticada de la app móvil de JChat y se intercambia por una cookie HttpOnly
-de un solo uso. La cookie temporal de consulta permanece HttpOnly y dura dos
-minutos.
+La variable se usa solo en el servidor Next.js, no se expone al navegador y
+debe ser el origen sin ruta adicional: no agregues `/bak` ni una ruta del
+backend. El código construye las solicitudes hacia Quarkus con el prefijo
+`/bak/`. Si Next.js y NGINX están en máquinas distintas, reemplaza
+`127.0.0.1` por la dirección alcanzable de NGINX.
 
-Ejecuta el servidor de desarrollo desde esta carpeta:
+Para desarrollo local:
 
 ```bash
+pnpm install
 pnpm dev
 ```
 
-Next.js escucha en `http://localhost:3016/` y se ejecuta por separado de NGINX.
-NGINX escucha en `http://localhost:8080` y publica la web en `/`, el panel en
-`/nginx/`, el backend en `/bak/` y el gateway en `/ws/`.
-En desarrollo, `jchat.jakdev.com` y las IP `192.168.1.43` y `192.168.1.51` están
-permitidas en `next.config.ts` para que Next.js acepte los recursos y el
-WebSocket HMR desde el mismo dominio público o desde la LAN. Si cambia la IP
-usada para abrir el servidor de desarrollo, agrégala a `allowedDevOrigins` y
-reinicia `pnpm dev`.
+Next.js escucha en `http://localhost:3016/`. NGINX escucha en
+`http://localhost:8080/` y publica la web, el backend, el panel y Realtime en
+sus prefijos correspondientes. `pnpm dev` es para desarrollo: activa HMR y no
+debe usarse como servidor público de producción. Para producción ejecuta:
 
-## Rutas
+```bash
+pnpm build
+pnpm start
+```
 
-El App Router convierte cada carpeta que contiene `page.tsx` en una ruta:
+En desarrollo, `jchat.jakdev.com` y las IP `192.168.1.43` y `192.168.1.51`
+están permitidas en `next.config.ts` para recursos y HMR desde la LAN. Si
+cambia la IP usada para abrir el servidor de desarrollo, actualiza
+`allowedDevOrigins` y reinicia `pnpm dev`. Los mensajes del navegador sobre
+`/_next/hmr` indican que está conectado al servidor de desarrollo, no al modo
+de producción.
 
-- `src/app/page.tsx` → `/`
-- `src/app/login/page.tsx` → `/login`
-- `src/app/register/page.tsx` → `/register`
-- `src/app/dashboard/messages/page.tsx` → `/dashboard/messages`
-- `src/app/dashboard/contacts/page.tsx` → `/dashboard/contacts`
-- `src/app/dashboard/files/page.tsx` → `/dashboard/files`
-- `src/app/dashboard/settings/page.tsx` → `/dashboard/settings`
-- `src/app/admin/settings/backup/page.tsx` → `/admin/settings/backup`
-- `src/app/admin/realtime/page.tsx` → `/admin/realtime` (solo administradores)
+## Páginas implementadas
 
-Los archivos `route.ts` definen endpoints HTTP, no páginas. Por ejemplo,
-`src/app/api/auth/login/route.ts` implementa `/api/auth/login` y
-`src/app/api/auth/register/route.ts` implementa `/api/auth/register`.
-La página `/` es el inicio privado de JChat: valida la sesión con el backend y
-redirige a `/login` cuando no existe o ya no es válida. Tras iniciar sesión se
-abre `/`. El shell compartido de `src/components/layout` reúne la barra
-superior, navegación lateral y contenido; cada módulo vive en su propia ruta
-bajo `/dashboard` y hereda la misma protección de sesión.
-La sección `/admin/realtime` requiere `ROLE_ADMIN`, consulta Quarkus a través
-de Route Handlers protegidos y actualiza cada cinco segundos. El flujo es
-navegador → Next.js → Route Handler → NGINX `/bak/api/...` → Quarkus → Rust.
-Quarkus consulta el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
+El App Router convierte cada carpeta que contiene `page.tsx` en una página:
+
+- `src/app/page.tsx` → `/` (inicio privado; requiere sesión).
+- `src/app/login/page.tsx` → `/login`.
+- `src/app/register/page.tsx` → `/register`.
+- `src/app/email-redirect/page.tsx` → `/email-redirect`.
+- `src/app/dashboard/page.tsx` → `/dashboard` (redirige a `/`).
+- `src/app/admin/page.tsx` → `/admin`.
+- `src/app/admin/user/page.tsx` → `/admin/user`.
+- `src/app/admin/confederados/page.tsx` → `/admin/confederados`.
+- `src/app/admin/realtime/page.tsx` → `/admin/realtime`.
+- `src/app/admin/settings/backup/page.tsx` → `/admin/settings/backup`.
+- `src/app/admin/settings/google/page.tsx` → `/admin/settings/google`.
+- `src/app/admin/settings/qr/page.tsx` → `/admin/settings/qr`.
+- `src/app/admin/settings/server-profile/page.tsx` →
+  `/admin/settings/server-profile`.
+- `src/app/admin/settings/smtp/page.tsx` → `/admin/settings/smtp`.
+
+En el código actual no hay páginas para `/dashboard/contacts`,
+`/dashboard/files`, `/dashboard/messages` ni `/dashboard/settings`. Si el
+navegador solicita esas rutas, Next.js responde 404. Los enlaces actuales de
+`ChatHome` a contactos y archivos apuntan a destinos que todavía no existen;
+Next.js puede solicitar esas rutas al precargarlas. No son páginas disponibles
+hasta que se implementen.
+
+## Route Handlers y comunicación con el backend
+
+Los archivos `src/app/api/**/route.ts` son endpoints HTTP de Next.js, no páginas
+ni rutas directas de NGINX a Quarkus. Por ejemplo, el navegador envía el login
+a `/api/auth/login`; el Route Handler de Next.js reenvía la solicitud al
+backend mediante NGINX y conserva la cookie HttpOnly de sesión.
+
+El registro web parte de `/register`; Quarkus decide el rol inicial. La
+respuesta incluye `message`, `notificationTitle`, `accountStatus`, `emailSent`
+y `emailStatus` (`sent`, `failed` o `unknown`). `unknown` significa que SMTP no
+confirmó la aceptación y el correo podría haberse entregado. Desde el diálogo
+de verificación se puede solicitar un reenvío; cada reenvío genera un token
+nuevo y solo el enlace más reciente sigue vigente.
+
+El login muestra primero un QR temporal; el acceso por correo y contraseña
+permanece disponible como alternativa. La app móvil aprueba el QR. Next.js
+intercambia el resultado por una cookie HttpOnly de un solo uso, y la cookie
+temporal de consulta permanece HttpOnly durante dos minutos.
+
+La sección `/admin/realtime` requiere `ROLE_ADMIN`, consulta Quarkus por medio
+de Route Handlers protegidos y actualiza cada cinco segundos. Quarkus consulta
+el gateway Rust con `REALTIME_ADMIN_TOKEN`; véase
 [`../realtime/README.md`](../realtime/README.md) para configurarlo. La tabla
-solo muestra metadatos que Rust obtiene del JWT validado y del ciclo de vida
-del socket; no incluye direcciones IP. La cabecera muestra indicadores
-independientes: Backend comprueba `/api/status` a través de NGINX y Rust
-comprueba el status administrativo completo de Quarkus hacia el gateway.
-`src/app/api/auth/resend-verification/route.ts` implementa el reenvío del
-correo mediante `POST /api/auth/resend-verification` del backend.
-Las rutas `src/app/api/auth/qr/*` actúan como proxy del flujo QR y no exponen
-el secreto de consulta del navegador al JavaScript del cliente.
+muestra metadatos obtenidos del JWT validado y del ciclo de vida del socket;
+no muestra direcciones IP.
+
+## Diagnóstico de los errores del navegador
+
+- `404` en `/dashboard/contacts` o `/dashboard/files`: esas páginas no existen
+  en el código actual. Es un problema de rutas de la web, no de NGINX ni de
+  Quarkus.
+- `502` en `/api/status` o en un Route Handler: Next.js no pudo completar la
+  llamada al backend. Comprueba que `NGINX_API_URL` sea alcanzable desde el
+  proceso Next.js, que NGINX esté activo y que Quarkus responda mediante
+  `/bak/`.
+- `401` al consultar `/api/auth/qr/status`: el desafío QR ya no es válido o
+  expiró; inicia un flujo con un QR nuevo.
+- `500` o `409` en el registro del dispositivo web: el Route Handler recibió
+  un error del backend. El código HTTP por sí solo no revela la causa; revisa
+  el cuerpo JSON de la respuesta y los logs de Quarkus.
+- El aviso de Next.js sobre `Date.now()` durante prerenderizado es un problema
+  de renderizado de Next.js, no una regla de NGINX. Verifica primero con
+  `pnpm build` y `pnpm start`; los mensajes de HMR solo corresponden a
+  `pnpm dev`.
+
+Los iconos de la interfaz se implementan con `lucide-react`; los mensajes de
+autenticación usan Sileo.

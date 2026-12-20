@@ -203,12 +203,12 @@
         <article class="service-card" id="backend-card">
             <div class="service-top">
                 <div>
-                    <div class="service-kind">API</div>
+                    <div class="service-kind">Backend</div>
                     <h3 class="service-name">Quarkus Backend</h3>
                 </div>
                 <span class="state" id="backend-state" data-state="checking"><span class="dot"></span><span>Comprobando</span></span>
             </div>
-            <p class="service-detail" id="backend-detail">Consultando la ruta de API.</p>
+            <p class="service-detail" id="backend-detail">Comprobando Quarkus en el puerto 9016.</p>
             <div class="route-label">Destino</div>
             <div class="route-value">/bak/* → 127.0.0.1:9016</div>
         </article>
@@ -241,7 +241,7 @@
         <div class="route-row"><span class="route-path">/ws/{ruta Rust}</span><span class="route-target">Rust · NGINX quita /ws · 127.0.0.1:9020</span></div>
     </section>
 
-    <p class="footnote">NGINX envía la web (incluidas sus rutas /api/* de Next.js) por /. Android y Next.js acceden a Quarkus mediante /bak/api/*; NGINX elimina /bak antes de reenviar. /ws conserva el WebSocket y /ws/{ruta Rust} llega a Rust sin el prefijo. La sonda de API valida conectividad, no la salud de la base de datos.</p>
+    <p class="footnote">NGINX mantiene separados los servicios: / envía la web a Next.js, /bak envía al backend y /ws a Realtime. Android accede directamente al backend por /bak y no depende de Next.js. NGINX quita /bak antes de reenviar; la sonda de Quarkus solo comprueba conectividad.</p>
 </main>
 <script>
     const refreshButton = document.getElementById("refresh");
@@ -287,11 +287,10 @@
                 showResult("backend", "offline", "No disponible", `NGINX respondió HTTP ${response.status}; revisa Quarkus en el puerto 9016.`);
             } else if (response.status >= 500) {
                 showResult("backend", "warning", "Con error", `El upstream respondió HTTP ${response.status}.`);
+            } else if (response.ok) {
+                showResult("backend", "online", "Alcanzable", "Quarkus respondió en /hello.");
             } else {
-                const detail = response.status === 404
-                    ? "Quarkus respondió por el proxy interno; la ruta de sonda devuelve 404."
-                    : `Quarkus respondió HTTP ${response.status}.`;
-                showResult("backend", "online", "Alcanzable", detail);
+                showResult("backend", "warning", "Con error", `Quarkus respondió HTTP ${response.status}.`);
             }
         } catch {
             showResult("backend", "offline", "Sin respuesta", "No se pudo consultar Quarkus en el puerto 9016.");

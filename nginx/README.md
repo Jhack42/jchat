@@ -1,34 +1,47 @@
 # NGINX para JChat
 
-Esta configuracion independiente vive en `nginx/` y enruta:
+## Separación de los proyectos
 
-- `/` reenvía la aplicación Next.js a `127.0.0.1:3016`; sus rutas web `/api/...`
-  también llegan a Next.js por esta ruta general.
-- El proxy de la web conserva `Upgrade` y `Connection` para el HMR de Next.js.
-- `/nginx/` sirve el panel de estado `html/index.html`.
-- `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
-  reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
-  `/api/auth/login`.
-- Android usa `/bak/api/{ruta}` para acceder a la API de Quarkus. NGINX no tiene
-  una ruta pública especial `/api`; el prefijo `/bak` es el único acceso de la
-  app al backend.
-- La web solicita el perfil público mediante `/bak/api/public/server-profile`
-  y su imagen mediante `/bak/api/public/server-profile/image`; ambas rutas
-  llegan a Quarkus sin el prefijo `/bak`.
-- `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
-  `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
-- Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
-  esta disponible en `/nginx/`, con sus sondas bajo `/nginx/health/`.
+Android, Next.js y el backend son proyectos y procesos separados. Android no
+carga páginas ni llama a rutas de Next.js. Next.js tampoco es el backend de la
+app: si un cliente necesita datos de chats u otra información, se comunica con
+Quarkus o con Realtime. Así, una caída de Next.js no corta la comunicación de
+Android con esos servicios.
+
+NGINX es solo la puerta de entrada y mantiene estos cuatro destinos:
+
+- `/` envía la web y sus rutas al proceso Next.js en `127.0.0.1:3016`.
+- `/bak/` envía al backend Quarkus en `127.0.0.1:9016`. NGINX quita únicamente
+  el prefijo `/bak/` y reenvía el resto sin interpretarlo.
+- `/nginx/` muestra el panel de diagnóstico; sus comprobaciones están bajo
+  `/nginx/health/`.
+- `/ws` y `/ws/{ruta}` envían a Realtime (Rust) en `127.0.0.1:9020`.
+
+**NGINX no define ni tiene una ruta `/api` independiente.** Por ejemplo, si
+Quarkus define un endpoint `/api/identities/current`, el cliente lo solicita
+como `/bak/api/identities/current`; NGINX elimina `/bak/` y Quarkus recibe
+`/api/identities/current`. El segmento `api` pertenece al endpoint del backend,
+no a una regla de NGINX.
+
+Si una solicitud llega como `/api/...` sin `/bak`, NGINX no la envía a
+Quarkus: la ubicación general `/` la manda a Next.js. Para llegar al backend,
+siempre hay que usar `/bak/` delante de la ruta que defina Quarkus.
+
+Android usa el origen de NGINX con `/bak/` para todas sus llamadas HTTP al
+backend y `/ws` para Realtime. La web puede pedir datos al backend desde su
+proceso Next.js usando también `/bak/`, pero esa comunicación es independiente
+de Android. NGINX no comparte sesiones ni mezcla los procesos.
+
+Esta configuracion independiente vive en `nginx/`. La configuracion principal
+es `conf/nginx.conf`; incluye el sitio en `sites/jchat.conf`. El `map` esta en
+contexto `http`, fuera de `server`. Los PID, logs y temporales usan rutas
+relativas al prefijo de este directorio. Los scripts siempre pasan ese prefijo,
+asi que no hace falta ejecutar NGINX desde su directorio de instalacion ni
+agregarlo al `PATH` en Windows.
 
 La señalización de llamadas implementada en Rust reutiliza el mismo `/ws`; esta
 fase no requiere ni añade rutas NGINX nuevas. Tampoco se configuró TURN aún,
 por lo que no hay cambios de puertos multimedia en esta etapa.
-
-La configuracion principal es `conf/nginx.conf`; incluye el sitio en
-`sites/jchat.conf`. El `map` esta en contexto `http`, fuera de `server`.
-Los PID, logs y temporales usan rutas relativas al prefijo de este directorio.
-Los scripts siempre pasan ese prefijo, asi que no hace falta ejecutar NGINX
-desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 
 ## Requisitos y binarios
 
@@ -151,16 +164,16 @@ listeners de Quarkus y Rust. Comprueba el panel de diagnostico y las sondas:
 ```bash
 curl -i http://127.0.0.1:8080/
 curl -i http://127.0.0.1:8080/nginx/
-curl -i http://127.0.0.1:8080/
+curl -i http://127.0.0.1:8080/bak/hello
 curl -i http://127.0.0.1:8080/nginx/health/nginx
 curl -i http://127.0.0.1:8080/nginx/health/backend
 curl -i http://127.0.0.1:8080/nginx/health/gateway
 ```
 
-`/nginx/health/gateway` debe responder `200` y `ready`. La sonda de Quarkus puede
-responder `404` cuando no define un recurso raiz; eso confirma que el upstream
-respondio. `502` o `504` indican un problema al contactar al upstream. Para
-diagnosticar, consulta `logs/error.log` y `logs/access.log`.
+`/bak/hello` y `/nginx/health/backend` deben responder `200` si Quarkus está
+disponible. `/nginx/health/gateway` debe responder `200` y `ready`. `502` o
+`504` indican un problema al contactar al upstream. Para diagnosticar, consulta
+`logs/error.log` y `logs/access.log`.
 
 Para probar desde otro equipo de la LAN, usa la IP del equipo que ejecuta
 JChat con el puerto `8080` y permite ese puerto en el Firewall de Windows para

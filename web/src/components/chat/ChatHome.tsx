@@ -77,6 +77,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [targetDeviceId, setTargetDeviceId] = useState("");
   const [identityId, setIdentityId] = useState("");
   const [identityRef, setIdentityRef] = useState("");
+  const [identityConfigured, setIdentityConfigured] = useState<boolean | null>(null);
+  const [identityLoadError, setIdentityLoadError] = useState<string | null>(null);
+  const [realtimeError, setRealtimeError] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState("");
   const [messages, setMessages] = useState<Array<{
     id: string;
@@ -90,9 +93,19 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
   useEffect(() => {
     const realtime = getWebRealtimeClient();
-    void realtime.start().catch(() => {
+    let active = true;
+    if (identityConfigured === true) {
+      void realtime.start().catch((error: unknown) => {
+        realtime.close();
+        if (active) {
+          setRealtimeError(
+            error instanceof Error ? error.message : "No se pudo conectar con Realtime.",
+          );
+        }
+      });
+    } else {
       realtime.close();
-    });
+    }
     const handleDeviceRevoked = () => {
       console.warn("[JChat session] Sesión revocada; iniciando cierre automático");
       realtime.close();
@@ -117,46 +130,100 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     };
     window.addEventListener("jchat:device-revoked", handleDeviceRevoked);
     return () => {
+      active = false;
       window.removeEventListener("jchat:device-revoked", handleDeviceRevoked);
       realtime.close();
     };
-  }, [router]);
+  }, [identityConfigured, router]);
 
   useEffect(() => {
+    let active = true;
     const loadDevices = async () => {
+      setIdentityLoadError(null);
       try {
-        const [identityResponse, devicesResponse] = await Promise.all([
-          fetch("/api/identities/current", { cache: "no-store" }),
-          fetch("/api/identities/devices", { cache: "no-store" }),
-        ]);
+        const identityResponse = await fetch("/api/identities/current", { cache: "no-store" });
         const identity = await identityResponse.json() as {
+          configured?: boolean;
           identityId?: string;
           identityRef?: string;
+          message?: string;
         };
-        const devices = await devicesResponse.json() as Array<{
+        if (!identityResponse.ok) {
+          throw new Error(
+            identity.message ??
+              `No se pudo consultar la identidad (HTTP ${identityResponse.status}).`,
+          );
+        }
+        if (!active) return;
+        if (identity.configured !== true) {
+          setIdentityConfigured(false);
+          setIdentityId("");
+          setIdentityRef("");
+          setAndroidDevices([]);
+          setTargetDeviceId("");
+          return;
+        }
+
+        if (typeof identity.identityId !== "string" || typeof identity.identityRef !== "string") {
+          throw new Error(
+            "Quarkus indicó una identidad configurada, pero faltan sus identificadores.",
+          );
+        }
+
+        const devicesResponse = await fetch("/api/identities/devices", { cache: "no-store" });
+        const devicesBody = await devicesResponse.json() as unknown;
+        if (devicesResponse.status === 409) {
+          setIdentityConfigured(false);
+          setIdentityId("");
+          setIdentityRef("");
+          setAndroidDevices([]);
+          setTargetDeviceId("");
+          return;
+        }
+        if (!devicesResponse.ok) {
+          const message = typeof devicesBody === "object" &&
+            devicesBody !== null &&
+            "message" in devicesBody &&
+            typeof devicesBody.message === "string"
+            ? devicesBody.message
+            : `No se pudieron consultar los dispositivos (HTTP ${devicesResponse.status}).`;
+          throw new Error(message);
+        }
+        if (!Array.isArray(devicesBody)) {
+          throw new Error("Quarkus devolvió una lista de dispositivos inválida.");
+        }
+        if (!active) return;
+
+        const devices = devicesBody as Array<{
           deviceId: string;
           name?: string;
           type?: string;
           status?: string;
         }>;
-        if (identityResponse.ok && typeof identity.identityId === "string") {
-          setIdentityId(identity.identityId);
-        }
-        if (identityResponse.ok && typeof identity.identityRef === "string") {
-          setIdentityRef(identity.identityRef);
-        }
-        if (devicesResponse.ok) {
-          const android = devices
-            .filter((device) => device.status === "ACTIVE" && device.type !== "WEB")
-            .map((device) => ({
-              deviceId: device.deviceId,
-              name: device.name?.trim() || "Dispositivo Android",
-            }));
-          setAndroidDevices(android);
-          setTargetDeviceId((current) => current || android[0]?.deviceId || "");
-        }
-      } catch {
+        const android = devices
+          .filter((device) => device.status === "ACTIVE" && device.type !== "WEB")
+          .map((device) => ({
+            deviceId: device.deviceId,
+            name: device.name?.trim() || "Dispositivo Android",
+          }));
+        setIdentityId(identity.identityId);
+        setIdentityRef(identity.identityRef);
+        setIdentityConfigured(true);
+        setAndroidDevices(android);
+        setTargetDeviceId((current) => current || android[0]?.deviceId || "");
+      } catch (error) {
+        if (!active) return;
+        console.error("[JChat web] No se pudo cargar la identidad y sus dispositivos.", error);
+        setIdentityConfigured(null);
+        setIdentityLoadError(
+          error instanceof Error
+            ? error.message
+            : "No se pudo verificar la identidad del servidor.",
+        );
+        setIdentityId("");
+        setIdentityRef("");
         setAndroidDevices([]);
+        setTargetDeviceId("");
       }
     };
     void loadDevices();
@@ -198,7 +265,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       }
     };
     window.addEventListener("jchat:realtime-message", handleMessage);
-    return () => window.removeEventListener("jchat:realtime-message", handleMessage);
+    return () => {
+      active = false;
+      window.removeEventListener("jchat:realtime-message", handleMessage);
+    };
   }, []);
 
   useEffect(() => {
@@ -355,6 +425,35 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               </span>
             </div>
           </header>
+
+          {identityConfigured === false && (
+            <div
+              className="mx-3 mb-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"
+              role="status"
+            >
+              <p className="font-semibold">Identidad no vinculada</p>
+              <p className="mt-1">
+                Esta cuenta todavía no tiene una identidad vinculada. Vincúlala desde JChat
+                Android y vuelve a cargar esta página.
+              </p>
+            </div>
+          )}
+          {identityLoadError && (
+            <div
+              className="mx-3 mb-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
+              role="alert"
+            >
+              No se pudo verificar la identidad: {identityLoadError}
+            </div>
+          )}
+          {realtimeError && (
+            <div
+              className="mx-3 mb-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
+              role="alert"
+            >
+              No se pudo registrar o conectar este navegador a Realtime: {realtimeError}
+            </div>
+          )}
 
           <div className="px-3 pb-3">
             <label className="flex h-[38px] items-center gap-3 rounded-lg bg-slate-100 px-3.5 text-slate-500 dark:bg-[#202c33] dark:text-[#8696a0]">
