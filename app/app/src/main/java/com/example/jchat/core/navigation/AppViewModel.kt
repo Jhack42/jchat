@@ -3009,6 +3009,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     }
                     return@launch
                 }
+                try {
+                    resumeWebHistorySyncs()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    recordHistoryTransferStatus(
+                        exception.message ?: "No se pudo reactivar la sincronización con Web."
+                    )
+                    Log.w(TAG, "No se pudo reactivar la sincronización con Web.", exception)
+                }
                 messagesRevision += 1
                 if (activeAccountId == accountId) {
                     _messages.value = store.messages(conversationId)
@@ -3801,7 +3811,14 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         val serverOrigin = realtimeServerUrl?.trimEnd('/') ?: return
         val store = chatStore ?: return
         store.cleanupWebHistorySyncOperations()
-        store.webHistorySyncDevices(accountId, serverOrigin).forEach { webDeviceId ->
+        val webDevices = store.webHistorySyncDevices(accountId, serverOrigin)
+        if (webDevices.isEmpty()) {
+            recordHistoryTransferStatus(
+                "No hay un navegador Web sincronizado con esta cuenta; importa el historial desde Web para activar la sincronización."
+            )
+            return
+        }
+        webDevices.forEach { webDeviceId ->
             startWebHistorySync(accountId, serverOrigin, webDeviceId)
         }
     }
@@ -3814,6 +3831,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         val key = "$accountId:$serverOrigin:$webDeviceId"
         synchronized(webHistorySyncJobs) {
             if (webHistorySyncJobs[key]?.isActive == true) return
+            var retryAfterFailure = false
             val job = viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val store = requireNotNull(chatStore)
@@ -3909,8 +3927,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         exception.message ?: "Falló la sincronización incremental Web."
                     )
                     Log.w(TAG, "Falló la sincronización incremental con Web.", exception)
+                    retryAfterFailure = true
+                    delay(HISTORY_SYNC_POLL_INTERVAL_MILLIS)
                 } finally {
                     webHistorySyncJobs.remove(key)
+                    if (retryAfterFailure && activeAccountId == accountId) {
+                        startWebHistorySync(accountId, serverOrigin, webDeviceId)
+                    }
                 }
             }
             webHistorySyncJobs[key] = job
