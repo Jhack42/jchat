@@ -5,6 +5,7 @@ import {
   beginHistoryTransfer,
   cleanupExpiredHistoryTransfers,
   finalizeHistoryTransfer,
+  hasCompletedHistoryTransfer,
   historyTransfer,
   markInboundOperationApplied,
   openRealtimeDatabase,
@@ -246,6 +247,8 @@ describe("Web operation persistence", () => {
 
     await expect(historyTransfer(transfer.scopeKey, transfer.transferId))
       .resolves.toMatchObject({ status: "COMPLETE" });
+    await expect(hasCompletedHistoryTransfer(transfer.scopeKey)).resolves.toBe(true);
+    await expect(hasCompletedHistoryTransfer("another-web-device")).resolves.toBe(false);
     await expect(persistedMessages(transfer.scopeKey))
       .resolves.toEqual([expect.objectContaining({ text: "Hola" })]);
     await expect(persistedHistoryBlocks(transfer.scopeKey, transfer.transferId))

@@ -2429,21 +2429,56 @@ fn handle_client_event(
                 &block_hash,
             );
             let payload_bytes = URL_SAFE_NO_PAD.decode(&payload).unwrap_or_default();
-            if !principal.can_send
-                || block_id != format!("{snapshot_id}:{block_index}")
-                || operation_id != block_id
-                || total_blocks != transfer.total_blocks
-                || payload_bytes.is_empty()
-                || payload_bytes.len() > MAX_HISTORY_BLOCK_BYTES
-                || !is_lower_history_sha256(&block_hash)
-                || raw_sha256_hex(&payload_bytes) != block_hash
-                || !verify_history_signature(principal, &signature_bytes, &signature)
-            {
-                send_error(
-                    outbound,
-                    "history_transfer_invalid_block",
-                    "Bloque de transferencia inválido",
-                );
+            let invalid_block = if !principal.can_send {
+                Some((
+                    "history_transfer_forbidden",
+                    "El dispositivo no puede enviar bloques de historial",
+                ))
+            } else if block_id != format!("{snapshot_id}:{block_index}") {
+                Some((
+                    "history_transfer_invalid_block_id",
+                    "El ID del bloque no coincide",
+                ))
+            } else if operation_id != block_id {
+                Some((
+                    "history_transfer_invalid_operation_id",
+                    "El operation_id no coincide con el ID del bloque",
+                ))
+            } else if total_blocks != transfer.total_blocks {
+                Some((
+                    "history_transfer_invalid_block_count",
+                    "El total de bloques no coincide con la oferta",
+                ))
+            } else if payload_bytes.is_empty() {
+                Some((
+                    "history_transfer_empty_block",
+                    "El bloque recibido está vacío",
+                ))
+            } else if payload_bytes.len() > MAX_HISTORY_BLOCK_BYTES {
+                Some((
+                    "history_transfer_block_too_large",
+                    "El bloque excede el límite de tamaño",
+                ))
+            } else if !is_lower_history_sha256(&block_hash) {
+                Some((
+                    "history_transfer_invalid_block_hash",
+                    "El hash del bloque tiene un formato inválido",
+                ))
+            } else if raw_sha256_hex(&payload_bytes) != block_hash {
+                Some((
+                    "history_transfer_block_hash_mismatch",
+                    "El hash SHA-256 no coincide con el contenido del bloque",
+                ))
+            } else if !verify_history_signature(principal, &signature_bytes, &signature) {
+                Some((
+                    "history_transfer_invalid_block_signature",
+                    "La firma Ed25519 del bloque no es válida",
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = invalid_block {
+                send_error(outbound, code, message);
                 return Ok(());
             }
             if state

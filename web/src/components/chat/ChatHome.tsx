@@ -10,6 +10,8 @@ import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
 import {
+  activeHistoryTransfers,
+  hasCompletedHistoryTransfer,
   persistedConversations,
   persistedMessages,
   type PersistedWebConversation,
@@ -98,6 +100,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [historyTransferStatus, setHistoryTransferStatus] = useState<string | null>(null);
   const [historyTransferBusy, setHistoryTransferBusy] = useState(false);
   const [historyTransferId, setHistoryTransferId] = useState<string | null>(null);
+  const [realtimeReady, setRealtimeReady] = useState(false);
+  const automaticHistoryRequestKey = useRef("");
   const [transferDiagnostics, setTransferDiagnostics] = useState<string[]>([]);
   const [diagnosticCopied, setDiagnosticCopied] = useState(false);
   const [deviceRebindBusy, setDeviceRebindBusy] = useState(false);
@@ -166,11 +170,13 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     if (identityConfigured === true) {
       void realtime.start().then(() => {
         if (active) {
+          setRealtimeReady(true);
           setRealtimeError(null);
           recordDiagnostic("Conexión Realtime establecida.");
         }
       }).catch((error: unknown) => {
         if (!active) return;
+        setRealtimeReady(false);
         realtime.close();
         const message = error instanceof Error
           ? error.message
@@ -183,6 +189,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       realtime.close();
     }
     const handleDeviceRevoked = () => {
+      setRealtimeReady(false);
       console.warn("[JChat session] Sesión revocada; iniciando cierre automático");
       realtime.close();
       void fetch("/bak/api/auth/revocation/ack", {
@@ -541,7 +548,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     };
   }, [recordDiagnostic, refreshChats]);
 
-  const requestHistoryTransfer = async () => {
+  const requestHistoryTransfer = useCallback(async () => {
     if (!targetDeviceId) return;
     setHistoryTransferBusy(true);
     setHistoryTransferStatus("Solicitando el historial al dispositivo Android...");
@@ -558,7 +565,49 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       setHistoryTransferStatus(message);
       recordDiagnostic(`No se pudo solicitar el historial: ${message}`);
     }
-  };
+  }, [recordDiagnostic, targetDeviceId]);
+
+  useEffect(() => {
+    if (!realtimeReady || identityConfigured !== true || !identityId || !targetDeviceId) return;
+    const requestKey = `${identityId}:${getWebRealtimeClient().getDeviceId() ?? ""}:${targetDeviceId}`;
+    if (automaticHistoryRequestKey.current === requestKey) return;
+    automaticHistoryRequestKey.current = requestKey;
+    void (async () => {
+      try {
+        const webDeviceId = getWebRealtimeClient().getDeviceId();
+        if (!webDeviceId) throw new Error("Realtime no identificó este navegador.");
+        const scopeKey = `${identityId}:${webDeviceId}`;
+        if (await hasCompletedHistoryTransfer(scopeKey)) {
+          setHistoryTransferBusy(false);
+          recordDiagnostic("La importación inicial ya se completó; se conserva el historial local.");
+          return;
+        }
+        const activeTransfers = await activeHistoryTransfers(scopeKey);
+        if (activeTransfers.length > 0) {
+          setHistoryTransferBusy(true);
+          setHistoryTransferId(activeTransfers[0].transferId);
+          setHistoryTransferStatus("Reanudando automáticamente la importación pendiente...");
+          recordDiagnostic("Se encontró una transferencia pendiente; Realtime la reanudará automáticamente.");
+          return;
+        }
+        recordDiagnostic("Iniciando automáticamente la importación inicial del historial.");
+        await requestHistoryTransfer();
+      } catch (error) {
+        setHistoryTransferBusy(false);
+        const message = error instanceof Error
+          ? error.message
+          : "No se pudo comprobar el estado de la importación automática.";
+        recordDiagnostic(`No se pudo iniciar automáticamente la importación: ${message}`);
+      }
+    })();
+  }, [
+    identityConfigured,
+    identityId,
+    realtimeReady,
+    recordDiagnostic,
+    requestHistoryTransfer,
+    targetDeviceId,
+  ]);
 
   const rebindRevokedDevice = async () => {
     if (deviceRebindBusy || !deviceWasRevoked) return;
@@ -576,6 +625,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     try {
       const realtime = getWebRealtimeClient();
       await realtime.rebindRevokedDevice();
+      setRealtimeReady(true);
       await refreshChats();
       recordDiagnostic(
         `Navegador vinculado con una clave nueva. Dispositivo ${realtime.getDeviceId() ?? "desconocido"}.`,
@@ -602,6 +652,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       const realtime = getWebRealtimeClient();
       realtime.close();
       await realtime.start();
+      setRealtimeReady(true);
       await refreshChats();
       recordDiagnostic(`Realtime conectado con el dispositivo ${realtime.getDeviceId() ?? "desconocido"}.`);
     } catch (error) {

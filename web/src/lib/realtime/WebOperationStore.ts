@@ -584,6 +584,18 @@ export async function activeHistoryTransfers(scopeKey: string): Promise<Persiste
   });
 }
 
+export async function hasCompletedHistoryTransfer(scopeKey: string): Promise<boolean> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(HISTORY_TRANSFER_STORE, "readonly");
+    const request = transaction.objectStore(HISTORY_TRANSFER_STORE).getAll();
+    request.onsuccess = () => resolve((request.result as PersistedHistoryTransfer[])
+      .some((transfer) => transfer.scopeKey === scopeKey && transfer.status === "COMPLETE"));
+    request.onerror = () => reject(request.error ?? new Error("No se pudo consultar la importación de historial."));
+    transaction.oncomplete = () => database.close();
+  });
+}
+
 export async function persistHistoryBlock(
   block: PersistedHistoryBlock,
 ): Promise<"new" | "duplicate"> {

@@ -186,6 +186,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private val historyTransferSendMutex = Mutex()
     private val inFlightHistoryBlocks = ConcurrentHashMap<String, Long>()
     private val historyBlockAttempts = ConcurrentHashMap<String, Int>()
+    private val readyHistoryTransfers = ConcurrentHashMap.newKeySet<String>()
     private var historyTransferRetryJob: Job? = null
     private val webHistorySyncJobs = ConcurrentHashMap<String, Job>()
     private val _historyTransferStatus = MutableStateFlow<String?>(null)
@@ -3448,14 +3449,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     event.signature
                 )
                 store.markHistoryTransferBlocksReceived(event.transferId, event.receivedBlocks)
-                event.receivedBlocks.forEach { index ->
-                    val key = "${event.transferId}:$index"
+                store.historyTransferBlocks(event.transferId).forEach { block ->
+                    val key = "${event.transferId}:${block.index}"
                     inFlightHistoryBlocks.remove(key)
                     historyBlockAttempts.remove(key)
                 }
                 recordHistoryTransferStatus(
                     "Web ${transfer.recipientDeviceId} reanudó ${event.transferId} con ${event.receivedBlocks.size}/${transfer.totalBlocks} bloques confirmados."
                 )
+                readyHistoryTransfers.add(event.transferId)
                 sendPendingHistoryTransferBlocks(store, transfer)
             }
             is RealtimeInboundEvent.HistoryTransferAck -> {
@@ -3651,20 +3653,25 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private suspend fun sendPendingHistoryTransferBlocks(
         store: SqlCipherChatStore,
         transfer: LocalHistoryTransfer
-    ) = historyTransferSendMutex.withLock {
-        val blocks = store.historyTransferBlocks(transfer.transferId)
-        val active = blocks.count { block ->
-            !block.acknowledged && inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}")
-        }
-        val available = (HISTORY_TRANSFER_WINDOW - active).coerceAtLeast(0)
-        blocks.asSequence()
-            .filter { block ->
+    ) {
+        if (!readyHistoryTransfers.contains(transfer.transferId)) return
+        historyTransferSendMutex.withLock {
+            val blocks = store.historyTransferBlocks(transfer.transferId)
+            val active = blocks.count { block ->
                 !block.acknowledged &&
-                    !inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}") &&
-                    (historyBlockAttempts["${transfer.transferId}:${block.index}"] ?: 0) < HISTORY_TRANSFER_MAX_ATTEMPTS
+                    inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}")
             }
-            .take(available)
-            .forEach { block -> sendHistoryTransferBlock(transfer, block) }
+            val available = (HISTORY_TRANSFER_WINDOW - active).coerceAtLeast(0)
+            blocks.asSequence()
+                .filter { block ->
+                    !block.acknowledged &&
+                        !inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}") &&
+                        (historyBlockAttempts["${transfer.transferId}:${block.index}"] ?: 0) <
+                        HISTORY_TRANSFER_MAX_ATTEMPTS
+                }
+                .take(available)
+                .forEach { block -> sendHistoryTransferBlock(transfer, block) }
+        }
     }
 
     private fun sendHistoryTransferBlock(
@@ -3754,6 +3761,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 transfer.senderDeviceId != currentDeviceId
             ) continue
             clearHistoryTransferRuntimeState(transfer.transferId)
+            readyHistoryTransfers.remove(transfer.transferId)
             sendHistoryTransferOffer(transfer)
         }
         if (transfers.isNotEmpty()) ensureHistoryTransferRetryLoop()
@@ -3879,6 +3887,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         val prefix = "$transferId:"
         inFlightHistoryBlocks.keys.removeAll { it.startsWith(prefix) }
         historyBlockAttempts.keys.removeAll { it.startsWith(prefix) }
+        readyHistoryTransfers.remove(transferId)
     }
 
     private fun recordHistoryTransferStatus(message: String) {
