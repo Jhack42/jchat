@@ -3432,6 +3432,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     inFlightHistoryBlocks.remove(key)
                     historyBlockAttempts.remove(key)
                 }
+                recordHistoryTransferStatus(
+                    "Web reanudó la transferencia con ${event.receivedBlocks.size}/${transfer.totalBlocks} bloques confirmados."
+                )
                 sendPendingHistoryTransferBlocks(store, transfer)
             }
             is RealtimeInboundEvent.HistoryTransferAck -> {
@@ -3459,6 +3462,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     event.blockIndex,
                     event.blockHash
                 )) { "ACK recibido para un bloque desconocido." }
+                recordHistoryTransferStatus(
+                    "Web confirmó el bloque ${event.blockIndex + 1}/${transfer.totalBlocks}."
+                )
                 val key = "${event.transferId}:${event.blockIndex}"
                 inFlightHistoryBlocks.remove(key)
                 historyBlockAttempts.remove(key)

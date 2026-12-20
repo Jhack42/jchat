@@ -162,7 +162,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     let active = true;
     if (identityConfigured === true) {
       void realtime.start().then(() => {
-        if (active) setRealtimeError(null);
+        if (active) {
+          setRealtimeError(null);
+          recordDiagnostic("Conexión Realtime establecida.");
+        }
       }).catch((error: unknown) => {
         if (!active) return;
         realtime.close();
@@ -171,6 +174,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           : "No se pudo conectar con Realtime.";
         setRealtimeError(message);
         setChatLoadError(message);
+        recordDiagnostic(`Error al registrar o conectar Realtime: ${message}`);
       });
     } else {
       realtime.close();
@@ -205,7 +209,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       window.removeEventListener("jchat:device-revoked", handleDeviceRevoked);
       realtime.close();
     };
-  }, [identityConfigured, router]);
+  }, [identityConfigured, recordDiagnostic, router]);
 
   useEffect(() => {
     let active = true;
@@ -751,7 +755,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 dark:border-[#26343b] dark:bg-[#202c33]">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
-                {selectedConversation?.title || "Chats"}
+                {selectedConversation?.title.trim()
+                  || selectedConversation?.peerIdentityId
+                  || "Chats"}
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8696a0]">
                 {selectedConversation?.kind === "GROUP"
@@ -829,36 +835,36 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             </div>
             {selectedConversation && (
               <form
-              className="flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33]"
-              onSubmit={(event) => {
-                event.preventDefault();
-                sendDraft();
-              }}
-            >
-              <textarea
-                aria-label="Mensaje"
-                className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
-                placeholder="Escribe un mensaje"
-                rows={1}
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-                disabled={!selectedConversation.peerIdentityId || !selectedConversation.peerDeviceId}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    sendDraft();
-                  }
+                className="flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33]"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  sendDraft();
                 }}
-              />
-              <button
-                aria-label="Enviar mensaje"
-                className="flex size-11 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={!identityId || !selectedConversation.peerIdentityId
-                  || !selectedConversation.peerDeviceId || !draft.trim()}
-                type="submit"
               >
-                <Icon name="send" className="size-5" />
-              </button>
+                <textarea
+                  aria-label="Mensaje"
+                  className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                  placeholder="Escribe un mensaje"
+                  rows={1}
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  disabled={!selectedConversation.peerIdentityId || !selectedConversation.peerDeviceId}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      sendDraft();
+                    }
+                  }}
+                />
+                <button
+                  aria-label="Enviar mensaje"
+                  className="flex size-11 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={!identityId || !selectedConversation.peerIdentityId
+                    || !selectedConversation.peerDeviceId || !draft.trim()}
+                  type="submit"
+                >
+                  <Icon name="send" className="size-5" />
+                </button>
               </form>
             )}
             {sendError && (
