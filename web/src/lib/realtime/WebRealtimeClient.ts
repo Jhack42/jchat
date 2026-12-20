@@ -59,7 +59,6 @@ type RealtimeToken = {
 
 const STORE_NAME = "device-keys";
 const KEY_NAME = "ed25519";
-const BACKEND_API_PREFIX = "/bak/api/identities";
 const WEB_DEVICE_REGISTER_REQUEST = "/api/identities/web-device/register/request";
 const WEB_DEVICE_REGISTER_CONFIRM = "/api/identities/web-device/register/confirm";
 const WEB_DEVICE_REALTIME_TOKEN = "/api/identities/web-device/realtime-token";
@@ -760,19 +759,20 @@ export class WebRealtimeClient {
   }
 
   private async authorizedDeviceKey(deviceId: string): Promise<string> {
-    const response = await fetch(`${BACKEND_API_PREFIX}/devices/authorized`, {
-      credentials: "include",
+    const response = await fetch("/api/identities/devices", {
+      credentials: "same-origin",
       headers: { Accept: "application/json" },
+      cache: "no-store",
     });
-    const body = await readApiJson<{ devices?: Array<{
+    const body = await readApiJson<Array<{
       deviceId?: string;
       signingPublicKey?: string;
       status?: string;
-    }> }>(response, "No se pudo verificar el dispositivo emisor");
+    }>>(response, "No se pudo verificar el dispositivo emisor");
     if (!response.ok) {
       throw new Error(`No se pudo verificar el dispositivo emisor (HTTP ${response.status}).`);
     }
-    const device = body.devices?.find(
+    const device = body.find(
       (candidate) => candidate.deviceId === deviceId && candidate.status === "ACTIVE",
     );
     if (!device?.signingPublicKey) {
@@ -824,6 +824,12 @@ export class WebRealtimeClient {
     ) {
       throw new Error("La oferta de transferencia de historial no es válida para este dispositivo.");
     }
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+      transferId,
+      stage: "offer_received",
+      snapshotId,
+      totalBlocks,
+    });
     const publicKey = await this.authorizedDeviceKey(senderDeviceId);
     const verified = await verifyDeviceOperation(publicKey, startSigningBytes({
       transferId,
@@ -952,6 +958,12 @@ export class WebRealtimeClient {
         operationId,
         blockHash,
         payload,
+      });
+      this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+        transferId,
+        stage: "block_persisted",
+        blockIndex,
+        totalBlocks,
       });
 
       const keyPair = await getEd25519KeyPair();

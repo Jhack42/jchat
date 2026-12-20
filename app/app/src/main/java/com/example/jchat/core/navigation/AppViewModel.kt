@@ -3376,6 +3376,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         event: RealtimeInboundEvent
     ) {
         when (event) {
+            is RealtimeInboundEvent.Error -> {
+                if (event.code.startsWith("history_transfer_")) {
+                    recordHistoryTransferStatus(
+                        "Realtime respondió ${event.code}: ${event.message}"
+                    )
+                }
+            }
             is RealtimeInboundEvent.HistoryTransferRequest -> {
                 ensureLocalRealtimeIdentity()
                 val identityId = requireNotNull(localIdentityId)
@@ -3397,6 +3404,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 recordHistoryTransferStatus(
                     "Solicitud autenticada desde Web ${event.senderDeviceId}; preparando transferencia ${event.transferId}."
                 )
+                store.activeHistoryTransfers(accountId)
+                    .filter { it.recipientDeviceId != event.senderDeviceId }
+                    .forEach { staleTransfer ->
+                        store.removeHistoryTransfer(staleTransfer.transferId)
+                        clearHistoryTransferRuntimeState(staleTransfer.transferId)
+                        recordHistoryTransferStatus(
+                            "Transferencia anterior ${staleTransfer.transferId} descartada por ser para el dispositivo Web revocado ${staleTransfer.recipientDeviceId}."
+                        )
+                    }
                 val existing = store.historyTransfer(event.transferId, accountId)
                 val transfer = if (existing != null) {
                     require(existing.serverOrigin == realtimeServerUrl?.trimEnd('/'))

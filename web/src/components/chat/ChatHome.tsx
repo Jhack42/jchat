@@ -425,7 +425,29 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       const detail = (event as CustomEvent<{
         blockIndex?: number;
         totalBlocks?: number;
+        stage?: string;
+        snapshotId?: string;
       }>).detail;
+      if (detail?.stage === "offer_received") {
+        setHistoryTransferStatus(
+          `Oferta del snapshot recibida: ${detail.totalBlocks ?? 0} bloque(s); verificando firma.`,
+        );
+        recordDiagnostic(
+          `Oferta firmada recibida; snapshot ${detail.snapshotId ?? "sin ID"} con ${detail.totalBlocks ?? 0} bloque(s).`,
+        );
+        return;
+      }
+      if (detail?.stage === "block_persisted"
+        && detail.blockIndex !== undefined
+        && detail.totalBlocks !== undefined) {
+        setHistoryTransferStatus(
+          `Bloque ${detail.blockIndex + 1}/${detail.totalBlocks} persistido; enviando ACK firmado.`,
+        );
+        recordDiagnostic(
+          `Bloque ${detail.blockIndex + 1}/${detail.totalBlocks} persistido en IndexedDB; enviando ACK firmado.`,
+        );
+        return;
+      }
       if (detail?.blockIndex !== undefined && detail.totalBlocks !== undefined) {
         setHistoryTransferStatus(
           `Recibiendo historial: ${detail.blockIndex + 1}/${detail.totalBlocks}`,
