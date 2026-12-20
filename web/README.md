@@ -19,12 +19,13 @@ NGINX es el punto de entrada compartido y mantiene estas rutas:
 - `/nginx/` abre el panel de diagnóstico.
 - `/ws` envía la conexión WebSocket a Realtime (Rust) en `127.0.0.1:9020`.
 
-NGINX no define una ruta independiente `/api`. Las solicitudes web a `/api/...`
-son Route Handlers de Next.js porque llegan por la ruta web `/`. Cuando un
-Route Handler necesita el backend, el servidor Next.js llama al origen NGINX
-usando `/bak/` más la ruta definida por Quarkus. Por ejemplo, el endpoint
-Quarkus `/api/auth/login` se solicita a NGINX como `/bak/api/auth/login`;
-NGINX quita `/bak/` y reenvía `/api/auth/login` a Quarkus.
+NGINX no define una ruta independiente `/api`. Las solicitudes del navegador a
+`/api/...` llegan a Next.js, que puede atenderlas con Route Handlers; esos
+handlers pueden llamar al backend usando `/bak/`. Los clientes web que deban
+comunicarse directamente con Quarkus usan `/bak/api/...` desde el navegador.
+Por ejemplo, el registro del dispositivo Web llama
+`/bak/api/identities/devices/web/register/request`; NGINX quita `/bak/` y
+Quarkus recibe `/api/identities/devices/web/register/request`.
 
 Android usa el mismo prefijo `/bak/` para llamar directamente al backend y
 `/ws` para Realtime. No pasa por Next.js. La web y Android pueden intercambiar
@@ -33,8 +34,9 @@ puede seguir usando esos servicios mientras NGINX, Quarkus y Realtime estén
 disponibles; una caída de esos servicios compartidos sí afecta a ambos.
 
 El navegador usa `/ws` a través de NGINX para Realtime; no se conecta al puerto
-Rust directamente. Los Route Handlers de Next.js obtienen del backend los datos
-de sesión y los tokens que necesita el flujo web.
+Rust directamente. `WebRealtimeClient` consulta identidad, dispositivos y
+tokens en Quarkus directamente por `/bak/api/...`; no pasa esas solicitudes por
+los Route Handlers de Next.js.
 
 ## Configuración
 
@@ -47,9 +49,10 @@ NGINX_API_URL=http://127.0.0.1:8080
 
 La variable se usa solo en el servidor Next.js, no se expone al navegador y
 debe ser el origen sin ruta adicional: no agregues `/bak` ni una ruta del
-backend. El código construye las solicitudes hacia Quarkus con el prefijo
-`/bak/`. Si Next.js y NGINX están en máquinas distintas, reemplaza
-`127.0.0.1` por la dirección alcanzable de NGINX.
+backend. Los Route Handlers construyen las solicitudes hacia Quarkus con el
+prefijo `/bak/`; las llamadas directas del navegador usan `/bak/api/...` y no
+dependen de esta variable. Si Next.js y NGINX están en máquinas distintas,
+reemplaza `127.0.0.1` por la dirección alcanzable de NGINX.
 
 Para desarrollo local:
 
@@ -105,9 +108,10 @@ hasta que se implementen.
 ## Route Handlers y comunicación con el backend
 
 Los archivos `src/app/api/**/route.ts` son endpoints HTTP de Next.js, no páginas
-ni rutas directas de NGINX a Quarkus. Por ejemplo, el navegador envía el login
-a `/api/auth/login`; el Route Handler de Next.js reenvía la solicitud al
-backend mediante NGINX y conserva la cookie HttpOnly de sesión.
+ni rutas directas de NGINX a Quarkus. Algunos flujos, como el login, usan esos
+handlers para reenviar la solicitud al backend mediante NGINX y conservar la
+cookie HttpOnly. El flujo de registro del dispositivo Web llama directamente
+desde el navegador a `/bak/api/identities/devices/web/register/request`.
 
 El registro web parte de `/register`; Quarkus decide el rol inicial. La
 respuesta incluye `message`, `notificationTitle`, `accountStatus`, `emailSent`
@@ -139,9 +143,10 @@ no muestra direcciones IP.
   `/bak/`.
 - `401` al consultar `/api/auth/qr/status`: el desafío QR ya no es válido o
   expiró; inicia un flujo con un QR nuevo.
-- `500` o `409` en el registro del dispositivo web: el Route Handler recibió
-  un error del backend. El código HTTP por sí solo no revela la causa; revisa
-  el cuerpo JSON de la respuesta y los logs de Quarkus.
+- `500` o `409` en
+  `/bak/api/identities/devices/web/register/request`: la respuesta viene del
+  backend. El código HTTP por sí solo no revela la causa; revisa el cuerpo
+  JSON de la respuesta y los logs de Quarkus.
 - El aviso de Next.js sobre `Date.now()` durante prerenderizado es un problema
   de renderizado de Next.js, no una regla de NGINX. Verifica primero con
   `pnpm build` y `pnpm start`; los mensajes de HMR solo corresponden a

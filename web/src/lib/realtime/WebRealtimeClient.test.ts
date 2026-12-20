@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
 import { WebRealtimeClient } from "./WebRealtimeClient";
+import { openRealtimeDatabase } from "./WebOperationStore";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -78,6 +79,13 @@ describe("WebRealtimeClient lifecycle", () => {
     const second = client.getRealtimeToken();
     expect(first).toBe(second);
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      "/bak/api/identities/devices/device-1/realtime-token",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+      }),
+    );
 
     resolveFetch?.(Response.json({
       accessToken: "jwt",
@@ -85,6 +93,69 @@ describe("WebRealtimeClient lifecycle", () => {
     }));
 
     await expect(first).resolves.toMatchObject({ accessToken: "jwt" });
+  });
+
+  it("registra el dispositivo Web directamente por la ruta NGINX /bak", async () => {
+    const database = await openRealtimeDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("device-keys", "readwrite");
+      transaction.objectStore("device-keys").put(
+        { publicKey: {}, privateKey: {} },
+        "ed25519",
+      );
+      transaction.oncomplete = () => {
+        database.close();
+        resolve();
+      };
+      transaction.onerror = () => {
+        database.close();
+        reject(transaction.error ?? new Error("No se pudo preparar la clave de prueba."));
+      };
+    });
+    vi.stubGlobal("crypto", {
+      subtle: {
+        exportKey: vi.fn(async () => new Uint8Array(32).buffer),
+        sign: vi.fn(async () => new Uint8Array(64).buffer),
+      },
+    });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({
+        registered: false,
+        deviceId: "device-web",
+        challengeId: "challenge-1",
+        nonce: "nonce",
+        expiresAt: Math.floor(Date.now() / 1000) + 60,
+        userId: 1,
+        identityId: "identity-1",
+        sessionId: "session-1",
+        serverId: "server-1",
+      }))
+      .mockResolvedValueOnce(Response.json({
+        success: true,
+        deviceId: "device-web",
+      }));
+    const client = new WebRealtimeClient() as unknown as {
+      registerDevice: () => Promise<void>;
+    };
+
+    await client.registerDevice();
+
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      "/bak/api/identities/devices/web/register/request",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+      }),
+    );
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      "/bak/api/identities/devices/web/register/confirm",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+      }),
+    );
   });
 
   it("comparte el registro del dispositivo en inicios simultáneos", async () => {

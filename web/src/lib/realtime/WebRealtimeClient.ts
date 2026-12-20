@@ -32,6 +32,7 @@ type RealtimeToken = {
 
 const STORE_NAME = "device-keys";
 const KEY_NAME = "ed25519";
+const BACKEND_API_PREFIX = "/bak/api/identities";
 
 function base64Url(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -260,15 +261,19 @@ export class WebRealtimeClient {
   private async registerDevice(): Promise<void> {
     const keyPair = await getEd25519KeyPair();
     const signingPublicKey = await publicKeyRaw(keyPair);
-    const requestResponse = await fetch("/api/identities/web-device/register/request", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        signingPublicKey,
-        deviceName: "Navegador web",
-      }),
-      cache: "no-store",
-    });
+    const requestResponse = await fetch(
+      `${BACKEND_API_PREFIX}/devices/web/register/request`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          signingPublicKey,
+          deviceName: "Navegador web",
+        }),
+        cache: "no-store",
+      },
+    );
     const challenge = await requestResponse.json() as WebDeviceChallenge & { message?: string };
     if (!requestResponse.ok) {
       throw new Error(challenge.message ?? "No se pudo registrar el dispositivo Web.");
@@ -302,19 +307,23 @@ export class WebRealtimeClient {
       `nonce=${challenge.nonce}`,
       `device_public_key=${signingPublicKey}`,
     ].join("\n");
-    const confirmResponse = await fetch("/api/identities/web-device/register/confirm", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        challengeId: challenge.challengeId,
-        signature: base64Url(await crypto.subtle.sign(
-          { name: "Ed25519" },
-          keyPair.privateKey,
-          new TextEncoder().encode(canonical),
-        )),
-      }),
-      cache: "no-store",
-    });
+    const confirmResponse = await fetch(
+      `${BACKEND_API_PREFIX}/devices/web/register/confirm`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: challenge.challengeId,
+          signature: base64Url(await crypto.subtle.sign(
+            { name: "Ed25519" },
+            keyPair.privateKey,
+            new TextEncoder().encode(canonical),
+          )),
+        }),
+        cache: "no-store",
+      },
+    );
     const confirmed = await confirmResponse.json() as { success?: boolean; deviceId?: string; message?: string };
     if (!confirmResponse.ok || confirmed.success !== true || typeof confirmed.deviceId !== "string") {
       throw new Error(confirmed.message ?? "No se pudo confirmar el dispositivo Web.");
@@ -583,16 +592,21 @@ export class WebRealtimeClient {
 
   private getRealtimeToken(): Promise<RealtimeToken & { accessToken: string }> {
     if (this.renewalPromise) return this.renewalPromise;
+    const deviceId = this.deviceId;
+    if (!deviceId) {
+      return Promise.reject(new Error("No hay un dispositivo Web registrado para Realtime."));
+    }
 
     this.renewalController = new AbortController();
     const controller = this.renewalController;
     this.renewalPromise = (async () => {
       const tokenResponse = await fetch(
-        "/api/identities/web-device/realtime-token",
+        `${BACKEND_API_PREFIX}/devices/${encodeURIComponent(deviceId)}/realtime-token`,
         {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceId: this.deviceId }),
+          body: JSON.stringify({}),
           cache: "no-store",
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         },

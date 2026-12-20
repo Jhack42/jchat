@@ -28,9 +28,15 @@ Quarkus: la ubicación general `/` la manda a Next.js. Para llegar al backend,
 siempre hay que usar `/bak/` delante de la ruta que defina Quarkus.
 
 Android usa el origen de NGINX con `/bak/` para todas sus llamadas HTTP al
-backend y `/ws` para Realtime. La web puede pedir datos al backend desde su
-proceso Next.js usando también `/bak/`, pero esa comunicación es independiente
-de Android. NGINX no comparte sesiones ni mezcla los procesos.
+backend y `/ws` para Realtime. La web también puede llamar directamente al
+backend por `/bak/`; esos requests pasan por NGINX a Quarkus y no por un Route
+Handler de Next.js. Otros flujos web pueden usar Route Handlers cuando necesiten
+lógica propia del servidor Next.js. NGINX no comparte sesiones ni mezcla los
+procesos.
+
+Por ejemplo, el registro del dispositivo Web envía desde el navegador
+`POST /bak/api/identities/devices/web/register/request`. NGINX quita `/bak/` y
+Quarkus recibe `/api/identities/devices/web/register/request`.
 
 Esta configuracion independiente vive en `nginx/`. La configuracion principal
 es `conf/nginx.conf`; incluye el sitio en `sites/jchat.conf`. El `map` esta en
@@ -51,9 +57,10 @@ por lo que no hay cambios de puertos multimedia en esta etapa.
   `http://<IP-LAN>:8080`): `/bak/api/...` llega a Quarkus y `/ws` se actualiza
   a WebSocket hacia Rust. No configures la app con los puertos directos `9016`
   o `9020`. En producción, usa el dominio HTTPS para que Android conecte por WSS.
-- Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
-  origen al que el servidor Next.js llama para llegar a Quarkus mediante
-  `/bak/api/...`; no apuntes la web directamente a Quarkus.
+- Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080` para los
+  Route Handlers que reenvían solicitudes desde el servidor Next.js. Las
+  llamadas del navegador que usan directamente `/bak/api/...` no dependen de
+  esta variable.
 - Usa una distribucion **nativa** de NGINX para cada sistema operativo; no
   compartas el ejecutable de Windows con Ubuntu ni a la inversa.
 - No se versiona ningun binario. Descarga NGINX desde

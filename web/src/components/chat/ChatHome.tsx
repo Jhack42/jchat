@@ -108,8 +108,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const handleDeviceRevoked = () => {
       console.warn("[JChat session] Sesión revocada; iniciando cierre automático");
       realtime.close();
-      void fetch("/api/auth/revocation/ack", {
+      void fetch("/bak/api/auth/revocation/ack", {
         method: "POST",
+        credentials: "same-origin",
         cache: "no-store",
       }).then((response) => {
         console.info("[JChat session] Confirmación de revocación enviada", {
@@ -118,8 +119,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       }).catch((error) => {
         console.error("[JChat session] Confirmación de revocación falló", error);
       }).finally(() => {
-        void fetch("/api/auth/logout", {
+        void fetch("/bak/api/auth/logout", {
           method: "POST",
+          credentials: "same-origin",
           cache: "no-store",
         }).finally(() => {
           console.info("[JChat session] Redirigiendo al login por sesión revocada");
@@ -140,7 +142,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const loadDevices = async () => {
       setIdentityLoadError(null);
       try {
-        const identityResponse = await fetch("/api/identities/current", { cache: "no-store" });
+        const identityResponse = await fetch("/bak/api/identities/current", {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
         const identity = await identityResponse.json() as {
           configured?: boolean;
           identityId?: string;
@@ -169,7 +174,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           );
         }
 
-        const devicesResponse = await fetch("/api/identities/devices", { cache: "no-store" });
+        const devicesResponse = await fetch("/bak/api/identities/devices", {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
         const devicesBody = await devicesResponse.json() as unknown;
         if (devicesResponse.status === 409) {
           setIdentityConfigured(false);
