@@ -2596,6 +2596,156 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         }
     }
 
+    fun exportHistorySnapshot(
+                    localAccountId: String,
+                    localIdentityId: String,
+                    snapshotId: String = UUID.randomUUID().toString()
+                ): HistorySnapshot {
+                    require(localAccountId.isNotBlank()) { "La cuenta local es obligatoria." }
+                    require(localIdentityId.isNotBlank()) { "La identidad local es obligatoria." }
+                    val database = requireDatabase()
+                    val retentionCutoff = System.currentTimeMillis() - HISTORY_CHANGE_RETENTION_MILLIS
+                    database.delete(
+                        "history_message_changes",
+                        "changed_at < ?",
+                        arrayOf(retentionCutoff.toString())
+                    )
+                    database.beginTransactionNonExclusive()
+                    try {
+                        val cutoffCursor = database.rawQuery(
+                            "SELECT COALESCE(MAX(cursor), 0) FROM history_message_changes",
+                            null
+                        ).use { cursor ->
+                            check(cursor.moveToFirst()) { "No se pudo capturar el cursor de historial." }
+                            cursor.getLong(0)
+                        }
+                        val conversationRecords = database.rawQuery(
+                            """
+                            SELECT conversation_id, route_server_origin, kind, title,
+                                   peer_identity_id, peer_device_id
+                            FROM conversations
+                            WHERE local_account_id = ?
+                            ORDER BY conversation_id
+                            """.trimIndent(),
+                            arrayOf(localAccountId)
+                        ).use { rows ->
+                            buildList {
+                                while (rows.moveToNext()) {
+                                    val conversationId = rows.getString(0)
+                                    val members = database.rawQuery(
+                                        """
+                                        SELECT server_origin, identity_ref
+                                        FROM conversation_members
+                                        WHERE conversation_id = ?
+                                        ORDER BY server_origin, identity_ref
+                                        """.trimIndent(),
+                                        arrayOf(conversationId)
+                                    ).use { memberRows ->
+                                        buildList {
+                                            while (memberRows.moveToNext()) {
+                                                add("${memberRows.getString(0)}|${memberRows.getString(1)}")
+                                            }
+                                        }
+                                    }
+                                    add(
+                                        HistorySnapshotConversation(
+                                            conversationId = conversationId,
+                                            serverOrigin = rows.getString(1),
+                                            kind = rows.getString(2),
+                                            title = rows.getString(3),
+                                            peerIdentityId = if (rows.isNull(4)) null else rows.getString(4),
+                                            peerDeviceId = if (rows.isNull(5)) null else rows.getString(5),
+                                            members = members
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        val messageRecords = database.rawQuery(
+                            """
+                            SELECT m.message_id, m.operation_id, m.conversation_id,
+                                   m.sender_identity_ref, m.sender_device_id, m.created_at,
+                                   m.client_created_at, m.sender_sequence, m.accepted_at,
+                                   m.delivered_at, m.server_sequence, m.plaintext,
+                                   m.encrypted_envelope, m.delivery_state, m.read_at,
+                                   m.sender_is_local, m.encryption_mode, m.deleted_for_everyone
+                            FROM messages m
+                            JOIN conversations c ON c.conversation_id = m.conversation_id
+                            WHERE c.local_account_id = ?
+                            ORDER BY m.client_created_at, m.sender_identity_ref,
+                                     COALESCE(m.sender_device_id, ''), COALESCE(m.sender_sequence, 0),
+                                     m.message_id
+                            """.trimIndent(),
+                            arrayOf(localAccountId)
+                        ).use { rows ->
+                            buildList {
+                                while (rows.moveToNext()) {
+                                    add(
+                                        HistorySnapshotMessage(
+                                            messageId = rows.getString(0),
+                                            operationId = rows.getString(1),
+                                            conversationId = rows.getString(2),
+                                            senderIdentityRef = rows.getString(3),
+                                            senderDeviceId = if (rows.isNull(4)) null else rows.getString(4),
+                                            createdAt = rows.getLong(5),
+                                            clientCreatedAt = rows.getLong(6),
+                                            senderSequence = if (rows.isNull(7)) null else rows.getLong(7),
+                                            acceptedAt = if (rows.isNull(8)) null else rows.getLong(8),
+                                            deliveredAt = if (rows.isNull(9)) null else rows.getLong(9),
+                                            serverSequence = if (rows.isNull(10)) null else rows.getLong(10),
+                                            plaintext = rows.getString(11),
+                                            payloadBase64 = Base64.encodeToString(rows.getBlob(12), Base64.NO_WRAP),
+                                            deliveryState = rows.getString(13),
+                                            readAt = if (rows.isNull(14)) null else rows.getLong(14),
+                                            isMine = rows.getInt(15) == 1,
+                                            encryptionMode = rows.getString(16),
+                                            deletedForEveryone = rows.getInt(17) == 1
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        database.setTransactionSuccessful()
+                        return HistorySnapshot(
+                            snapshotId = snapshotId,
+                            localAccountId = localAccountId,
+                            localIdentityId = localIdentityId,
+                            snapshotCutoffCursor = cutoffCursor.toString(),
+                            conversations = conversationRecords,
+                            messages = messageRecords
+                        )
+                    } finally {
+                        database.endTransaction()
+                    }
+                }
+
+    fun historyMessageChangesAfter(
+                    localAccountId: String,
+                    cursor: Long
+                ): List<HistoryMessageChange> = requireDatabase().rawQuery(
+                    """
+                    SELECT cursor, operation_id, message_id, conversation_id, action
+                    FROM history_message_changes
+                    WHERE local_account_id = ? AND cursor > ?
+                    ORDER BY cursor
+                    """.trimIndent(),
+                    arrayOf(localAccountId, cursor.toString())
+                ).use { rows ->
+                    buildList {
+                        while (rows.moveToNext()) {
+                            add(
+                                HistoryMessageChange(
+                                    cursor = rows.getLong(0),
+                                    operationId = rows.getString(1),
+                                    messageId = rows.getString(2),
+                                    conversationId = rows.getString(3),
+                                    action = rows.getString(4)
+                                )
+                            )
+                        }
+        }
+    }
+
     fun messages(
         conversationId: String,
         localAccountId: String? = null
@@ -2993,6 +3143,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            20 -> {
+                database.beginTransaction()
+                try {
+                    createHistoryMessageChangeLog(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -3004,6 +3164,75 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         addMessageOperationId(database)
         createFileTransferTables(database)
         createCallAccessRules(database)
+        createHistoryMessageChangeLog(database)
+    }
+
+    private fun createHistoryMessageChangeLog(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS history_message_changes (
+                cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                local_account_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('UPSERT', 'DELETE')),
+                changed_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            "CREATE INDEX IF NOT EXISTS history_message_changes_account_cursor " +
+                "ON history_message_changes(local_account_id, cursor)"
+        )
+        database.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS history_messages_after_insert
+            AFTER INSERT ON messages
+            BEGIN
+                INSERT INTO history_message_changes(
+                    operation_id, message_id, conversation_id, local_account_id, action, changed_at
+                )
+                SELECT NEW.operation_id, NEW.message_id, NEW.conversation_id,
+                       c.local_account_id, 'UPSERT',
+                       CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                FROM conversations c
+                WHERE c.conversation_id = NEW.conversation_id;
+            END
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS history_messages_after_update
+            AFTER UPDATE ON messages
+            BEGIN
+                INSERT INTO history_message_changes(
+                    operation_id, message_id, conversation_id, local_account_id, action, changed_at
+                )
+                SELECT NEW.operation_id, NEW.message_id, NEW.conversation_id,
+                       c.local_account_id, 'UPSERT',
+                       CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                FROM conversations c
+                WHERE c.conversation_id = NEW.conversation_id;
+            END
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TRIGGER IF NOT EXISTS history_messages_after_delete
+            AFTER DELETE ON messages
+            BEGIN
+                INSERT INTO history_message_changes(
+                    operation_id, message_id, conversation_id, local_account_id, action, changed_at
+                )
+                SELECT OLD.operation_id, OLD.message_id, OLD.conversation_id,
+                       c.local_account_id, 'DELETE',
+                       CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                FROM conversations c
+                WHERE c.conversation_id = OLD.conversation_id;
+            END
+            """.trimIndent()
+        )
     }
 
     private fun createCallAccessRules(database: SQLiteDatabase) {
@@ -3541,7 +3770,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 20
+        const val DATABASE_VERSION = 21
+        const val HISTORY_CHANGE_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1000
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
         const val KEY_PREFERENCES = "jchat_local_database"

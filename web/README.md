@@ -154,3 +154,23 @@ no muestra direcciones IP.
 
 Los iconos de la interfaz se implementan con `lucide-react`; los mensajes de
 autenticación usan Sileo.
+
+## Persistencia y transferencia inicial de historial
+
+IndexedDB conserva conversaciones y mensajes Web en el navegador. El contenido
+de mensajes y bloques de snapshot se cifra con AES-GCM y una `CryptoKey` no
+exportable guardada en el almacén `device-keys`; esto protege una copia directa
+de los registros de IndexedDB, pero la clave no está ligada a hardware ni a un
+desbloqueo separado. Código ejecutado en el mismo origen, incluido un XSS,
+puede solicitar el descifrado. No es E2EE ni debe considerarse protección fuerte
+del historial frente a una aplicación Web comprometida.
+
+El receptor Web puede validar firmas Ed25519 usando la clave del dispositivo
+autorizado consultada a Quarkus, verificar hashes SHA-256, almacenar bloques
+cifrados temporalmente y publicar el snapshot solo al finalizar su validación.
+El estado incompleto se elimina cuando Web vuelve a abrir/reanudar la
+transferencia después de su plazo local de quince minutos. Esta implementación
+aún no completa el flujo: Android no atiende las
+solicitudes Web ni envía/recupera bloques, por lo que un dispositivo Web todavía
+no puede importar el historial mediante la interfaz. No se debe declarar la
+sincronización Android → Web ni la recuperación E2E completadas.

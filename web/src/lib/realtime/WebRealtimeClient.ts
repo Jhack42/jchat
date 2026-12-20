@@ -3,14 +3,37 @@
 import {
   markInboundOperationApplied,
   openRealtimeDatabase,
+  activeHistoryTransfers,
+  beginHistoryTransfer,
+  finalizeHistoryTransfer,
+  historyTransfer,
   pendingInboundOperations,
   pendingWebOperations,
+  persistedHistoryBlocks,
   putPendingWebOperation,
   removePendingWebOperation,
+  putPersistedConversation,
+  persistHistoryBlock,
+  savePersistedMessage,
   saveInboundOperation,
+  type PersistedHistoryTransfer,
+  type PersistedWebConversation,
+  type PersistedWebMessage,
   type PendingWebOperation,
 } from "./WebOperationStore";
 import { readApiJson } from "../apiResponse";
+import {
+  ackSigningBytes,
+  blockSigningBytes,
+  completeSigningBytes,
+  decodeBase64Url,
+  requestSigningBytes,
+  resumeSigningBytes,
+  sha256Hex,
+  signDeviceOperation,
+  startSigningBytes,
+  verifyDeviceOperation,
+} from "./HistoryTransferProtocol";
 
 type WebDeviceChallenge = {
   registered?: boolean;
@@ -118,6 +141,7 @@ export class WebRealtimeClient {
   private readonly inFlightOperationIds = new Set<string>();
   private readonly operationRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly processingInboundOperationIds = new Set<string>();
+  private readonly processingHistoryBlockIds = new Set<string>();
 
   getDeviceId(): string | null {
     return this.deviceId;
@@ -125,6 +149,32 @@ export class WebRealtimeClient {
 
   getIdentityId(): string | null {
     return this.identityId;
+  }
+
+  async requestHistoryTransfer(recipientDeviceId: string): Promise<string> {
+    if (!this.identityId || !this.deviceId || this.socket?.readyState !== WebSocket.OPEN) {
+      throw new Error("Conecta JChat Web antes de solicitar el historial.");
+    }
+    const transferId = crypto.randomUUID();
+    const keyPair = await getEd25519KeyPair();
+    const signature = await signDeviceOperation(
+      keyPair,
+      requestSigningBytes(
+        transferId,
+        this.identityId,
+        this.deviceId,
+        this.identityId,
+        recipientDeviceId,
+      ),
+    );
+    this.socket.send(JSON.stringify({
+      type: "history_transfer_request",
+      transfer_id: transferId,
+      recipient_identity_id: this.identityId,
+      recipient_device_id: recipientDeviceId,
+      signature,
+    }));
+    return transferId;
   }
 
   sendText(
@@ -172,6 +222,35 @@ export class WebRealtimeClient {
       clientCreatedAt: createdAt,
       senderSequence: createdAt,
     };
+    const scopeKey = `${this.identityId ?? "unknown"}:${this.deviceId ?? "unknown"}`;
+    await putPersistedConversation({
+      scopeKey,
+      conversationId,
+      canonicalConversationId: conversationId,
+      kind: "DIRECT",
+      title: "Conversación",
+      localIdentityId: this.identityId ?? "",
+      peerIdentityId: recipientIdentityId,
+      peerDeviceId: recipientDeviceId,
+      lastActivityAt: createdAt,
+    });
+    await savePersistedMessage({
+      scopeKey,
+      messageId: operationId,
+      operationId,
+      conversationId,
+      senderIdentityId: this.identityId ?? "",
+      senderDeviceId: this.deviceId ?? undefined,
+      recipientIdentityId,
+      recipientDeviceId,
+      messageType: "TEXT",
+      encryptedPayload: operation.encryptedPayload,
+      text: trimmed,
+      clientCreatedAt: createdAt,
+      senderSequence: createdAt,
+      deliveryState: "PENDING",
+      isMine: true,
+    });
     await putPendingWebOperation(operation);
     this.sendPendingOperation(operation);
     return operation;
@@ -381,6 +460,9 @@ export class WebRealtimeClient {
       void this.replayPendingInboundOperations().catch((error: unknown) => {
         console.error("[JChat realtime] No se pudieron recuperar operaciones entrantes.", error);
       });
+      void this.resumeHistoryTransfers().catch((error: unknown) => {
+        console.error("[JChat realtime] No se pudieron reanudar transferencias de historial.", error);
+      });
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket || generation !== this.socketGeneration) return;
@@ -390,7 +472,42 @@ export class WebRealtimeClient {
             type?: string;
             operation_id?: string;
             status?: string;
+            [key: string]: unknown;
           };
+          if (parsed.type === "history_transfer_offer") {
+            try {
+              await this.receiveHistoryTransferOffer(parsed);
+            } catch (error: unknown) {
+              this.dispatchHistoryTransferEvent("jchat:history-transfer-error", {
+                message: error instanceof Error ? error.message : "Oferta de historial inválida.",
+              });
+              throw error;
+            }
+            return;
+          }
+          if (parsed.type === "history_transfer_block") {
+            try {
+              await this.receiveHistoryTransferBlock(parsed);
+            } catch (error: unknown) {
+              this.dispatchHistoryTransferEvent("jchat:history-transfer-error", {
+                message: error instanceof Error ? error.message : "Bloque de historial inválido.",
+              });
+              throw error;
+            }
+            return;
+          }
+          if (parsed.type === "history_transfer_ack") {
+            this.dispatchHistoryTransferEvent("jchat:history-transfer-ack", parsed);
+            return;
+          }
+          if (parsed.type === "history_transfer_complete") {
+            this.dispatchHistoryTransferEvent("jchat:history-transfer-remote-complete", parsed);
+            return;
+          }
+          if (parsed.type === "history_transfer_cancel") {
+            this.dispatchHistoryTransferEvent("jchat:history-transfer-cancelled", parsed);
+            return;
+          }
           if (parsed.type === "device_revoked") {
             console.info("[JChat realtime] device_revoked recibido", {
               deviceId: this.deviceId,
@@ -464,12 +581,6 @@ export class WebRealtimeClient {
               && typeof delivery.encrypted_payload === "string"
             ) {
               const operationId = delivery.operation_id || delivery.message_id;
-              this.acknowledge(
-                delivery.message_id,
-                delivery.sender_identity_id,
-                delivery.sender_device_id,
-                operationId,
-              );
               const receipt = {
                 operationId,
                 messageId: delivery.message_id,
@@ -480,6 +591,12 @@ export class WebRealtimeClient {
                 clientCreatedAt: delivery.client_created_at,
               };
               await this.processInboundOperation(receipt);
+              this.acknowledge(
+                delivery.message_id,
+                delivery.sender_identity_id,
+                delivery.sender_device_id,
+                operationId,
+              );
             }
           }
         } catch (error: unknown) {
@@ -499,6 +616,429 @@ export class WebRealtimeClient {
       this.scheduleReconnect();
     };
     socket.onerror = () => socket.close();
+  }
+
+  private async authorizedDeviceKey(deviceId: string): Promise<string> {
+    const response = await fetch(`${BACKEND_API_PREFIX}/devices/authorized`, {
+      credentials: "include",
+      headers: { Accept: "application/json" },
+    });
+    const body = await readApiJson<{ devices?: Array<{
+      deviceId?: string;
+      signingPublicKey?: string;
+      status?: string;
+    }> }>(response, "No se pudo verificar el dispositivo emisor");
+    if (!response.ok) {
+      throw new Error(`No se pudo verificar el dispositivo emisor (HTTP ${response.status}).`);
+    }
+    const device = body.devices?.find(
+      (candidate) => candidate.deviceId === deviceId && candidate.status === "ACTIVE",
+    );
+    if (!device?.signingPublicKey) {
+      throw new Error("El dispositivo emisor no está autorizado o fue revocado.");
+    }
+    return device.signingPublicKey;
+  }
+
+  private async resumeHistoryTransfers(): Promise<void> {
+    if (!this.identityId || !this.deviceId || this.socket?.readyState !== WebSocket.OPEN) return;
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const transfers = await activeHistoryTransfers(scopeKey);
+    const keyPair = await getEd25519KeyPair();
+    for (const transfer of transfers) {
+      const blocks = await persistedHistoryBlocks(scopeKey, transfer.transferId);
+      const receivedBlocks = blocks.map((block) => block.blockIndex).sort((a, b) => a - b);
+      const signature = await signDeviceOperation(keyPair, resumeSigningBytes({
+        transferId: transfer.transferId,
+        snapshotId: transfer.snapshotId,
+        receivedBlocks,
+        recipientIdentityId: this.identityId,
+        recipientDeviceId: this.deviceId,
+      }));
+      this.socket.send(JSON.stringify({
+        type: "history_transfer_resume",
+        transfer_id: transfer.transferId,
+        snapshot_id: transfer.snapshotId,
+        received_blocks: receivedBlocks,
+        signature,
+      }));
+    }
+  }
+
+  private async receiveHistoryTransferOffer(event: Record<string, unknown>): Promise<void> {
+    const transferId = event.transfer_id;
+    const snapshotId = event.snapshot_id;
+    const snapshotCutoffCursor = event.snapshot_cutoff_cursor;
+    const totalBlocks = event.total_blocks;
+    const snapshotHash = event.snapshot_hash;
+    const senderIdentityId = event.sender_identity_id;
+    const senderDeviceId = event.sender_device_id;
+    const recipientIdentityId = event.recipient_identity_id;
+    const recipientDeviceId = event.recipient_device_id;
+    const signature = event.signature;
+    if (
+      typeof transferId !== "string"
+      || typeof snapshotId !== "string"
+      || typeof snapshotCutoffCursor !== "string"
+      || !Number.isInteger(totalBlocks)
+      || (totalBlocks as number) < 1
+      || typeof snapshotHash !== "string"
+      || typeof senderIdentityId !== "string"
+      || typeof senderDeviceId !== "string"
+      || typeof recipientIdentityId !== "string"
+      || typeof recipientDeviceId !== "string"
+      || typeof signature !== "string"
+      || !this.identityId
+      || !this.deviceId
+      || recipientIdentityId !== this.identityId
+      || recipientDeviceId !== this.deviceId
+      || senderIdentityId !== this.identityId
+      || senderDeviceId === this.deviceId
+    ) {
+      throw new Error("La oferta de transferencia de historial no es válida para este dispositivo.");
+    }
+    const publicKey = await this.authorizedDeviceKey(senderDeviceId);
+    const verified = await verifyDeviceOperation(publicKey, startSigningBytes({
+      transferId,
+      snapshotId,
+      snapshotCutoffCursor,
+      totalBlocks: totalBlocks as number,
+      snapshotHash,
+      senderIdentityId,
+      senderDeviceId,
+      recipientIdentityId,
+      recipientDeviceId,
+    }), signature);
+    if (!verified) throw new Error("La firma de inicio del snapshot no es válida.");
+
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const transfer: PersistedHistoryTransfer = {
+      scopeKey,
+      transferId,
+      snapshotId,
+      snapshotCutoffCursor,
+      totalBlocks: totalBlocks as number,
+      snapshotHash,
+      status: "RECEIVING",
+      senderIdentityId,
+      senderDeviceId,
+      recipientIdentityId,
+      recipientDeviceId,
+    };
+    await beginHistoryTransfer(transfer);
+    const blocks = await persistedHistoryBlocks(scopeKey, transferId);
+    const receivedBlocks = blocks.map((block) => block.blockIndex).sort((a, b) => a - b);
+    const keyPair = await getEd25519KeyPair();
+    const resumeSignature = await signDeviceOperation(keyPair, resumeSigningBytes({
+      transferId,
+      snapshotId,
+      receivedBlocks,
+      recipientIdentityId,
+      recipientDeviceId,
+    }));
+    this.sendTransferFrame({
+      type: "history_transfer_resume",
+      transfer_id: transferId,
+      snapshot_id: snapshotId,
+      received_blocks: receivedBlocks,
+      signature: resumeSignature,
+    });
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-started", {
+      transferId,
+      totalBlocks,
+      snapshotCutoffCursor,
+    });
+  }
+
+  private async receiveHistoryTransferBlock(event: Record<string, unknown>): Promise<void> {
+    const transferId = event.transfer_id;
+    const snapshotId = event.snapshot_id;
+    const blockId = event.block_id;
+    const operationId = event.operation_id;
+    const blockIndex = event.block_index;
+    const totalBlocks = event.total_blocks;
+    const blockHash = event.block_hash;
+    const payload = event.payload;
+    const senderIdentityId = event.sender_identity_id;
+    const senderDeviceId = event.sender_device_id;
+    const signature = event.signature;
+    if (
+      typeof transferId !== "string"
+      || typeof snapshotId !== "string"
+      || typeof blockId !== "string"
+      || typeof operationId !== "string"
+      || !Number.isInteger(blockIndex)
+      || !Number.isInteger(totalBlocks)
+      || typeof blockHash !== "string"
+      || typeof payload !== "string"
+      || typeof senderIdentityId !== "string"
+      || typeof senderDeviceId !== "string"
+      || typeof signature !== "string"
+      || !this.identityId
+      || !this.deviceId
+    ) {
+      throw new Error("El bloque de historial tiene campos inválidos.");
+    }
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const transfer = await historyTransfer(scopeKey, transferId);
+    if (
+      !transfer
+      || transfer.status !== "RECEIVING"
+      || transfer.snapshotId !== snapshotId
+      || transfer.totalBlocks !== totalBlocks
+      || transfer.senderIdentityId !== senderIdentityId
+      || transfer.senderDeviceId !== senderDeviceId
+      || transfer.recipientIdentityId !== this.identityId
+      || transfer.recipientDeviceId !== this.deviceId
+      || blockId !== `${snapshotId}:${blockIndex}`
+      || operationId !== blockId
+      || (blockIndex as number) < 0
+      || (blockIndex as number) >= transfer.totalBlocks
+    ) {
+      throw new Error("El bloque no pertenece a una transferencia activa.");
+    }
+    const processingId = `${scopeKey}:${transferId}:${blockIndex}`;
+    if (this.processingHistoryBlockIds.has(processingId)) return;
+    this.processingHistoryBlockIds.add(processingId);
+    try {
+      const publicKey = await this.authorizedDeviceKey(senderDeviceId);
+      if (!await verifyDeviceOperation(publicKey, blockSigningBytes({
+        transferId,
+        snapshotId,
+        blockId,
+        blockIndex: blockIndex as number,
+        totalBlocks: totalBlocks as number,
+        blockHash,
+      }), signature)) {
+        throw new Error("La firma del bloque de historial no es válida.");
+      }
+      const decodedPayload = decodeBase64Url(payload);
+      if (decodedPayload.length === 0 || decodedPayload.length > 256 * 1024
+        || await sha256Hex(decodedPayload) !== blockHash) {
+        throw new Error("La integridad del bloque de historial no coincide.");
+      }
+      await persistHistoryBlock({
+        scopeKey,
+        transferId,
+        blockIndex: blockIndex as number,
+        blockId,
+        operationId,
+        blockHash,
+        payload,
+      });
+
+      const keyPair = await getEd25519KeyPair();
+      const ackSignature = await signDeviceOperation(keyPair, ackSigningBytes({
+        transferId,
+        snapshotId,
+        blockId,
+        blockIndex: blockIndex as number,
+        blockHash,
+        recipientIdentityId: this.identityId,
+        recipientDeviceId: this.deviceId,
+      }));
+      this.sendTransferFrame({
+        type: "history_transfer_ack",
+        transfer_id: transferId,
+        snapshot_id: snapshotId,
+        block_id: blockId,
+        operation_id: operationId,
+        block_index: blockIndex,
+        block_hash: blockHash,
+        signature: ackSignature,
+      });
+      this.dispatchHistoryTransferEvent("jchat:history-transfer-progress", {
+        transferId,
+        blockIndex,
+        totalBlocks,
+      });
+      const blocks = await persistedHistoryBlocks(scopeKey, transferId);
+      if (blocks.length === transfer.totalBlocks) {
+        await this.finalizeReceivedSnapshot(transfer, blocks);
+      }
+    } finally {
+      this.processingHistoryBlockIds.delete(processingId);
+    }
+  }
+
+  private async finalizeReceivedSnapshot(
+    transfer: PersistedHistoryTransfer,
+    blocks: Awaited<ReturnType<typeof persistedHistoryBlocks>>,
+  ): Promise<void> {
+    const ordered = blocks.slice().sort((left, right) => left.blockIndex - right.blockIndex);
+    if (ordered.some((block, index) => block.blockIndex !== index)) return;
+    const decoded = ordered.map((block) => decodeBase64Url(block.payload));
+    const byteLength = decoded.reduce((total, chunk) => total + chunk.length, 0);
+    if (byteLength > 256 * 1024 * 1024) {
+      throw new Error("El snapshot excede el límite de tamaño admitido por Web.");
+    }
+    const snapshotBytes = new Uint8Array(byteLength);
+    let offset = 0;
+    for (const chunk of decoded) {
+      snapshotBytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    if (await sha256Hex(snapshotBytes) !== transfer.snapshotHash) {
+      throw new Error("El hash del snapshot completo no coincide.");
+    }
+    const snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(snapshotBytes)) as {
+      snapshotId?: string;
+      localIdentityId?: string;
+      snapshotCutoffCursor?: string;
+      conversations?: Array<{
+        conversationId?: string;
+        kind?: string;
+        title?: string;
+        serverOrigin?: string;
+        peerIdentityId?: string | null;
+        peerDeviceId?: string | null;
+        members?: string[];
+      }>;
+      messages?: Array<{
+        messageId?: string;
+        operationId?: string;
+        conversationId?: string;
+        senderIdentityRef?: string;
+        senderDeviceId?: string | null;
+        clientCreatedAt?: number;
+        createdAt?: number;
+        senderSequence?: number | null;
+        acceptedAt?: number | null;
+        deliveredAt?: number | null;
+        serverSequence?: number | null;
+        plaintext?: string;
+        payloadBase64?: string;
+        deliveryState?: string;
+        readAt?: number | null;
+        isMine?: boolean;
+        encryptionMode?: string;
+        deletedForEveryone?: boolean;
+      }>;
+    };
+    if (
+      snapshot.snapshotId !== transfer.snapshotId
+      || snapshot.snapshotCutoffCursor !== transfer.snapshotCutoffCursor
+      || snapshot.localIdentityId !== this.identityId
+      || !Array.isArray(snapshot.conversations)
+      || !Array.isArray(snapshot.messages)
+      || !this.identityId
+      || !this.deviceId
+    ) {
+      throw new Error("El contenido del snapshot no coincide con la oferta firmada.");
+    }
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const conversationById = new Map<string, NonNullable<typeof snapshot.conversations>[number]>();
+    const conversations: PersistedWebConversation[] = snapshot.conversations.map((conversation) => {
+      if (!conversation.conversationId || conversationById.has(conversation.conversationId)) {
+        throw new Error("El snapshot contiene conversaciones duplicadas o sin ID.");
+      }
+      conversationById.set(conversation.conversationId, conversation);
+      return {
+        scopeKey,
+        conversationId: conversation.conversationId,
+        canonicalConversationId: conversation.conversationId,
+        kind: conversation.kind === "GROUP" ? "GROUP" : "DIRECT",
+        title: conversation.title || "Conversación",
+        localIdentityId: this.identityId as string,
+        peerIdentityId: conversation.peerIdentityId ?? undefined,
+        peerDeviceId: conversation.peerDeviceId ?? undefined,
+        serverOrigin: conversation.serverOrigin,
+        members: conversation.members,
+        lastActivityAt: 0,
+      };
+    });
+    const messages: PersistedWebMessage[] = snapshot.messages.map((message) => {
+      const conversation = message.conversationId
+        ? conversationById.get(message.conversationId)
+        : undefined;
+      if (
+        !conversation
+        || !message.messageId
+        || !message.operationId
+        || !message.conversationId
+        || !Number.isFinite(message.clientCreatedAt)
+        || typeof message.isMine !== "boolean"
+      ) {
+        throw new Error("El snapshot contiene un mensaje incompleto o sin conversación.");
+      }
+      const peerIdentityId = conversation.peerIdentityId ?? "";
+      const senderIdentityId = message.isMine
+        ? this.identityId as string
+        : message.senderIdentityRef || peerIdentityId;
+      const recipientIdentityId = message.isMine
+        ? peerIdentityId || undefined
+        : this.identityId as string;
+      const deliveryState = message.deliveryState === "DELIVERED"
+        ? "DELIVERED"
+        : message.deliveryState === "SENT"
+          ? "SENT"
+          : message.deliveryState === "FAILED"
+            ? "FAILED"
+            : "PENDING";
+      return {
+        scopeKey,
+        messageId: message.messageId,
+        operationId: message.operationId,
+        conversationId: message.conversationId,
+        senderIdentityId,
+        senderDeviceId: message.senderDeviceId ?? undefined,
+        recipientIdentityId,
+        recipientDeviceId: message.isMine ? conversation.peerDeviceId ?? undefined : this.deviceId ?? undefined,
+        messageType: "TEXT",
+        encryptedPayload: message.payloadBase64 ?? "",
+        text: message.deletedForEveryone ? "" : message.plaintext ?? "",
+        clientCreatedAt: message.clientCreatedAt as number,
+        createdAt: message.createdAt,
+        senderSequence: message.senderSequence ?? undefined,
+        acceptedAt: message.acceptedAt ?? undefined,
+        deliveredAt: message.deliveredAt ?? undefined,
+        serverSequence: message.serverSequence ?? undefined,
+        encryptionMode: message.encryptionMode,
+        deletedForEveryone: message.deletedForEveryone ?? false,
+        deliveryState,
+        readAt: message.readAt ?? undefined,
+        isMine: message.isMine,
+      };
+    });
+    for (const message of messages) {
+      const conversation = conversations.find((candidate) => candidate.conversationId === message.conversationId);
+      if (conversation) conversation.lastActivityAt = Math.max(conversation.lastActivityAt, message.clientCreatedAt);
+    }
+    await finalizeHistoryTransfer(transfer, conversations, messages);
+    const keyPair = await getEd25519KeyPair();
+    const signature = await signDeviceOperation(keyPair, completeSigningBytes({
+      transferId: transfer.transferId,
+      snapshotId: transfer.snapshotId,
+      snapshotHash: transfer.snapshotHash,
+      recipientIdentityId: this.identityId,
+      recipientDeviceId: this.deviceId,
+    }));
+    this.sendTransferFrame({
+      type: "history_transfer_complete",
+      transfer_id: transfer.transferId,
+      snapshot_id: transfer.snapshotId,
+      snapshot_hash: transfer.snapshotHash,
+      signature,
+    });
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-complete", {
+      transferId: transfer.transferId,
+      snapshotId: transfer.snapshotId,
+      messageCount: messages.length,
+      conversationCount: conversations.length,
+    });
+  }
+
+  private sendTransferFrame(frame: Record<string, unknown>): void {
+    if (this.socket?.readyState !== WebSocket.OPEN) {
+      throw new Error("La conexión WebSocket se cerró durante la transferencia de historial.");
+    }
+    this.socket.send(JSON.stringify(frame));
+  }
+
+  private dispatchHistoryTransferEvent(name: string, detail: Record<string, unknown>): void {
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent(name, { detail }));
+    }
   }
 
   private sendPendingOperation(operation: PendingWebOperation): void {
@@ -582,6 +1122,39 @@ export class WebRealtimeClient {
     try {
       const result = await saveInboundOperation(operation);
       if (result === "applied") return;
+      if (operation.conversationId) {
+        const scopeKey = `${this.identityId ?? "unknown"}:${this.deviceId ?? "unknown"}`;
+        const encoded = operation.encryptedPayload.replace(/-/g, "+").replace(/_/g, "/");
+        const binary = atob(encoded);
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const text = new TextDecoder().decode(bytes);
+        await putPersistedConversation({
+          scopeKey,
+          conversationId: operation.conversationId,
+          canonicalConversationId: operation.conversationId,
+          kind: "DIRECT",
+          title: "Conversación",
+          localIdentityId: this.identityId ?? "",
+          peerIdentityId: operation.senderIdentityId,
+          peerDeviceId: operation.senderDeviceId,
+          lastActivityAt: operation.clientCreatedAt ?? Date.now(),
+        });
+        await savePersistedMessage({
+          scopeKey,
+          messageId: operation.messageId,
+          operationId: operation.operationId,
+          conversationId: operation.conversationId,
+          senderIdentityId: operation.senderIdentityId,
+          senderDeviceId: operation.senderDeviceId,
+          messageType: "TEXT",
+          encryptedPayload: operation.encryptedPayload,
+          text,
+          clientCreatedAt: operation.clientCreatedAt ?? Date.now(),
+          deliveryState: "DELIVERED",
+          readAt: undefined,
+          isMine: false,
+        });
+      }
       this.dispatchInboundOperation(operation);
       await markInboundOperationApplied(operation.operationId);
     } finally {
@@ -593,6 +1166,12 @@ export class WebRealtimeClient {
     const pending = await pendingInboundOperations();
     for (const operation of pending) {
       await this.processInboundOperation(operation);
+      this.acknowledge(
+        operation.messageId,
+        operation.senderIdentityId,
+        operation.senderDeviceId,
+        operation.operationId,
+      );
     }
   }
 

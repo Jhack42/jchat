@@ -159,6 +159,59 @@ pub enum ClientEvent {
         code: String,
         message: String,
     },
+    HistoryTransferRequest {
+        transfer_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferStart {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        snapshot_cutoff_cursor: String,
+        total_blocks: u32,
+        snapshot_hash: String,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferBlock {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        block_id: String,
+        operation_id: String,
+        block_index: u32,
+        total_blocks: u32,
+        block_hash: String,
+        payload: String,
+        signature: String,
+    },
+    HistoryTransferAck {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        block_id: String,
+        operation_id: String,
+        block_index: u32,
+        block_hash: String,
+        signature: String,
+    },
+    HistoryTransferResume {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        received_blocks: Vec<u32>,
+        signature: String,
+    },
+    HistoryTransferCancel {
+        transfer_id: Uuid,
+        reason: String,
+        signature: String,
+    },
+    HistoryTransferComplete {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        snapshot_hash: String,
+        signature: String,
+    },
     CallInvite {
         #[serde(flatten)]
         envelope: CallClientEnvelope,
@@ -417,6 +470,75 @@ pub enum ServerEvent {
         code: String,
         message: String,
     },
+    HistoryTransferRequest {
+        transfer_id: Uuid,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferOffer {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        snapshot_cutoff_cursor: String,
+        total_blocks: u32,
+        snapshot_hash: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferBlock {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        block_id: String,
+        operation_id: String,
+        block_index: u32,
+        total_blocks: u32,
+        block_hash: String,
+        payload: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferAck {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        block_id: String,
+        operation_id: String,
+        block_index: u32,
+        block_hash: String,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferResume {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        received_blocks: Vec<u32>,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferCancel {
+        transfer_id: Uuid,
+        reason: String,
+        sender_identity_id: Uuid,
+        sender_device_id: Uuid,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
+    HistoryTransferComplete {
+        transfer_id: Uuid,
+        snapshot_id: Uuid,
+        snapshot_hash: String,
+        recipient_identity_id: Uuid,
+        recipient_device_id: Uuid,
+        signature: String,
+    },
     CallInvite {
         #[serde(flatten)]
         envelope: CallServerEnvelope,
@@ -589,8 +711,14 @@ mod tests {
         );
         assert_eq!(decoded["sender_device_id"], sender_device_id.to_string());
         assert_eq!(decoded["operation_id"], message_id.to_string());
-        assert_eq!(decoded["recipient_identity_id"], Uuid::from_u128(4).to_string());
-        assert_eq!(decoded["recipient_device_id"], Uuid::from_u128(5).to_string());
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            Uuid::from_u128(4).to_string()
+        );
+        assert_eq!(
+            decoded["recipient_device_id"],
+            Uuid::from_u128(5).to_string()
+        );
     }
 
     #[test]

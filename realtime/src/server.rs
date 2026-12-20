@@ -11,6 +11,11 @@ use crate::{
         BINARY_HEADER_BYTES, BinaryChunk, FileTransferMetadata, FileTransferRegistry,
         TransferError, is_lower_sha256, raw_sha256_hex,
     },
+    history_transfer::{
+        HistoryTransferRegistry, MAX_HISTORY_BLOCK_BYTES, ack_signing_bytes, block_signing_bytes,
+        cancel_signing_bytes, complete_signing_bytes, is_lower_sha256 as is_lower_history_sha256,
+        request_signing_bytes, resume_signing_bytes, start_signing_bytes,
+    },
     profile::{MAX_AVATAR_BYTES, PendingProfileSync, ProfileMetadataRegistry},
     protocol::{
         CALL_MAX_PAYLOAD_BYTES, CALL_PROTOCOL_VERSION, CallClientEnvelope, CallServerEnvelope,
@@ -80,6 +85,7 @@ struct AppState {
     profile_metadata: Arc<ProfileMetadataRegistry>,
     delivery_store: Arc<dyn MessageDeliveryStore>,
     file_transfers: Arc<FileTransferRegistry>,
+    history_transfers: Arc<HistoryTransferRegistry>,
     instance_id: Uuid,
     notification_client: Client,
     revoked_devices: Arc<DashMap<(Uuid, Uuid), u64>>,
@@ -113,6 +119,7 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
         profile_metadata: Arc::new(ProfileMetadataRegistry::default()),
         delivery_store,
         file_transfers: Arc::new(FileTransferRegistry::default()),
+        history_transfers: Arc::new(HistoryTransferRegistry::default()),
         instance_id: Uuid::new_v4(),
         notification_client: Client::new(),
         revoked_devices: Arc::new(DashMap::new()),
@@ -129,6 +136,22 @@ pub async fn serve(listener: TcpListener, settings: Settings) -> Result<(), std:
                 .expire(tokio::time::Instant::now().into_std());
             if expired > 0 {
                 tracing::info!(event = "MESSAGE_EXPIRED", expired_messages = expired);
+            }
+        }
+    });
+    let history_cleanup_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let expired = history_cleanup_state
+                .history_transfers
+                .expire(Instant::now().into_std());
+            if expired > 0 {
+                tracing::info!(
+                    event = "HISTORY_TRANSFER_METADATA_EXPIRED",
+                    expired_transfers = expired
+                );
             }
         }
     });
@@ -275,10 +298,7 @@ async fn authorize_realtime_principal(
         Ok(response) => {
             let status = response.status();
             let status_code = status.as_u16();
-            let body = response
-                .json::<RealtimeAuthorizationResponse>()
-                .await
-                .ok();
+            let body = response.json::<RealtimeAuthorizationResponse>().await.ok();
             classify_authorization_response(status_code, body.as_ref())
         }
         Err(error) => {
@@ -620,7 +640,9 @@ async fn admin_disconnect_device(
     if let Some(response) = authorize_admin(&state, &headers) {
         return response;
     }
-    state.revoked_devices.insert((identity_id, device_id), now_millis());
+    state
+        .revoked_devices
+        .insert((identity_id, device_id), now_millis());
     let event = ServerEvent::DeviceRevoked {
         identity_id,
         device_id,
@@ -642,7 +664,11 @@ async fn admin_disconnect_device(
         disconnected,
         "Realtime gateway delivered the frontend revocation event"
     );
-    (StatusCode::OK, Json(serde_json::json!({ "disconnected": disconnected }))).into_response()
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "disconnected": disconnected })),
+    )
+        .into_response()
 }
 
 fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Option<Response> {
@@ -2236,6 +2262,492 @@ fn handle_client_event(
                 );
             }
         }
+        ClientEvent::HistoryTransferRequest {
+            transfer_id,
+            recipient_identity_id,
+            recipient_device_id,
+            signature,
+        } => {
+            if !principal.can_send
+                || recipient_identity_id != principal.identity_id
+                || recipient_device_id == principal.device_id
+                || !verify_history_signature(
+                    principal,
+                    &request_signing_bytes(
+                        transfer_id,
+                        principal.identity_id,
+                        principal.device_id,
+                        recipient_identity_id,
+                        recipient_device_id,
+                    ),
+                    &signature,
+                )
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_forbidden",
+                    "Solicitud de transferencia no autorizada",
+                );
+                return Ok(());
+            }
+            if state.connections.deliver(
+                recipient_identity_id,
+                recipient_device_id,
+                &ServerEvent::HistoryTransferRequest {
+                    transfer_id,
+                    sender_identity_id: principal.identity_id,
+                    sender_device_id: principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    signature,
+                }
+                .json(),
+            ) == 0
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_recipient_offline",
+                    "El dispositivo Android no está conectado",
+                );
+            }
+        }
+        ClientEvent::HistoryTransferStart {
+            transfer_id,
+            snapshot_id,
+            snapshot_cutoff_cursor,
+            total_blocks,
+            snapshot_hash,
+            recipient_identity_id,
+            recipient_device_id,
+            signature,
+        } => {
+            let signature_bytes = start_signing_bytes(
+                transfer_id,
+                snapshot_id,
+                &snapshot_cutoff_cursor,
+                total_blocks,
+                &snapshot_hash,
+                principal.identity_id,
+                principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
+            );
+            if !principal.can_send
+                || !verify_history_signature(principal, &signature_bytes, &signature)
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_forbidden",
+                    "Inicio de transferencia no autorizado",
+                );
+                return Ok(());
+            }
+            if state
+                .connections
+                .connections_for_device(recipient_identity_id, recipient_device_id)
+                == 0
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_recipient_offline",
+                    "El dispositivo Web no está conectado",
+                );
+                return Ok(());
+            }
+            let transfer = match state.history_transfers.register(
+                transfer_id,
+                snapshot_id,
+                snapshot_cutoff_cursor.clone(),
+                total_blocks,
+                snapshot_hash.clone(),
+                principal.identity_id,
+                principal.device_id,
+                recipient_identity_id,
+                recipient_device_id,
+            ) {
+                Ok(transfer) => transfer,
+                Err(_) => {
+                    send_error(
+                        outbound,
+                        "history_transfer_rejected",
+                        "Metadatos de transferencia inválidos o límite alcanzado",
+                    );
+                    return Ok(());
+                }
+            };
+            if state.connections.deliver(
+                transfer.recipient_identity_id,
+                transfer.recipient_device_id,
+                &ServerEvent::HistoryTransferOffer {
+                    transfer_id,
+                    snapshot_id,
+                    snapshot_cutoff_cursor,
+                    total_blocks,
+                    snapshot_hash,
+                    sender_identity_id: principal.identity_id,
+                    sender_device_id: principal.device_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                    signature,
+                }
+                .json(),
+            ) == 0
+            {
+                state.history_transfers.remove(transfer_id);
+                send_error(
+                    outbound,
+                    "history_transfer_recipient_offline",
+                    "El dispositivo Web se desconectó",
+                );
+            }
+        }
+        ClientEvent::HistoryTransferBlock {
+            transfer_id,
+            snapshot_id,
+            block_id,
+            operation_id,
+            block_index,
+            total_blocks,
+            block_hash,
+            payload,
+            signature,
+        } => {
+            let Some(transfer) = state.history_transfers.get(transfer_id) else {
+                send_error(
+                    outbound,
+                    "history_transfer_expired",
+                    "La transferencia no existe o expiró",
+                );
+                return Ok(());
+            };
+            let signature_bytes = block_signing_bytes(
+                transfer_id,
+                snapshot_id,
+                &block_id,
+                block_index,
+                total_blocks,
+                &block_hash,
+            );
+            let payload_bytes = URL_SAFE_NO_PAD.decode(&payload).unwrap_or_default();
+            if !principal.can_send
+                || block_id != format!("{snapshot_id}:{block_index}")
+                || operation_id != block_id
+                || total_blocks != transfer.total_blocks
+                || payload_bytes.is_empty()
+                || payload_bytes.len() > MAX_HISTORY_BLOCK_BYTES
+                || !is_lower_history_sha256(&block_hash)
+                || raw_sha256_hex(&payload_bytes) != block_hash
+                || !verify_history_signature(principal, &signature_bytes, &signature)
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_invalid_block",
+                    "Bloque de transferencia inválido",
+                );
+                return Ok(());
+            }
+            if state
+                .history_transfers
+                .record_block(
+                    transfer_id,
+                    snapshot_id,
+                    principal.identity_id,
+                    principal.device_id,
+                    block_index,
+                    &block_hash,
+                )
+                .is_err()
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_rejected_block",
+                    "Bloque fuera de la transferencia autorizada",
+                );
+                return Ok(());
+            }
+            if state.connections.deliver(
+                transfer.recipient_identity_id,
+                transfer.recipient_device_id,
+                &ServerEvent::HistoryTransferBlock {
+                    transfer_id,
+                    snapshot_id,
+                    block_id,
+                    operation_id,
+                    block_index,
+                    total_blocks,
+                    block_hash,
+                    payload,
+                    sender_identity_id: principal.identity_id,
+                    sender_device_id: principal.device_id,
+                    signature,
+                }
+                .json(),
+            ) == 0
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_recipient_offline",
+                    "El bloque no pudo entregarse; reanuda la transferencia",
+                );
+            }
+        }
+        ClientEvent::HistoryTransferAck {
+            transfer_id,
+            snapshot_id,
+            block_id,
+            operation_id,
+            block_index,
+            block_hash,
+            signature,
+        } => {
+            let Some(transfer) = state.history_transfers.get(transfer_id) else {
+                send_error(
+                    outbound,
+                    "history_transfer_expired",
+                    "La transferencia no existe o expiró",
+                );
+                return Ok(());
+            };
+            let signature_bytes = ack_signing_bytes(
+                transfer_id,
+                snapshot_id,
+                &block_id,
+                block_index,
+                &block_hash,
+                principal.identity_id,
+                principal.device_id,
+            );
+            if !principal.can_send
+                || block_id != format!("{snapshot_id}:{block_index}")
+                || operation_id != block_id
+                || !verify_history_signature(principal, &signature_bytes, &signature)
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_invalid_ack",
+                    "ACK de bloque inválido",
+                );
+                return Ok(());
+            }
+            if state
+                .history_transfers
+                .acknowledge_block(
+                    transfer_id,
+                    snapshot_id,
+                    principal.identity_id,
+                    principal.device_id,
+                    block_index,
+                    &block_hash,
+                )
+                .is_err()
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_rejected_ack",
+                    "ACK no corresponde al destinatario o bloque",
+                );
+                return Ok(());
+            }
+            if state.connections.deliver(
+                transfer.sender_identity_id,
+                transfer.sender_device_id,
+                &ServerEvent::HistoryTransferAck {
+                    transfer_id,
+                    snapshot_id,
+                    block_id,
+                    operation_id,
+                    block_index,
+                    block_hash,
+                    recipient_identity_id: principal.identity_id,
+                    recipient_device_id: principal.device_id,
+                    signature,
+                }
+                .json(),
+            ) == 0
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_sender_offline",
+                    "ACK almacenado en el dispositivo Web; el emisor puede reanudar",
+                );
+            }
+        }
+        ClientEvent::HistoryTransferResume {
+            transfer_id,
+            snapshot_id,
+            received_blocks,
+            signature,
+        } => {
+            let Some(transfer) = state.history_transfers.get(transfer_id) else {
+                send_error(
+                    outbound,
+                    "history_transfer_expired",
+                    "La transferencia no existe o expiró",
+                );
+                return Ok(());
+            };
+            let signature_bytes = resume_signing_bytes(
+                transfer_id,
+                snapshot_id,
+                &received_blocks,
+                principal.identity_id,
+                principal.device_id,
+            );
+            let indexes = received_blocks
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            if !principal.can_send
+                || snapshot_id != transfer.snapshot_id
+                || received_blocks.len() > transfer.total_blocks as usize
+                || indexes.len() != received_blocks.len()
+                || received_blocks
+                    .iter()
+                    .any(|index| *index >= transfer.total_blocks)
+                || !verify_history_signature(principal, &signature_bytes, &signature)
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_invalid_resume",
+                    "Solicitud de reanudación inválida",
+                );
+                return Ok(());
+            }
+            if state.connections.deliver(
+                transfer.sender_identity_id,
+                transfer.sender_device_id,
+                &ServerEvent::HistoryTransferResume {
+                    transfer_id,
+                    snapshot_id,
+                    received_blocks,
+                    recipient_identity_id: principal.identity_id,
+                    recipient_device_id: principal.device_id,
+                    signature,
+                }
+                .json(),
+            ) == 0
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_sender_offline",
+                    "El emisor no está conectado",
+                );
+            }
+        }
+        ClientEvent::HistoryTransferCancel {
+            transfer_id,
+            reason,
+            signature,
+        } => {
+            let Some(transfer) = state.history_transfers.get(transfer_id) else {
+                send_error(
+                    outbound,
+                    "history_transfer_expired",
+                    "La transferencia no existe o expiró",
+                );
+                return Ok(());
+            };
+            let valid_reason = !reason.is_empty()
+                && reason.len() <= 64
+                && reason
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+            let signed = cancel_signing_bytes(
+                transfer_id,
+                &reason,
+                transfer.sender_identity_id,
+                transfer.sender_device_id,
+                transfer.recipient_identity_id,
+                transfer.recipient_device_id,
+            );
+            let is_party = (principal.identity_id, principal.device_id)
+                == (transfer.sender_identity_id, transfer.sender_device_id)
+                || (principal.identity_id, principal.device_id)
+                    == (transfer.recipient_identity_id, transfer.recipient_device_id);
+            if !principal.can_send
+                || !valid_reason
+                || !is_party
+                || !verify_history_signature(principal, &signed, &signature)
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_forbidden",
+                    "Cancelación no autorizada",
+                );
+                return Ok(());
+            }
+            state.history_transfers.remove(transfer_id);
+            let (other_identity, other_device) = if (principal.identity_id, principal.device_id)
+                == (transfer.sender_identity_id, transfer.sender_device_id)
+            {
+                (transfer.recipient_identity_id, transfer.recipient_device_id)
+            } else {
+                (transfer.sender_identity_id, transfer.sender_device_id)
+            };
+            state.connections.deliver(
+                other_identity,
+                other_device,
+                &ServerEvent::HistoryTransferCancel {
+                    transfer_id,
+                    reason,
+                    sender_identity_id: transfer.sender_identity_id,
+                    sender_device_id: transfer.sender_device_id,
+                    recipient_identity_id: transfer.recipient_identity_id,
+                    recipient_device_id: transfer.recipient_device_id,
+                    signature,
+                }
+                .json(),
+            );
+        }
+        ClientEvent::HistoryTransferComplete {
+            transfer_id,
+            snapshot_id,
+            snapshot_hash,
+            signature,
+        } => {
+            let Some(transfer) = state.history_transfers.get(transfer_id) else {
+                send_error(
+                    outbound,
+                    "history_transfer_expired",
+                    "La transferencia no existe o expiró",
+                );
+                return Ok(());
+            };
+            let signed = complete_signing_bytes(
+                transfer_id,
+                snapshot_id,
+                &snapshot_hash,
+                principal.identity_id,
+                principal.device_id,
+            );
+            if !principal.can_send
+                || snapshot_id != transfer.snapshot_id
+                || snapshot_hash != transfer.snapshot_hash
+                || !verify_history_signature(principal, &signed, &signature)
+                || state.history_transfers.is_complete(transfer_id).is_err()
+            {
+                send_error(
+                    outbound,
+                    "history_transfer_invalid_complete",
+                    "Finalización inválida o incompleta",
+                );
+                return Ok(());
+            }
+            state.history_transfers.remove(transfer_id);
+            state.connections.deliver(
+                transfer.sender_identity_id,
+                transfer.sender_device_id,
+                &ServerEvent::HistoryTransferComplete {
+                    transfer_id,
+                    snapshot_id,
+                    snapshot_hash,
+                    recipient_identity_id: principal.identity_id,
+                    recipient_device_id: principal.device_id,
+                    signature,
+                }
+                .json(),
+            );
+        }
         ClientEvent::Send {
             message_id,
             operation_id,
@@ -2282,7 +2794,10 @@ fn handle_client_event(
                 encrypted_payload: encrypted_payload.clone(),
                 accepted_at,
             };
-            if !state.deduplicator.claim(principal.identity_id, operation_id) {
+            if !state
+                .deduplicator
+                .claim(principal.identity_id, operation_id)
+            {
                 tracing::info!(
                     event = "MESSAGE_DUPLICATE_ACCEPTED",
                     message_id = %message_id,
@@ -2365,9 +2880,10 @@ fn handle_client_event(
                 recipient_identity_id = %recipient_identity_id,
                 recipient_device_id = %recipient_device_id
             );
-            let delivered = state
-                .connections
-                .deliver(recipient_identity_id, recipient_device_id, &delivery);
+            let delivered =
+                state
+                    .connections
+                    .deliver(recipient_identity_id, recipient_device_id, &delivery);
             if delivered == 0 {
                 if !waiting {
                     tracing::warn!(
@@ -2522,9 +3038,12 @@ fn handle_client_event(
                 );
                 return Ok(());
             }
-            state
-                .delivery_store
-                .confirm(message_id, operation_id, principal.identity_id, principal.device_id);
+            state.delivery_store.confirm(
+                message_id,
+                operation_id,
+                principal.identity_id,
+                principal.device_id,
+            );
             tracing::info!(
                 event = "MESSAGE_DELIVERED_ACK",
                 message_id = %message_id,
@@ -2961,6 +3480,13 @@ fn persistence_mode_name(mode: MessagePersistenceMode) -> &'static str {
     }
 }
 
+fn verify_history_signature(principal: &Principal, message: &[u8], signature: &str) -> bool {
+    let Ok(signature) = URL_SAFE_NO_PAD.decode(signature) else {
+        return false;
+    };
+    signature.len() == 64 && principal.verify_device_signature(message, &signature)
+}
+
 fn send_error(outbound: &mpsc::Sender<String>, code: &'static str, message: &'static str) {
     let _ = outbound.try_send(ServerEvent::Error { code, message }.json());
 }
@@ -2986,9 +3512,9 @@ fn valid_profile_hash(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MESSAGE_DELETE_WINDOW_MILLIS, admin_error, bearer_token, has_valid_admin_bearer,
-        is_within_message_delete_window, classify_authorization_response,
-        AuthorizationOutcome, RealtimeAuthorizationRequest, RealtimeAuthorizationResponse,
+        AuthorizationOutcome, MESSAGE_DELETE_WINDOW_MILLIS, RealtimeAuthorizationRequest,
+        RealtimeAuthorizationResponse, admin_error, bearer_token, classify_authorization_response,
+        has_valid_admin_bearer, is_within_message_delete_window,
     };
     use axum::{
         body::to_bytes,

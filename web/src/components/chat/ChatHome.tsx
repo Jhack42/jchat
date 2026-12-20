@@ -9,6 +9,7 @@ import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
+import { persistedMessages } from "@/lib/realtime/WebOperationStore";
 import { directConversationId } from "@/lib/conversation/ConversationIdentity";
 
 type IconName =
@@ -90,6 +91,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }>>([]);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [historyTransferStatus, setHistoryTransferStatus] = useState<string | null>(null);
+  const [historyTransferBusy, setHistoryTransferBusy] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -292,6 +295,106 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       .then(setConversationId)
       .catch(() => setConversationId(""));
   }, [identityRef]);
+
+  useEffect(() => {
+    if (!identityId || !conversationId) return;
+    let active = true;
+    void (async () => {
+      const realtime = getWebRealtimeClient();
+      await realtime.start().catch(() => undefined);
+      const scopeKey = `${identityId}:${realtime.getDeviceId() ?? "unknown"}`;
+      const persisted = await persistedMessages(scopeKey, conversationId);
+      if (!active) return;
+      setMessages(persisted
+        .sort((left, right) => left.clientCreatedAt - right.clientCreatedAt)
+        .map((message) => ({
+          id: message.messageId,
+          text: message.text,
+          mine: message.isMine,
+          createdAt: message.clientCreatedAt,
+        })));
+    })();
+    return () => {
+      active = false;
+    };
+  }, [identityId, conversationId]);
+
+  useEffect(() => {
+    const handleTransferStarted = (event: Event) => {
+      const detail = (event as CustomEvent<{ totalBlocks?: number }>).detail;
+      setHistoryTransferStatus(
+        `Recibiendo historial (${detail?.totalBlocks ?? 0} bloques)...`,
+      );
+      setHistoryTransferBusy(true);
+    };
+    const handleTransferProgress = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        blockIndex?: number;
+        totalBlocks?: number;
+      }>).detail;
+      if (detail?.blockIndex !== undefined && detail.totalBlocks !== undefined) {
+        setHistoryTransferStatus(
+          `Recibiendo historial: ${detail.blockIndex + 1}/${detail.totalBlocks}`,
+        );
+      }
+    };
+    const handleTransferComplete = async () => {
+      setHistoryTransferStatus("Historial importado y guardado en este navegador.");
+      setHistoryTransferBusy(false);
+      if (!identityId || !conversationId) return;
+      try {
+        const realtime = getWebRealtimeClient();
+        const scopeKey = `${identityId}:${realtime.getDeviceId() ?? "unknown"}`;
+        const persisted = await persistedMessages(scopeKey, conversationId);
+        setMessages(persisted
+          .sort((left, right) => left.clientCreatedAt - right.clientCreatedAt)
+          .map((message) => ({
+            id: message.messageId,
+            text: message.text,
+            mine: message.isMine,
+            createdAt: message.clientCreatedAt,
+          })));
+      } catch (error) {
+        console.error("[JChat web] No se pudo recargar el historial importado.", error);
+        setHistoryTransferStatus("El historial se guardó, pero no se pudo actualizar la vista.");
+      }
+    };
+    const handleTransferError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      setHistoryTransferStatus(detail?.message ?? "Falló la transferencia del historial.");
+      setHistoryTransferBusy(false);
+    };
+    const handleTransferCancelled = () => {
+      setHistoryTransferStatus("La transferencia de historial fue cancelada.");
+      setHistoryTransferBusy(false);
+    };
+    window.addEventListener("jchat:history-transfer-started", handleTransferStarted);
+    window.addEventListener("jchat:history-transfer-progress", handleTransferProgress);
+    window.addEventListener("jchat:history-transfer-complete", handleTransferComplete);
+    window.addEventListener("jchat:history-transfer-error", handleTransferError);
+    window.addEventListener("jchat:history-transfer-cancelled", handleTransferCancelled);
+    return () => {
+      window.removeEventListener("jchat:history-transfer-started", handleTransferStarted);
+      window.removeEventListener("jchat:history-transfer-progress", handleTransferProgress);
+      window.removeEventListener("jchat:history-transfer-complete", handleTransferComplete);
+      window.removeEventListener("jchat:history-transfer-error", handleTransferError);
+      window.removeEventListener("jchat:history-transfer-cancelled", handleTransferCancelled);
+    };
+  }, [identityId, conversationId]);
+
+  const requestHistoryTransfer = async () => {
+    if (!targetDeviceId) return;
+    setHistoryTransferBusy(true);
+    setHistoryTransferStatus("Solicitando el historial al dispositivo Android...");
+    try {
+      await getWebRealtimeClient().requestHistoryTransfer(targetDeviceId);
+    } catch (error) {
+      setHistoryTransferBusy(false);
+      setHistoryTransferStatus(
+        error instanceof Error ? error.message : "No se pudo solicitar el historial.",
+      );
+    }
+  };
 
   const sendDraft = async () => {
     if (!identityId || !targetDeviceId || !draft.trim() || !conversationId) return;
@@ -555,20 +658,30 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   ?? "Esperando Android"}
               </p>
             </div>
-            {androidDevices.length > 1 && (
-              <select
-                aria-label="Dispositivo Android"
-                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
-                value={targetDeviceId}
-                onChange={(event) => setTargetDeviceId(event.target.value)}
+            <div className="flex items-center gap-2">
+              {androidDevices.length > 1 && (
+                <select
+                  aria-label="Dispositivo Android"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                  value={targetDeviceId}
+                  onChange={(event) => setTargetDeviceId(event.target.value)}
+                >
+                  {androidDevices.map((device) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium disabled:opacity-50 dark:border-[#374248]"
+                disabled={!identityId || !targetDeviceId || historyTransferBusy}
+                onClick={requestHistoryTransfer}
+                type="button"
               >
-                {androidDevices.map((device) => (
-                  <option key={device.deviceId} value={device.deviceId}>
-                    {device.name}
-                  </option>
-                ))}
-              </select>
-            )}
+                Importar historial
+              </button>
+            </div>
           </header>
           <div className="relative z-10 flex min-h-0 flex-1 flex-col">
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
@@ -635,6 +748,14 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             {sendError && (
               <p className="px-4 pb-2 text-sm text-red-600 dark:text-red-400" role="alert">
                 {sendError}
+              </p>
+            )}
+            {historyTransferStatus && (
+              <p
+                className="px-4 pb-2 text-sm text-slate-600 dark:text-[#aebac1]"
+                role="status"
+              >
+                {historyTransferStatus}
               </p>
             )}
           </div>

@@ -1,12 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { IDBFactory } from "fake-indexeddb";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { webcrypto } from "node:crypto";
 import {
+  beginHistoryTransfer,
+  cleanupExpiredHistoryTransfers,
+  finalizeHistoryTransfer,
+  historyTransfer,
   markInboundOperationApplied,
   openRealtimeDatabase,
   pendingInboundOperations,
   pendingWebOperations,
+  persistedHistoryBlocks,
+  persistedMessages,
+  persistHistoryBlock,
+  putPersistedConversation,
   putPendingWebOperation,
   saveInboundOperation,
+  savePersistedMessage,
 } from "./WebOperationStore";
 
 const DATABASE_NAME = "jchat-web-realtime";
@@ -23,6 +33,8 @@ async function deleteDatabase(): Promise<void> {
 describe("Web operation persistence", () => {
   beforeEach(() => {
     vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    vi.stubGlobal("crypto", webcrypto);
   });
 
   afterEach(async () => {
@@ -99,5 +111,192 @@ describe("Web operation persistence", () => {
     expect(pending).toEqual([operation]);
     expect(pending[0].operationId).toBe(operation.operationId);
     expect(pending[0].encryptedPayload).toBe(operation.encryptedPayload);
+  });
+
+  it("persists and reloads a complete text message without duplicating its operation", async () => {
+    await putPersistedConversation({
+      scopeKey: "account-1:device-1",
+      conversationId: "direct:v1:conversation",
+      canonicalConversationId: "direct:v1:conversation",
+      kind: "DIRECT",
+      title: "Conversación",
+      localIdentityId: "identity-1",
+      peerIdentityId: "identity-2",
+      peerDeviceId: "device-2",
+      lastActivityAt: 789,
+    });
+    const message = {
+      scopeKey: "account-1:device-1",
+      messageId: "message-1",
+      operationId: "operation-1",
+      conversationId: "direct:v1:conversation",
+      senderIdentityId: "identity-1",
+      senderDeviceId: "device-1",
+      recipientIdentityId: "identity-2",
+      recipientDeviceId: "device-2",
+      messageType: "TEXT" as const,
+      encryptedPayload: "SG9sYQ",
+      text: "Hola",
+      clientCreatedAt: 789,
+      senderSequence: 789,
+      deliveryState: "DELIVERED" as const,
+      isMine: true,
+    };
+
+    await expect(savePersistedMessage(message)).resolves.toBe("new");
+    await expect(savePersistedMessage(message)).resolves.toBe("duplicate");
+    await expect(persistedMessages("account-1:device-1", "direct:v1:conversation"))
+      .resolves.toEqual([message]);
+  });
+
+  it("isolates persisted messages between accounts and devices", async () => {
+    const base = {
+      messageId: "message-separated",
+      operationId: "operation-separated",
+      conversationId: "direct:v1:conversation",
+      senderIdentityId: "identity-1",
+      messageType: "TEXT" as const,
+      encryptedPayload: "SG9sYQ",
+      text: "Privado",
+      clientCreatedAt: 800,
+      deliveryState: "DELIVERED" as const,
+      isMine: false,
+    };
+
+    await savePersistedMessage({ ...base, scopeKey: "account-1:device-1" });
+    await savePersistedMessage({ ...base, scopeKey: "account-1:device-2" });
+    await savePersistedMessage({ ...base, scopeKey: "account-2:device-1" });
+
+    expect(await persistedMessages("account-1:device-1")).toHaveLength(1);
+    expect(await persistedMessages("account-1:device-2")).toHaveLength(1);
+    expect(await persistedMessages("account-2:device-1")).toHaveLength(1);
+  });
+
+  it("stages encrypted blocks and atomically publishes only a complete snapshot", async () => {
+    const transfer = {
+      scopeKey: "identity-web:device-web",
+      transferId: "transfer-1",
+      snapshotId: "snapshot-1",
+      snapshotCutoffCursor: "42",
+      totalBlocks: 2,
+      snapshotHash: "a".repeat(64),
+      status: "RECEIVING" as const,
+    };
+    await beginHistoryTransfer(transfer);
+    await expect(persistHistoryBlock({
+      scopeKey: transfer.scopeKey,
+      transferId: transfer.transferId,
+      blockIndex: 0,
+      blockId: "snapshot-1:0",
+      operationId: "snapshot-1:0",
+      blockHash: "b".repeat(64),
+      payload: "first",
+    })).resolves.toBe("new");
+    await expect(persistedMessages(transfer.scopeKey)).resolves.toEqual([]);
+    await expect(finalizeHistoryTransfer(transfer, [], [])).rejects.toThrow();
+    await expect(historyTransfer(transfer.scopeKey, transfer.transferId))
+      .resolves.toMatchObject({ status: "RECEIVING" });
+
+    await persistHistoryBlock({
+      scopeKey: transfer.scopeKey,
+      transferId: transfer.transferId,
+      blockIndex: 1,
+      blockId: "snapshot-1:1",
+      operationId: "snapshot-1:1",
+      blockHash: "c".repeat(64),
+      payload: "second",
+    });
+
+    await expect(persistedHistoryBlocks(transfer.scopeKey, transfer.transferId))
+      .resolves.toHaveLength(2);
+    await finalizeHistoryTransfer(transfer, [{
+      scopeKey: transfer.scopeKey,
+      conversationId: "direct:v1:conversation",
+      canonicalConversationId: "direct:v1:conversation",
+      kind: "DIRECT",
+      title: "Contacto",
+      localIdentityId: "identity-web",
+      peerIdentityId: "identity-peer",
+      lastActivityAt: 100,
+    }], [{
+      scopeKey: transfer.scopeKey,
+      messageId: "snapshot-message",
+      operationId: "snapshot-operation",
+      conversationId: "direct:v1:conversation",
+      senderIdentityId: "identity-peer",
+      senderDeviceId: "android-peer",
+      messageType: "TEXT",
+      encryptedPayload: "SG9sYQ",
+      text: "Hola",
+      clientCreatedAt: 100,
+      deliveryState: "DELIVERED",
+      isMine: false,
+    }]);
+
+    await expect(historyTransfer(transfer.scopeKey, transfer.transferId))
+      .resolves.toMatchObject({ status: "COMPLETE" });
+    await expect(persistedMessages(transfer.scopeKey))
+      .resolves.toEqual([expect.objectContaining({ text: "Hola" })]);
+    await expect(persistedHistoryBlocks(transfer.scopeKey, transfer.transferId))
+      .resolves.toEqual([]);
+  });
+
+  it("removes staged blocks for abandoned expired transfers", async () => {
+    const transfer = {
+      scopeKey: "identity:device",
+      transferId: "expired-transfer",
+      snapshotId: "expired-snapshot",
+      snapshotCutoffCursor: "4",
+      totalBlocks: 1,
+      snapshotHash: "a".repeat(64),
+      status: "RECEIVING" as const,
+      expiresAt: 10,
+    };
+    await beginHistoryTransfer(transfer);
+    await persistHistoryBlock({
+      scopeKey: transfer.scopeKey,
+      transferId: transfer.transferId,
+      blockIndex: 0,
+      blockId: `${transfer.snapshotId}:0`,
+      operationId: `${transfer.snapshotId}:0`,
+      blockHash: "b".repeat(64),
+      payload: "YQ",
+    });
+
+    await cleanupExpiredHistoryTransfers(transfer.scopeKey, 11);
+
+    await expect(historyTransfer(transfer.scopeKey, transfer.transferId))
+      .resolves.toBeUndefined();
+    await expect(persistedHistoryBlocks(transfer.scopeKey, transfer.transferId))
+      .resolves.toEqual([]);
+  });
+
+  it("stores message content as authenticated ciphertext in IndexedDB", async () => {
+    const message = {
+      scopeKey: "identity-web:device-web",
+      messageId: "encrypted-message",
+      operationId: "encrypted-operation",
+      conversationId: "direct:v1:conversation",
+      senderIdentityId: "identity-peer",
+      messageType: "TEXT" as const,
+      encryptedPayload: "c2VjcmV0",
+      text: "secreto",
+      clientCreatedAt: 101,
+      deliveryState: "DELIVERED" as const,
+      isMine: false,
+    };
+    await savePersistedMessage(message);
+    const database = await openRealtimeDatabase();
+    const stored = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const request = database.transaction("messages").objectStore("messages")
+        .get([message.scopeKey, message.messageId]);
+      request.onsuccess = () => resolve(request.result as Record<string, unknown>);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+    expect(stored.text).toBeUndefined();
+    expect(stored.encryptedPayload).toBeUndefined();
+    expect(stored.contentCiphertext).toEqual(expect.any(String));
+    await expect(persistedMessages(message.scopeKey)).resolves.toEqual([message]);
   });
 });

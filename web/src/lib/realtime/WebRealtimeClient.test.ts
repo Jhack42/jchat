@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
+import { webcrypto } from "node:crypto";
 import { WebRealtimeClient } from "./WebRealtimeClient";
 import { openRealtimeDatabase } from "./WebOperationStore";
 
@@ -64,17 +65,24 @@ async function seedDeviceKeyPair() {
 }
 
 function stubDeviceCrypto() {
+  const subtle = {
+    generateKey: webcrypto.subtle.generateKey.bind(webcrypto.subtle),
+    encrypt: webcrypto.subtle.encrypt.bind(webcrypto.subtle),
+    decrypt: webcrypto.subtle.decrypt.bind(webcrypto.subtle),
+    exportKey: vi.fn(async () => new Uint8Array(32).buffer),
+    sign: vi.fn(async () => new Uint8Array(64).buffer),
+  };
   vi.stubGlobal("crypto", {
-    subtle: {
-      exportKey: vi.fn(async () => new Uint8Array(32).buffer),
-      sign: vi.fn(async () => new Uint8Array(64).buffer),
-    },
+    subtle,
+    getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
+    randomUUID: webcrypto.randomUUID.bind(webcrypto),
   });
 }
 
 describe("WebRealtimeClient lifecycle", () => {
   beforeEach(() => {
     vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("crypto", webcrypto);
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.stubGlobal("fetch", vi.fn());
     vi.stubGlobal("CustomEvent", MockCustomEvent);
@@ -224,6 +232,8 @@ describe("WebRealtimeClient lifecycle", () => {
   it("envía texto con los identificadores exactos de identidad y dispositivo", () => {
     vi.stubGlobal("crypto", {
       randomUUID: () => "00000000-0000-4000-8000-000000000001",
+      subtle: webcrypto.subtle,
+      getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
     });
     const client = new WebRealtimeClient();
     const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
@@ -269,6 +279,8 @@ describe("WebRealtimeClient lifecycle", () => {
   it("reintenta tras recrear el cliente con el mismo operation_id persistido", async () => {
     vi.stubGlobal("crypto", {
       randomUUID: () => "00000000-0000-4000-8000-000000000099",
+      subtle: webcrypto.subtle,
+      getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
     });
     const firstClient = new WebRealtimeClient();
     const queued = await firstClient.queueText(

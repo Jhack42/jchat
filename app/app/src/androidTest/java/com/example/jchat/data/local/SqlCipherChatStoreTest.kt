@@ -114,6 +114,78 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun historySnapshotCapturesAccountScopedRowsAndPostCutoffChanges() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val otherAccountId = UUID.randomUUID().toString()
+        store.open()
+        val conversationId = store.startDirectConversation(
+            serverOrigin,
+            "remote-user",
+            "Contacto",
+            accountId
+        )
+        val firstMessageId = UUID.randomUUID().toString()
+        val firstOperationId = UUID.randomUUID().toString()
+        assertTrue(
+            store.saveMessage(
+                messageId = firstMessageId,
+                operationId = firstOperationId,
+                conversationId = conversationId,
+                senderIdentityRef = "local",
+                senderDeviceId = "android-1",
+                createdAt = 100L,
+                clientCreatedAt = 101L,
+                senderSequence = 1L,
+                plaintext = "antes del corte",
+                encryptedEnvelope = byteArrayOf(1, 2, 3),
+                deliveryState = "DELIVERED",
+                isMine = true
+            )
+        )
+
+        val localIdentityId = UUID.randomUUID().toString()
+        val snapshot = store.exportHistorySnapshot(accountId, localIdentityId)
+        assertEquals(localIdentityId, snapshot.localIdentityId)
+        assertTrue(snapshot.snapshotCutoffCursor.toLong() >= 1L)
+        assertEquals(listOf(conversationId), snapshot.conversations.map { it.conversationId })
+        assertEquals(1, snapshot.messages.size)
+        assertEquals(firstOperationId, snapshot.messages.single().operationId)
+        assertEquals("AQID", snapshot.messages.single().payloadBase64)
+        assertEquals(101L, snapshot.messages.single().clientCreatedAt)
+
+        val secondMessageId = UUID.randomUUID().toString()
+        val secondOperationId = UUID.randomUUID().toString()
+        assertTrue(
+            store.saveMessage(
+                messageId = secondMessageId,
+                operationId = secondOperationId,
+                conversationId = conversationId,
+                senderIdentityRef = "peer",
+                senderDeviceId = "android-peer",
+                createdAt = 200L,
+                clientCreatedAt = 201L,
+                senderSequence = 1L,
+                plaintext = "después del corte",
+                encryptedEnvelope = byteArrayOf(4, 5, 6),
+                deliveryState = "DELIVERED",
+                isMine = false
+            )
+        )
+        assertEquals(
+            listOf(secondOperationId),
+            store.historyMessageChangesAfter(
+                accountId,
+                snapshot.snapshotCutoffCursor.toLong()
+            ).map { it.operationId }
+        )
+        assertTrue(store.exportHistorySnapshot(otherAccountId, localIdentityId).messages.isEmpty())
+        store.close()
+    }
+
+    @Test
     fun migratesOnlyVerifiedLegacyConversationAndPreservesMessageState() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)

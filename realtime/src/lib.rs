@@ -4,6 +4,7 @@ pub mod config;
 pub mod connection;
 pub mod delivery_store;
 pub mod file_transfer;
+pub mod history_transfer;
 pub mod keys;
 pub mod profile;
 pub mod protocol;
