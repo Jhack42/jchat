@@ -136,6 +136,25 @@ export function completeSigningBytes(complete: {
   ].join("\n"));
 }
 
+export function cancelSigningBytes(cancel: {
+  transferId: string;
+  reason: string;
+  senderIdentityId: string;
+  senderDeviceId: string;
+  recipientIdentityId: string;
+  recipientDeviceId: string;
+}): Uint8Array {
+  return new TextEncoder().encode([
+    "JCHAT_HISTORY_TRANSFER_CANCEL_V1",
+    `transfer_id=${cancel.transferId}`,
+    `reason=${cancel.reason}`,
+    `sender_identity_id=${cancel.senderIdentityId}`,
+    `sender_device_id=${cancel.senderDeviceId}`,
+    `recipient_identity_id=${cancel.recipientIdentityId}`,
+    `recipient_device_id=${cancel.recipientDeviceId}`,
+  ].join("\n"));
+}
+
 export async function signDeviceOperation(
   keyPair: CryptoKeyPair,
   canonicalBytes: Uint8Array,

@@ -2794,10 +2794,12 @@ fn handle_client_event(
                 encrypted_payload: encrypted_payload.clone(),
                 accepted_at,
             };
-            if !state
-                .deduplicator
-                .claim(principal.identity_id, operation_id)
-            {
+            if !state.deduplicator.claim_for_route(
+                principal.identity_id,
+                operation_id,
+                recipient_identity_id,
+                recipient_device_id,
+            ) {
                 tracing::info!(
                     event = "MESSAGE_DUPLICATE_ACCEPTED",
                     message_id = %message_id,
@@ -2858,9 +2860,12 @@ fn handle_client_event(
                     recipient_device_id,
                     operation_id,
                 );
-                state
-                    .deduplicator
-                    .release(principal.identity_id, operation_id);
+                state.deduplicator.release_for_route(
+                    principal.identity_id,
+                    operation_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                );
                 send_ack(
                     outbound,
                     operation_id,
@@ -2899,9 +2904,12 @@ fn handle_client_event(
                     recipient_device_id,
                     operation_id,
                 );
-                state
-                    .deduplicator
-                    .release(principal.identity_id, operation_id);
+                state.deduplicator.release_for_route(
+                    principal.identity_id,
+                    operation_id,
+                    recipient_identity_id,
+                    recipient_device_id,
+                );
                 if state.settings.message_persistence_mode == MessagePersistenceMode::None {
                     send_ack(
                         outbound,

@@ -93,6 +93,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [sendError, setSendError] = useState<string | null>(null);
   const [historyTransferStatus, setHistoryTransferStatus] = useState<string | null>(null);
   const [historyTransferBusy, setHistoryTransferBusy] = useState(false);
+  const [historyTransferId, setHistoryTransferId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -321,7 +322,11 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
   useEffect(() => {
     const handleTransferStarted = (event: Event) => {
-      const detail = (event as CustomEvent<{ totalBlocks?: number }>).detail;
+      const detail = (event as CustomEvent<{
+        transferId?: string;
+        totalBlocks?: number;
+      }>).detail;
+      setHistoryTransferId(detail?.transferId ?? null);
       setHistoryTransferStatus(
         `Recibiendo historial (${detail?.totalBlocks ?? 0} bloques)...`,
       );
@@ -341,6 +346,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const handleTransferComplete = async () => {
       setHistoryTransferStatus("Historial importado y guardado en este navegador.");
       setHistoryTransferBusy(false);
+      setHistoryTransferId(null);
       if (!identityId || !conversationId) return;
       try {
         const realtime = getWebRealtimeClient();
@@ -367,6 +373,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const handleTransferCancelled = () => {
       setHistoryTransferStatus("La transferencia de historial fue cancelada.");
       setHistoryTransferBusy(false);
+      setHistoryTransferId(null);
     };
     window.addEventListener("jchat:history-transfer-started", handleTransferStarted);
     window.addEventListener("jchat:history-transfer-progress", handleTransferProgress);
@@ -387,11 +394,23 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     setHistoryTransferBusy(true);
     setHistoryTransferStatus("Solicitando el historial al dispositivo Android...");
     try {
-      await getWebRealtimeClient().requestHistoryTransfer(targetDeviceId);
+      const transferId = await getWebRealtimeClient().requestHistoryTransfer(targetDeviceId);
+      setHistoryTransferId(transferId);
     } catch (error) {
       setHistoryTransferBusy(false);
       setHistoryTransferStatus(
         error instanceof Error ? error.message : "No se pudo solicitar el historial.",
+      );
+    }
+  };
+
+  const cancelHistoryTransfer = async () => {
+    if (!historyTransferId) return;
+    try {
+      await getWebRealtimeClient().cancelHistoryTransfer(historyTransferId);
+    } catch (error) {
+      setHistoryTransferStatus(
+        error instanceof Error ? error.message : "No se pudo cancelar la transferencia.",
       );
     }
   };
@@ -681,6 +700,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               >
                 Importar historial
               </button>
+              {historyTransferBusy && historyTransferId && (
+                <button
+                  className="rounded-lg border border-red-300 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900 dark:text-red-300"
+                  onClick={cancelHistoryTransfer}
+                  type="button"
+                >
+                  Cancelar
+                </button>
+              )}
             </div>
           </header>
           <div className="relative z-10 flex min-h-0 flex-1 flex-col">

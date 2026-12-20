@@ -8,6 +8,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -669,6 +670,7 @@ private fun AuthenticatedJChatApp(
     val profilePhotoRevision by appViewModel.profilePhotoRevision.collectAsState()
     val messageDeletionDiagnostics by appViewModel.messageDeletionDiagnostics.collectAsState()
     val fileTransferDiagnostics by appViewModel.fileTransferDiagnostics.collectAsState()
+    val historyTransferStatus by appViewModel.historyTransferStatus.collectAsState()
     val dark = darkSetting ?: isSystemInDarkTheme()
     val entry by navController.currentBackStackEntryAsState()
     val route = entry?.destination?.route.orEmpty()
@@ -689,19 +691,33 @@ private fun AuthenticatedJChatApp(
 
     Scaffold(
         topBar = {
-            if (connectionState != ServerConnectionState.CONNECTED) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            Column {
+                if (connectionState != ServerConnectionState.CONNECTED) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
                     ) {
-                        MaterialSymbol("cloud_off", size = 18.sp)
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MaterialSymbol("cloud_off", size = 18.sp)
+                            Text(
+                                "Sin conexión con los servidores · se muestran los datos locales disponibles",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+                historyTransferStatus?.let { status ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ) {
                         Text(
-                            "Sin conexión con los servidores · se muestran los datos locales disponibles",
+                            status,
+                            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
                             style = MaterialTheme.typography.labelMedium
                         )
                     }

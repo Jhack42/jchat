@@ -74,7 +74,8 @@ data class RemoteIdentityDevice(
     val deviceId: String,
     val signingPublicKey: String,
     val status: String,
-    val name: String
+    val name: String,
+    val type: String = "UNKNOWN"
 )
 
 data class PendingDeviceAuthorization(
@@ -332,7 +333,8 @@ object JChatApi {
                 deviceId = device.getString("deviceId"),
                 signingPublicKey = device.getString("signingPublicKey"),
                 status = device.getString("status"),
-                name = device.optString("name")
+                name = device.optString("name"),
+                type = device.optString("type", "UNKNOWN")
             )
         }
     }

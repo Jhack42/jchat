@@ -218,7 +218,7 @@ pub fn now_millis() -> u64 {
 }
 
 pub struct Deduplicator {
-    entries: DashMap<(Uuid, Uuid), Instant>,
+    entries: DashMap<(Uuid, Uuid, Uuid, Uuid), Instant>,
     ttl: Duration,
     max_entries: usize,
 }
@@ -235,8 +235,18 @@ impl Default for Deduplicator {
 
 impl Deduplicator {
     pub fn claim(&self, sender_id: Uuid, message_id: Uuid) -> bool {
+        self.claim_for_route(sender_id, message_id, Uuid::nil(), Uuid::nil())
+    }
+
+    pub fn claim_for_route(
+        &self,
+        sender_id: Uuid,
+        message_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+    ) -> bool {
         let now = Instant::now();
-        let key = (sender_id, message_id);
+        let key = (sender_id, message_id, recipient_id, recipient_device_id);
         if self.entries.len() >= self.max_entries {
             self.entries
                 .retain(|_, stored| now.duration_since(*stored) < self.ttl);
@@ -261,7 +271,18 @@ impl Deduplicator {
     }
 
     pub fn release(&self, sender_id: Uuid, message_id: Uuid) {
-        self.entries.remove(&(sender_id, message_id));
+        self.release_for_route(sender_id, message_id, Uuid::nil(), Uuid::nil());
+    }
+
+    pub fn release_for_route(
+        &self,
+        sender_id: Uuid,
+        message_id: Uuid,
+        recipient_id: Uuid,
+        recipient_device_id: Uuid,
+    ) {
+        self.entries
+            .remove(&(sender_id, message_id, recipient_id, recipient_device_id));
     }
 }
 
@@ -550,12 +571,31 @@ mod tests {
         };
         let sender = Uuid::new_v4();
         let message = Uuid::new_v4();
-        deduplicator
-            .entries
-            .insert((sender, message), Instant::now() - Duration::from_secs(2));
+        deduplicator.entries.insert(
+            (sender, message, Uuid::nil(), Uuid::nil()),
+            Instant::now() - Duration::from_secs(2),
+        );
 
         assert!(deduplicator.claim(sender, message));
         assert!(!deduplicator.claim(sender, message));
+    }
+
+    #[test]
+    fn deduplicator_scopes_retries_to_the_exact_delivery_route() {
+        let deduplicator = Deduplicator::default();
+        let sender = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let identity = Uuid::new_v4();
+        let first_device = Uuid::new_v4();
+        let second_device = Uuid::new_v4();
+
+        assert!(deduplicator.claim_for_route(sender, operation, identity, first_device));
+        assert!(!deduplicator.claim_for_route(sender, operation, identity, first_device));
+        assert!(deduplicator.claim_for_route(sender, operation, identity, second_device));
+
+        deduplicator.release_for_route(sender, operation, identity, first_device);
+        assert!(deduplicator.claim_for_route(sender, operation, identity, first_device));
+        assert!(!deduplicator.claim_for_route(sender, operation, identity, second_device));
     }
 
     #[test]

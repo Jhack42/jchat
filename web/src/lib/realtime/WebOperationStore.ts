@@ -528,7 +528,11 @@ export async function beginHistoryTransfer(transfer: PersistedHistoryTransfer): 
         transaction.abort();
         return;
       }
-      if (!current) store.add(persistedTransfer);
+      if (!current) {
+        store.add(persistedTransfer);
+      } else if (current.status === "COMPLETE") {
+        store.put({ ...persistedTransfer, status: "RECEIVING" });
+      }
     };
     transaction.oncomplete = () => {
       database.close();
@@ -584,6 +588,37 @@ export async function cleanupExpiredHistoryTransfers(
     transaction.onerror = () => {
       database.close();
       reject(transaction.error ?? new Error("No se pudieron limpiar transferencias expiradas."));
+    };
+  });
+}
+
+export async function discardHistoryTransfer(
+  scopeKey: string,
+  transferId: string,
+): Promise<void> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(
+      [HISTORY_TRANSFER_STORE, HISTORY_BLOCK_STORE],
+      "readwrite",
+    );
+    transaction.objectStore(HISTORY_TRANSFER_STORE).delete([scopeKey, transferId]);
+    const blockRequest = transaction.objectStore(HISTORY_BLOCK_STORE)
+      .index("transfer")
+      .openCursor(IDBKeyRange.only([scopeKey, transferId]));
+    blockRequest.onsuccess = () => {
+      const cursor = blockRequest.result;
+      if (!cursor) return;
+      cursor.delete();
+      cursor.continue();
+    };
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo descartar la transferencia."));
     };
   });
 }

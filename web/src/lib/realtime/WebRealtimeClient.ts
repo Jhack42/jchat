@@ -5,11 +5,13 @@ import {
   openRealtimeDatabase,
   activeHistoryTransfers,
   beginHistoryTransfer,
+  discardHistoryTransfer,
   finalizeHistoryTransfer,
   historyTransfer,
   pendingInboundOperations,
   pendingWebOperations,
   persistedHistoryBlocks,
+  persistedConversations,
   putPendingWebOperation,
   removePendingWebOperation,
   putPersistedConversation,
@@ -25,6 +27,7 @@ import { readApiJson } from "../apiResponse";
 import {
   ackSigningBytes,
   blockSigningBytes,
+  cancelSigningBytes,
   completeSigningBytes,
   decodeBase64Url,
   requestSigningBytes,
@@ -151,11 +154,13 @@ export class WebRealtimeClient {
     return this.identityId;
   }
 
-  async requestHistoryTransfer(recipientDeviceId: string): Promise<string> {
+  async requestHistoryTransfer(
+    recipientDeviceId: string,
+    transferId = crypto.randomUUID(),
+  ): Promise<string> {
     if (!this.identityId || !this.deviceId || this.socket?.readyState !== WebSocket.OPEN) {
       throw new Error("Conecta JChat Web antes de solicitar el historial.");
     }
-    const transferId = crypto.randomUUID();
     const keyPair = await getEd25519KeyPair();
     const signature = await signDeviceOperation(
       keyPair,
@@ -175,6 +180,36 @@ export class WebRealtimeClient {
       signature,
     }));
     return transferId;
+  }
+
+  async cancelHistoryTransfer(transferId: string): Promise<void> {
+    if (!this.identityId || !this.deviceId) {
+      throw new Error("No se pudo identificar el dispositivo Web.");
+    }
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const transfer = await historyTransfer(scopeKey, transferId);
+    if (!transfer || transfer.status !== "RECEIVING"
+      || !transfer.senderIdentityId || !transfer.senderDeviceId) {
+      throw new Error("No existe una transferencia activa que cancelar.");
+    }
+    const reason = "user_cancelled";
+    const keyPair = await getEd25519KeyPair();
+    const signature = await signDeviceOperation(keyPair, cancelSigningBytes({
+      transferId,
+      reason,
+      senderIdentityId: transfer.senderIdentityId,
+      senderDeviceId: transfer.senderDeviceId,
+      recipientIdentityId: this.identityId,
+      recipientDeviceId: this.deviceId,
+    }));
+    this.sendTransferFrame({
+      type: "history_transfer_cancel",
+      transfer_id: transferId,
+      reason,
+      signature,
+    });
+    await discardHistoryTransfer(scopeKey, transferId);
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-cancelled", { transferId });
   }
 
   sendText(
@@ -505,7 +540,23 @@ export class WebRealtimeClient {
             return;
           }
           if (parsed.type === "history_transfer_cancel") {
-            this.dispatchHistoryTransferEvent("jchat:history-transfer-cancelled", parsed);
+            await this.receiveHistoryTransferCancel(parsed);
+            return;
+          }
+          if (parsed.type === "error" && typeof parsed.code === "string"
+            && parsed.code.startsWith("history_transfer_")) {
+            this.dispatchHistoryTransferEvent("jchat:history-transfer-error", {
+              message: typeof parsed.message === "string"
+                ? parsed.message
+                : "Error de transferencia de historial.",
+            });
+            if (parsed.code === "history_transfer_recipient_offline") {
+              setTimeout(() => {
+                void this.resumeHistoryTransfers().catch((error: unknown) => {
+                  console.error("[JChat realtime] No se pudo reintentar la solicitud de historial.", error);
+                });
+              }, 5000);
+            }
             return;
           }
           if (parsed.type === "device_revoked") {
@@ -644,24 +695,10 @@ export class WebRealtimeClient {
     if (!this.identityId || !this.deviceId || this.socket?.readyState !== WebSocket.OPEN) return;
     const scopeKey = `${this.identityId}:${this.deviceId}`;
     const transfers = await activeHistoryTransfers(scopeKey);
-    const keyPair = await getEd25519KeyPair();
     for (const transfer of transfers) {
-      const blocks = await persistedHistoryBlocks(scopeKey, transfer.transferId);
-      const receivedBlocks = blocks.map((block) => block.blockIndex).sort((a, b) => a - b);
-      const signature = await signDeviceOperation(keyPair, resumeSigningBytes({
-        transferId: transfer.transferId,
-        snapshotId: transfer.snapshotId,
-        receivedBlocks,
-        recipientIdentityId: this.identityId,
-        recipientDeviceId: this.deviceId,
-      }));
-      this.socket.send(JSON.stringify({
-        type: "history_transfer_resume",
-        transfer_id: transfer.transferId,
-        snapshot_id: transfer.snapshotId,
-        received_blocks: receivedBlocks,
-        signature,
-      }));
+      if (transfer.senderDeviceId) {
+        await this.requestHistoryTransfer(transfer.senderDeviceId, transfer.transferId);
+      }
     }
   }
 
@@ -859,6 +896,55 @@ export class WebRealtimeClient {
     } finally {
       this.processingHistoryBlockIds.delete(processingId);
     }
+  }
+
+  private async receiveHistoryTransferCancel(event: Record<string, unknown>): Promise<void> {
+    const transferId = event.transfer_id;
+    const reason = event.reason;
+    const senderIdentityId = event.sender_identity_id;
+    const senderDeviceId = event.sender_device_id;
+    const recipientIdentityId = event.recipient_identity_id;
+    const recipientDeviceId = event.recipient_device_id;
+    const signature = event.signature;
+    if (
+      typeof transferId !== "string"
+      || typeof reason !== "string"
+      || typeof senderIdentityId !== "string"
+      || typeof senderDeviceId !== "string"
+      || typeof recipientIdentityId !== "string"
+      || typeof recipientDeviceId !== "string"
+      || typeof signature !== "string"
+      || !this.identityId
+      || !this.deviceId
+    ) {
+      throw new Error("La cancelación de historial tiene campos inválidos.");
+    }
+    const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const transfer = await historyTransfer(scopeKey, transferId);
+    if (
+      !transfer
+      || transfer.senderIdentityId !== senderIdentityId
+      || transfer.senderDeviceId !== senderDeviceId
+      || transfer.recipientIdentityId !== recipientIdentityId
+      || transfer.recipientDeviceId !== recipientDeviceId
+      || recipientIdentityId !== this.identityId
+      || recipientDeviceId !== this.deviceId
+    ) {
+      throw new Error("La cancelación no corresponde a esta transferencia.");
+    }
+    const publicKey = await this.authorizedDeviceKey(senderDeviceId);
+    if (!await verifyDeviceOperation(publicKey, cancelSigningBytes({
+      transferId,
+      reason,
+      senderIdentityId,
+      senderDeviceId,
+      recipientIdentityId,
+      recipientDeviceId,
+    }), signature)) {
+      throw new Error("La firma de cancelación de historial no es válida.");
+    }
+    await discardHistoryTransfer(scopeKey, transferId);
+    this.dispatchHistoryTransferEvent("jchat:history-transfer-cancelled", { transferId });
   }
 
   private async finalizeReceivedSnapshot(
@@ -1124,20 +1210,31 @@ export class WebRealtimeClient {
       if (result === "applied") return;
       if (operation.conversationId) {
         const scopeKey = `${this.identityId ?? "unknown"}:${this.deviceId ?? "unknown"}`;
+        const isMine = operation.senderIdentityId === this.identityId;
+        const existingConversation = (await persistedConversations(scopeKey))
+          .find((conversation) => conversation.conversationId === operation.conversationId);
         const encoded = operation.encryptedPayload.replace(/-/g, "+").replace(/_/g, "/");
         const binary = atob(encoded);
         const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
         const text = new TextDecoder().decode(bytes);
         await putPersistedConversation({
+          ...existingConversation,
           scopeKey,
           conversationId: operation.conversationId,
           canonicalConversationId: operation.conversationId,
-          kind: "DIRECT",
-          title: "Conversación",
+          kind: existingConversation?.kind ?? "DIRECT",
+          title: existingConversation?.title ?? "Conversación",
           localIdentityId: this.identityId ?? "",
-          peerIdentityId: operation.senderIdentityId,
-          peerDeviceId: operation.senderDeviceId,
-          lastActivityAt: operation.clientCreatedAt ?? Date.now(),
+          peerIdentityId: existingConversation?.peerIdentityId
+            ?? (isMine ? undefined : operation.senderIdentityId),
+          peerDeviceId: existingConversation?.peerDeviceId
+            ?? (isMine ? undefined : operation.senderDeviceId),
+          members: existingConversation?.members ?? [],
+          serverOrigin: existingConversation?.serverOrigin ?? "",
+          lastActivityAt: Math.max(
+            existingConversation?.lastActivityAt ?? 0,
+            operation.clientCreatedAt ?? Date.now(),
+          ),
         });
         await savePersistedMessage({
           scopeKey,
@@ -1152,7 +1249,7 @@ export class WebRealtimeClient {
           clientCreatedAt: operation.clientCreatedAt ?? Date.now(),
           deliveryState: "DELIVERED",
           readAt: undefined,
-          isMine: false,
+          isMine,
         });
       }
       this.dispatchInboundOperation(operation);

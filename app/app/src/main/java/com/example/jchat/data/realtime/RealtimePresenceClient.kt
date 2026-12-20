@@ -146,6 +146,56 @@ sealed interface RealtimeInboundEvent {
         val code: String,
         val message: String
     ) : RealtimeInboundEvent
+
+    data class HistoryTransferRequest(
+        val transferId: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val signature: String
+    ) : RealtimeInboundEvent
+
+    data class HistoryTransferAck(
+        val transferId: String,
+        val snapshotId: String,
+        val blockId: String,
+        val operationId: String,
+        val blockIndex: Int,
+        val blockHash: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val signature: String
+    ) : RealtimeInboundEvent
+
+    data class HistoryTransferResume(
+        val transferId: String,
+        val snapshotId: String,
+        val receivedBlocks: List<Int>,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val signature: String
+    ) : RealtimeInboundEvent
+
+    data class HistoryTransferCancel(
+        val transferId: String,
+        val reason: String,
+        val senderIdentityId: String,
+        val senderDeviceId: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val signature: String
+    ) : RealtimeInboundEvent
+
+    data class HistoryTransferComplete(
+        val transferId: String,
+        val snapshotId: String,
+        val snapshotHash: String,
+        val recipientIdentityId: String,
+        val recipientDeviceId: String,
+        val signature: String
+    ) : RealtimeInboundEvent
+
     data class BinaryFrame(val bytes: ByteArray) : RealtimeInboundEvent
 
     data class ProfileAvatarPolicyUpdate(
@@ -226,6 +276,8 @@ class RealtimePresenceClient {
     @Volatile
     private var socket: WebSocket? = null
     private val pendingAcknowledgments =
+        ConcurrentHashMap<String, CompletableDeferred<RealtimeInboundEvent.Acknowledgment>>()
+    private val pendingDurableAcknowledgments =
         ConcurrentHashMap<String, CompletableDeferred<RealtimeInboundEvent.Acknowledgment>>()
 
     suspend fun maintain(
@@ -378,6 +430,64 @@ class RealtimePresenceClient {
     fun sendFileTransferFrame(frame: ByteArray): Boolean =
         socket?.send(frame.toByteString()) ?: false
 
+    fun sendHistoryTransferStart(
+        transferId: String,
+        snapshotId: String,
+        cutoffCursor: String,
+        totalBlocks: Int,
+        snapshotHash: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String,
+        signature: String
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "history_transfer_start")
+            .put("transfer_id", transferId)
+            .put("snapshot_id", snapshotId)
+            .put("snapshot_cutoff_cursor", cutoffCursor)
+            .put("total_blocks", totalBlocks)
+            .put("snapshot_hash", snapshotHash)
+            .put("recipient_identity_id", recipientIdentityId)
+            .put("recipient_device_id", recipientDeviceId)
+            .put("signature", signature)
+    )
+
+    fun sendHistoryTransferBlock(
+        transferId: String,
+        snapshotId: String,
+        blockId: String,
+        operationId: String,
+        blockIndex: Int,
+        totalBlocks: Int,
+        blockHash: String,
+        payload: String,
+        signature: String
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "history_transfer_block")
+            .put("transfer_id", transferId)
+            .put("snapshot_id", snapshotId)
+            .put("block_id", blockId)
+            .put("operation_id", operationId)
+            .put("block_index", blockIndex)
+            .put("total_blocks", totalBlocks)
+            .put("block_hash", blockHash)
+            .put("payload", payload)
+            .put("signature", signature)
+    )
+
+    fun sendHistoryTransferCancel(
+        transferId: String,
+        reason: String,
+        signature: String
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "history_transfer_cancel")
+            .put("transfer_id", transferId)
+            .put("reason", reason)
+            .put("signature", signature)
+    )
+
     suspend fun sendAndAwaitAcknowledgment(
         messageId: String,
         conversationId: String,
@@ -420,6 +530,44 @@ class RealtimePresenceClient {
             pendingAcknowledgments.remove(operationId, acknowledgment)
         }
 
+    }
+
+    suspend fun sendAndAwaitDurableAcknowledgment(
+        messageId: String,
+        conversationId: String,
+        recipientIdentityId: String,
+        recipientDeviceId: String,
+        encryptedPayload: String,
+        clientCreatedAt: Long,
+        senderSequence: Long,
+        operationId: String = messageId
+    ): RealtimeSendResult {
+        val acknowledgment = CompletableDeferred<RealtimeInboundEvent.Acknowledgment>()
+        val previous = pendingDurableAcknowledgments.putIfAbsent(operationId, acknowledgment)
+        check(previous == null) { "Ya existe una confirmación persistente pendiente." }
+        if (!sendFrame(
+                messageId,
+                conversationId,
+                recipientIdentityId,
+                recipientDeviceId,
+                encryptedPayload,
+                clientCreatedAt,
+                senderSequence,
+                operationId
+            )
+        ) {
+            pendingDurableAcknowledgments.remove(operationId, acknowledgment)
+            return RealtimeSendResult.NotConnected
+        }
+        return try {
+            withTimeoutOrNull(DURABLE_ACKNOWLEDGMENT_TIMEOUT_MILLIS) {
+                acknowledgment.await()
+            }?.let { event ->
+                RealtimeSendResult.Acknowledged(event.status, event.acceptedAt)
+            } ?: RealtimeSendResult.Timeout
+        } finally {
+            pendingDurableAcknowledgments.remove(operationId, acknowledgment)
+        }
     }
 
     suspend fun recoverOnce(
@@ -696,6 +844,13 @@ class RealtimePresenceClient {
                 val event = parseInboundEvent(text)
                 if (event is RealtimeInboundEvent.Acknowledgment) {
                     pendingAcknowledgments.remove(event.operationId)?.complete(event)
+                    if (
+                        event.status == "delivered" ||
+                        event.status.startsWith("rejected_") ||
+                        event.status == "recipient_offline"
+                    ) {
+                        pendingDurableAcknowledgments.remove(event.operationId)?.complete(event)
+                    }
                 }
                 event?.let(onInboundEvent)
             }
@@ -863,6 +1018,52 @@ class RealtimePresenceClient {
                 event.getString("transfer_id"),
                 event.getString("code"),
                 event.getString("message")
+            )
+            "history_transfer_request" -> RealtimeInboundEvent.HistoryTransferRequest(
+                event.getString("transfer_id").also(UUID::fromString),
+                event.getString("sender_identity_id").also(UUID::fromString),
+                event.getString("sender_device_id").also(UUID::fromString),
+                event.getString("recipient_identity_id").also(UUID::fromString),
+                event.getString("recipient_device_id").also(UUID::fromString),
+                event.getString("signature")
+            )
+            "history_transfer_ack" -> RealtimeInboundEvent.HistoryTransferAck(
+                event.getString("transfer_id").also(UUID::fromString),
+                event.getString("snapshot_id").also(UUID::fromString),
+                event.getString("block_id"),
+                event.getString("operation_id"),
+                event.getInt("block_index"),
+                event.getString("block_hash"),
+                event.getString("recipient_identity_id").also(UUID::fromString),
+                event.getString("recipient_device_id").also(UUID::fromString),
+                event.getString("signature")
+            )
+            "history_transfer_resume" -> RealtimeInboundEvent.HistoryTransferResume(
+                event.getString("transfer_id").also(UUID::fromString),
+                event.getString("snapshot_id").also(UUID::fromString),
+                event.getJSONArray("received_blocks").let { blocks ->
+                    (0 until blocks.length()).map(blocks::getInt)
+                },
+                event.getString("recipient_identity_id").also(UUID::fromString),
+                event.getString("recipient_device_id").also(UUID::fromString),
+                event.getString("signature")
+            )
+            "history_transfer_cancel" -> RealtimeInboundEvent.HistoryTransferCancel(
+                event.getString("transfer_id").also(UUID::fromString),
+                event.getString("reason"),
+                event.getString("sender_identity_id").also(UUID::fromString),
+                event.getString("sender_device_id").also(UUID::fromString),
+                event.getString("recipient_identity_id").also(UUID::fromString),
+                event.getString("recipient_device_id").also(UUID::fromString),
+                event.getString("signature")
+            )
+            "history_transfer_complete" -> RealtimeInboundEvent.HistoryTransferComplete(
+                event.getString("transfer_id").also(UUID::fromString),
+                event.getString("snapshot_id").also(UUID::fromString),
+                event.getString("snapshot_hash"),
+                event.getString("recipient_identity_id").also(UUID::fromString),
+                event.getString("recipient_device_id").also(UUID::fromString),
+                event.getString("signature")
             )
             "profile_avatar_policy_update" -> RealtimeInboundEvent.ProfileAvatarPolicyUpdate(
                 event.getString("owner_identity_id"),
@@ -1039,6 +1240,7 @@ class RealtimePresenceClient {
     private companion object {
         const val TAG = "JChatRealtime"
         const val ACKNOWLEDGMENT_TIMEOUT_MILLIS = 10_000L
+        const val DURABLE_ACKNOWLEDGMENT_TIMEOUT_MILLIS = 20_000L
         const val RECOVERY_CONNECTION_TIMEOUT_MILLIS = 10_000L
         const val RECOVERY_DRAIN_TIMEOUT_MILLIS = 5_000L
         const val INITIAL_RETRY_DELAY_MILLIS = 1_000L

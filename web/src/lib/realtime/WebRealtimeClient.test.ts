@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
 import { webcrypto } from "node:crypto";
 import { WebRealtimeClient } from "./WebRealtimeClient";
-import { openRealtimeDatabase } from "./WebOperationStore";
+import {
+  openRealtimeDatabase,
+  persistedConversations,
+  persistedMessages,
+  putPersistedConversation,
+} from "./WebOperationStore";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -374,6 +379,60 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(acknowledgment.type).toBe("acknowledgment");
     expect(acknowledgment.operation_id).toBe("00000000-0000-4000-8000-000000000011");
     secondClient.close();
+  });
+
+  it("persists Android-originated self-sync as a sent message without replacing conversation metadata", async () => {
+    const scopeKey = "identity-1:device-web";
+    await putPersistedConversation({
+      scopeKey,
+      conversationId: "direct:v1:conversation",
+      canonicalConversationId: "direct:v1:conversation",
+      kind: "DIRECT",
+      title: "Alice y Bob",
+      localIdentityId: "identity-1",
+      peerIdentityId: "identity-2",
+      peerDeviceId: "device-peer",
+      serverOrigin: "https://chat.example",
+      members: ["identity-1", "identity-2"],
+      lastActivityAt: 100,
+    });
+
+    const client = new WebRealtimeClient() as unknown as {
+      identityId: string;
+      deviceId: string;
+      processInboundOperation: (operation: {
+        operationId: string;
+        messageId: string;
+        conversationId: string;
+        senderIdentityId: string;
+        senderDeviceId: string;
+        encryptedPayload: string;
+        clientCreatedAt: number;
+      }) => Promise<void>;
+    };
+    Object.assign(client, { identityId: "identity-1", deviceId: "device-web" });
+    await client.processInboundOperation({
+      operationId: "00000000-0000-4000-8000-000000000021",
+      messageId: "00000000-0000-4000-8000-000000000020",
+      conversationId: "direct:v1:conversation",
+      senderIdentityId: "identity-1",
+      senderDeviceId: "device-android",
+      encryptedPayload: "SG9sYQ",
+      clientCreatedAt: 200,
+    });
+
+    const messages = await persistedMessages(scopeKey, "direct:v1:conversation");
+    const conversations = await persistedConversations(scopeKey);
+    expect(messages).toEqual([
+      expect.objectContaining({ text: "Hola", isMine: true }),
+    ]);
+    expect(conversations).toEqual([
+      expect.objectContaining({
+        title: "Alice y Bob",
+        peerIdentityId: "identity-2",
+        lastActivityAt: 200,
+      }),
+    ]);
   });
 
   it("close cancela timers y desconecta la instancia activa", () => {

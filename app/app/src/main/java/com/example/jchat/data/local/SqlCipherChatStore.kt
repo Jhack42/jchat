@@ -1,5 +1,6 @@
 package com.example.jchat.data.local
 
+import com.example.jchat.data.realtime.HistoryTransferProtocol
 import android.content.ContentValues
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -2720,30 +2721,411 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 }
 
     fun historyMessageChangesAfter(
-                    localAccountId: String,
-                    cursor: Long
-                ): List<HistoryMessageChange> = requireDatabase().rawQuery(
-                    """
-                    SELECT cursor, operation_id, message_id, conversation_id, action
-                    FROM history_message_changes
-                    WHERE local_account_id = ? AND cursor > ?
-                    ORDER BY cursor
-                    """.trimIndent(),
-                    arrayOf(localAccountId, cursor.toString())
-                ).use { rows ->
-                    buildList {
-                        while (rows.moveToNext()) {
-                            add(
-                                HistoryMessageChange(
-                                    cursor = rows.getLong(0),
-                                    operationId = rows.getString(1),
-                                    messageId = rows.getString(2),
-                                    conversationId = rows.getString(3),
-                                    action = rows.getString(4)
-                                )
-                            )
-                        }
+        localAccountId: String,
+        cursor: Long,
+        limit: Int = 100
+    ): List<HistoryMessageChange> = requireDatabase().rawQuery(
+        """
+        SELECT cursor, operation_id, message_id, conversation_id, action
+        FROM history_message_changes
+        WHERE local_account_id = ? AND cursor > ?
+        ORDER BY cursor
+        LIMIT ?
+        """.trimIndent(),
+        arrayOf(localAccountId, cursor.toString(), limit.toString())
+    ).use { rows ->
+        buildList {
+            while (rows.moveToNext()) {
+                add(
+                    HistoryMessageChange(
+                        cursor = rows.getLong(0),
+                        operationId = rows.getString(1),
+                        messageId = rows.getString(2),
+                        conversationId = rows.getString(3),
+                        action = rows.getString(4)
+                    )
+                )
+            }
         }
+    }
+
+    fun historyMessageForChange(
+        change: HistoryMessageChange,
+        localAccountId: String
+    ): HistorySnapshotMessage? = requireDatabase().rawQuery(
+        """
+        SELECT m.message_id, m.operation_id, m.conversation_id,
+               m.sender_identity_ref, m.sender_device_id, m.created_at,
+               m.client_created_at, m.sender_sequence, m.accepted_at,
+               m.delivered_at, m.server_sequence, m.plaintext,
+               m.encrypted_envelope, m.delivery_state, m.read_at,
+               m.sender_is_local, m.encryption_mode, m.deleted_for_everyone
+        FROM messages m
+        JOIN conversations c ON c.conversation_id = m.conversation_id
+        WHERE m.message_id = ? AND c.local_account_id = ?
+        LIMIT 1
+        """.trimIndent(),
+        arrayOf(change.messageId, localAccountId)
+    ).use { rows ->
+        if (!rows.moveToFirst()) null else HistorySnapshotMessage(
+            messageId = rows.getString(0),
+            operationId = rows.getString(1),
+            conversationId = rows.getString(2),
+            senderIdentityRef = rows.getString(3),
+            senderDeviceId = if (rows.isNull(4)) null else rows.getString(4),
+            createdAt = rows.getLong(5),
+            clientCreatedAt = rows.getLong(6),
+            senderSequence = if (rows.isNull(7)) null else rows.getLong(7),
+            acceptedAt = if (rows.isNull(8)) null else rows.getLong(8),
+            deliveredAt = if (rows.isNull(9)) null else rows.getLong(9),
+            serverSequence = if (rows.isNull(10)) null else rows.getLong(10),
+            plaintext = rows.getString(11),
+            payloadBase64 = Base64.encodeToString(rows.getBlob(12), Base64.NO_WRAP),
+            deliveryState = rows.getString(13),
+            readAt = if (rows.isNull(14)) null else rows.getLong(14),
+            isMine = rows.getInt(15) == 1,
+            encryptionMode = rows.getString(16),
+            deletedForEveryone = rows.getInt(17) == 1
+        )
+    }
+
+    fun persistHistoryTransfer(
+        transfer: LocalHistoryTransfer,
+        blocks: List<LocalHistoryTransferBlock>
+    ) {
+        require(transfer.transferId.isNotBlank() && transfer.snapshotId.isNotBlank())
+        require(transfer.totalBlocks in 1..32_768 && blocks.size == transfer.totalBlocks)
+        require(blocks.map { it.index }.toSet().size == transfer.totalBlocks)
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val existing = database.rawQuery(
+                """
+                SELECT server_origin, snapshot_id, snapshot_cutoff_cursor, total_blocks, snapshot_hash,
+                       identity_id, sender_device_id, recipient_device_id, expires_at
+                FROM history_transfer_sessions
+                WHERE transfer_id = ? AND local_account_id = ?
+                """.trimIndent(),
+                arrayOf(transfer.transferId, transfer.localAccountId)
+            ).use { rows ->
+                if (!rows.moveToFirst()) null else listOf(
+                    rows.getString(0),
+                    rows.getString(1),
+                    rows.getLong(2).toString(),
+                    rows.getInt(3).toString(),
+                    rows.getString(4),
+                    rows.getString(5),
+                    rows.getString(6),
+                    rows.getString(7),
+                    rows.getLong(8).toString()
+                )
+            }
+            if (existing != null) {
+                check(
+                    existing == listOf(
+        transfer.serverOrigin.trimEnd('/'),
+        transfer.snapshotId,
+        transfer.snapshotCutoffCursor.toString(),
+        transfer.totalBlocks.toString(),
+        transfer.snapshotHash,
+        transfer.identityId,
+        transfer.senderDeviceId,
+        transfer.recipientDeviceId,
+        transfer.expiresAt.toString()
+                    )
+                ) { "El ID de transferencia ya está asociado a otro snapshot." }
+                val count = database.rawQuery(
+                    "SELECT COUNT(*) FROM history_transfer_blocks WHERE transfer_id = ?",
+                    arrayOf(transfer.transferId)
+                ).use { rows -> if (rows.moveToFirst()) rows.getInt(0) else 0 }
+                check(count == transfer.totalBlocks) { "El snapshot local está incompleto." }
+                database.setTransactionSuccessful()
+                return
+            }
+            val values = ContentValues().apply {
+                put("transfer_id", transfer.transferId)
+                put("local_account_id", transfer.localAccountId)
+                put("server_origin", transfer.serverOrigin.trimEnd('/'))
+                put("snapshot_id", transfer.snapshotId)
+                put("snapshot_cutoff_cursor", transfer.snapshotCutoffCursor)
+                put("total_blocks", transfer.totalBlocks)
+                put("snapshot_hash", transfer.snapshotHash)
+                put("identity_id", transfer.identityId)
+                put("sender_device_id", transfer.senderDeviceId)
+                put("recipient_device_id", transfer.recipientDeviceId)
+                put("expires_at", transfer.expiresAt)
+            }
+            database.insertOrThrow("history_transfer_sessions", null, values)
+            blocks.sortedBy { it.index }.forEach { block ->
+                require(block.index in 0 until transfer.totalBlocks)
+                require(block.payload.isNotEmpty() && block.payload.size <= 256 * 1024)
+                require(HistoryTransferProtocol.sha256(block.payload) == block.blockHash)
+                database.insertOrThrow(
+                    "history_transfer_blocks",
+                    null,
+                    ContentValues().apply {
+        put("transfer_id", transfer.transferId)
+        put("block_index", block.index)
+        put("block_hash", block.blockHash)
+        put("payload", block.payload)
+        put("acknowledged", if (block.acknowledged) 1 else 0)
+                    }
+                )
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun historyTransfer(
+        transferId: String,
+        localAccountId: String
+    ): LocalHistoryTransfer? = requireDatabase().rawQuery(
+        """
+        SELECT transfer_id, server_origin, snapshot_id, snapshot_cutoff_cursor, total_blocks, snapshot_hash,
+               identity_id, sender_device_id, recipient_device_id, expires_at
+        FROM history_transfer_sessions
+        WHERE transfer_id = ? AND local_account_id = ?
+        """.trimIndent(),
+        arrayOf(transferId, localAccountId)
+    ).use { rows ->
+        if (!rows.moveToFirst()) null else LocalHistoryTransfer(
+            transferId = rows.getString(0),
+            localAccountId = localAccountId,
+            serverOrigin = rows.getString(1),
+            snapshotId = rows.getString(2),
+            snapshotCutoffCursor = rows.getLong(3),
+            totalBlocks = rows.getInt(4),
+            snapshotHash = rows.getString(5),
+            identityId = rows.getString(6),
+            senderDeviceId = rows.getString(7),
+            recipientDeviceId = rows.getString(8),
+            expiresAt = rows.getLong(9)
+        )
+    }
+
+    fun activeHistoryTransfers(localAccountId: String, now: Long = System.currentTimeMillis()): List<LocalHistoryTransfer> {
+        cleanupExpiredHistoryTransfers(now)
+        return requireDatabase().rawQuery(
+            """
+            SELECT transfer_id, server_origin, snapshot_id, snapshot_cutoff_cursor, total_blocks, snapshot_hash,
+                   identity_id, sender_device_id, recipient_device_id, expires_at
+            FROM history_transfer_sessions
+            WHERE local_account_id = ? AND expires_at > ?
+            ORDER BY expires_at
+            """.trimIndent(),
+            arrayOf(localAccountId, now.toString())
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(
+        LocalHistoryTransfer(
+            transferId = rows.getString(0),
+            serverOrigin = rows.getString(1),
+            localAccountId = localAccountId,
+            snapshotId = rows.getString(2),
+            snapshotCutoffCursor = rows.getLong(3),
+            totalBlocks = rows.getInt(4),
+            snapshotHash = rows.getString(5),
+            identityId = rows.getString(6),
+            senderDeviceId = rows.getString(7),
+            recipientDeviceId = rows.getString(8),
+            expiresAt = rows.getLong(9)
+        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun historyTransferBlocks(transferId: String): List<LocalHistoryTransferBlock> =
+        requireDatabase().rawQuery(
+            """
+            SELECT block_index, block_hash, payload, acknowledged
+            FROM history_transfer_blocks
+            WHERE transfer_id = ?
+            ORDER BY block_index
+            """.trimIndent(),
+            arrayOf(transferId)
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    add(
+        LocalHistoryTransferBlock(
+            index = rows.getInt(0),
+            blockHash = rows.getString(1),
+            payload = rows.getBlob(2),
+            acknowledged = rows.getInt(3) == 1
+        )
+                    )
+                }
+            }
+        }
+
+    fun acknowledgeHistoryTransferBlock(
+        transferId: String,
+        index: Int,
+        blockHash: String
+    ): Boolean = requireDatabase().rawQuery(
+        """
+        SELECT 1 FROM history_transfer_blocks
+        WHERE transfer_id = ? AND block_index = ? AND block_hash = ?
+        """.trimIndent(),
+        arrayOf(transferId, index.toString(), blockHash)
+    ).use { rows ->
+        if (!rows.moveToFirst()) false else {
+            requireDatabase().execSQL(
+                """
+                UPDATE history_transfer_blocks SET acknowledged = 1
+                WHERE transfer_id = ? AND block_index = ? AND block_hash = ?
+                """.trimIndent(),
+                arrayOf(transferId, index, blockHash)
+            )
+            true
+        }
+    }
+
+    fun markHistoryTransferBlocksReceived(transferId: String, indexes: List<Int>) {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val total = database.rawQuery(
+                "SELECT total_blocks FROM history_transfer_sessions WHERE transfer_id = ?",
+                arrayOf(transferId)
+            ).use { rows -> check(rows.moveToFirst()) { "La transferencia no existe." }; rows.getInt(0) }
+            require(indexes.size <= total && indexes.toSet().size == indexes.size)
+            indexes.forEach { index ->
+                require(index in 0 until total)
+                val updated = database.update(
+                    "history_transfer_blocks",
+                    ContentValues().apply { put("acknowledged", 1) },
+                    "transfer_id = ? AND block_index = ?",
+                    arrayOf(transferId, index.toString())
+                )
+                check(updated == 1) { "Web confirmó un bloque inexistente." }
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun cleanupExpiredHistoryTransfers(now: Long = System.currentTimeMillis()) {
+        val database = requireDatabase()
+        val expired = database.rawQuery(
+            "SELECT transfer_id FROM history_transfer_sessions WHERE expires_at <= ?",
+            arrayOf(now.toString())
+        ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+        database.beginTransaction()
+        try {
+            expired.forEach { transferId ->
+                database.delete("history_transfer_blocks", "transfer_id = ?", arrayOf(transferId))
+                database.delete("history_transfer_sessions", "transfer_id = ?", arrayOf(transferId))
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun removeHistoryTransfer(transferId: String) {
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            database.delete("history_transfer_blocks", "transfer_id = ?", arrayOf(transferId))
+            database.delete("history_transfer_sessions", "transfer_id = ?", arrayOf(transferId))
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun webHistorySyncCursor(
+        localAccountId: String,
+        serverOrigin: String,
+        webDeviceId: String
+    ): Long = requireDatabase().rawQuery(
+        """
+        SELECT cursor FROM web_history_sync_cursors
+        WHERE local_account_id = ? AND server_origin = ? AND web_device_id = ?
+        """.trimIndent(),
+        arrayOf(localAccountId, serverOrigin.trimEnd('/'), webDeviceId)
+    ).use { rows -> if (rows.moveToFirst()) rows.getLong(0) else 0L }
+
+    fun webHistorySyncDevices(
+        localAccountId: String,
+        serverOrigin: String
+    ): List<String> = requireDatabase().rawQuery(
+        """
+        SELECT web_device_id FROM web_history_sync_cursors
+        WHERE local_account_id = ? AND server_origin = ?
+        ORDER BY web_device_id
+        """.trimIndent(),
+        arrayOf(localAccountId, serverOrigin.trimEnd('/'))
+    ).use { rows -> buildList { while (rows.moveToNext()) add(rows.getString(0)) } }
+
+    fun isWebHistoryOperationSynced(
+        localAccountId: String,
+        serverOrigin: String,
+        webDeviceId: String,
+        operationId: String
+    ): Boolean = requireDatabase().rawQuery(
+        """
+        SELECT 1 FROM web_history_sync_operations
+        WHERE local_account_id = ? AND server_origin = ? AND web_device_id = ?
+          AND operation_id = ?
+        """.trimIndent(),
+        arrayOf(localAccountId, serverOrigin.trimEnd('/'), webDeviceId, operationId)
+    ).use { it.moveToFirst() }
+
+    fun markWebHistoryOperationSynced(
+        localAccountId: String,
+        serverOrigin: String,
+        webDeviceId: String,
+        operationId: String
+    ) {
+        requireDatabase().insertWithOnConflict(
+            "web_history_sync_operations",
+            null,
+            ContentValues().apply {
+                put("local_account_id", localAccountId)
+                put("server_origin", serverOrigin.trimEnd('/'))
+                put("web_device_id", webDeviceId)
+                put("operation_id", operationId)
+                put("changed_at", System.currentTimeMillis())
+            },
+            SQLiteDatabase.CONFLICT_IGNORE
+        )
+    }
+
+    fun cleanupWebHistorySyncOperations(
+        cutoff: Long = System.currentTimeMillis() - HISTORY_CHANGE_RETENTION_MILLIS
+    ) {
+        requireDatabase().delete(
+            "web_history_sync_operations",
+            "changed_at < ?",
+            arrayOf(cutoff.toString())
+        )
+    }
+
+    fun saveWebHistorySyncCursor(
+        localAccountId: String,
+        serverOrigin: String,
+        webDeviceId: String,
+        cursor: Long
+    ) {
+        val database = requireDatabase()
+        database.execSQL(
+            """
+            INSERT INTO web_history_sync_cursors(
+                local_account_id, server_origin, web_device_id, cursor
+            ) VALUES(?, ?, ?, ?)
+            ON CONFLICT(local_account_id, server_origin, web_device_id)
+            DO UPDATE SET cursor = MAX(cursor, excluded.cursor)
+            """.trimIndent(),
+            arrayOf(localAccountId, serverOrigin.trimEnd('/'), webDeviceId, cursor)
+        )
     }
 
     fun messages(
@@ -3153,6 +3535,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            21 -> {
+                database.beginTransaction()
+                try {
+                    createHistoryTransferTables(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -3165,6 +3557,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createFileTransferTables(database)
         createCallAccessRules(database)
         createHistoryMessageChangeLog(database)
+        createHistoryTransferTables(database)
     }
 
     private fun createHistoryMessageChangeLog(database: SQLiteDatabase) {
@@ -3231,6 +3624,65 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 FROM conversations c
                 WHERE c.conversation_id = OLD.conversation_id;
             END
+            """.trimIndent()
+        )
+    }
+
+    private fun createHistoryTransferTables(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS history_transfer_sessions (
+                transfer_id TEXT PRIMARY KEY NOT NULL,
+                local_account_id TEXT NOT NULL,
+                server_origin TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                snapshot_cutoff_cursor INTEGER NOT NULL,
+                total_blocks INTEGER NOT NULL,
+                snapshot_hash TEXT NOT NULL,
+                identity_id TEXT NOT NULL,
+                sender_device_id TEXT NOT NULL,
+                recipient_device_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            "CREATE INDEX IF NOT EXISTS history_transfer_sessions_account_expiry " +
+                "ON history_transfer_sessions(local_account_id, expires_at)"
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS history_transfer_blocks (
+                transfer_id TEXT NOT NULL,
+                block_index INTEGER NOT NULL,
+                block_hash TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0, 1)),
+                PRIMARY KEY(transfer_id, block_index)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS web_history_sync_cursors (
+                local_account_id TEXT NOT NULL,
+                server_origin TEXT NOT NULL,
+                web_device_id TEXT NOT NULL,
+                cursor INTEGER NOT NULL,
+                PRIMARY KEY(local_account_id, server_origin, web_device_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS web_history_sync_operations (
+                local_account_id TEXT NOT NULL,
+                server_origin TEXT NOT NULL,
+                web_device_id TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                changed_at INTEGER NOT NULL,
+                PRIMARY KEY(local_account_id, server_origin, web_device_id, operation_id)
+            )
             """.trimIndent()
         )
     }
@@ -3770,7 +4222,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 21
+        const val DATABASE_VERSION = 22
         const val HISTORY_CHANGE_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1000
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"

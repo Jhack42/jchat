@@ -26,6 +26,10 @@ import com.example.jchat.data.local.GifImage
 import com.example.jchat.data.local.StoredMessageSticker
 import com.example.jchat.data.local.StoredMessageGif
 import com.example.jchat.data.local.SqlCipherChatStore
+import com.example.jchat.data.local.HistorySnapshot
+import com.example.jchat.data.local.toTransferBytes
+import com.example.jchat.data.local.LocalHistoryTransfer
+import com.example.jchat.data.local.LocalHistoryTransferBlock
 import com.example.jchat.data.local.CallAccessRule
 import com.example.jchat.data.call.CallSignalingClient
 import com.example.jchat.data.auth.JChatApi
@@ -41,6 +45,7 @@ import com.example.jchat.data.realtime.CallEventType
 import com.example.jchat.data.realtime.CallKind
 import com.example.jchat.data.realtime.CallSignal
 import com.example.jchat.data.realtime.FileTransferProtocol
+import com.example.jchat.data.realtime.HistoryTransferProtocol
 import com.example.jchat.data.realtime.ProfileAvatarManifest
 import com.example.jchat.data.realtime.ProfileAvatarPolicy
 import com.example.jchat.data.realtime.ProfileAvatarProtocol
@@ -66,6 +71,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -177,6 +183,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private val acknowledgedFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
     private val nextFileChunkIndex = ConcurrentHashMap<String, Int>()
     private val fileTransferSendMutex = Mutex()
+    private val historyTransferSendMutex = Mutex()
+    private val inFlightHistoryBlocks = ConcurrentHashMap<String, Long>()
+    private val historyBlockAttempts = ConcurrentHashMap<String, Int>()
+    private var historyTransferRetryJob: Job? = null
+    private val webHistorySyncJobs = ConcurrentHashMap<String, Job>()
+    private val _historyTransferStatus = MutableStateFlow<String?>(null)
+    val historyTransferStatus: StateFlow<String?> = _historyTransferStatus.asStateFlow()
     private val _messageSendError = MutableStateFlow<String?>(null)
     val messageSendError: StateFlow<String?> = _messageSendError.asStateFlow()
     private val _messageDeletionError = MutableStateFlow<String?>(null)
@@ -3211,6 +3224,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 ensureLocalRealtimeIdentity()
                 publishCurrentProfileMetadata()
                 requestKnownContactProfileMetadata()
+                resumeLocalHistoryTransfers()
+                resumeWebHistorySyncs()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (exception: Exception) {
@@ -3301,6 +3316,520 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         }
     }
 
+    private suspend fun authorizedWebDevice(deviceId: String): com.example.jchat.data.auth.RemoteIdentityDevice {
+        val serverUrl = requireNotNull(realtimeServerUrl) { "El servidor Realtime no está configurado." }
+        val token = requireNotNull(realtimeSessionToken) { "La sesión Android ya no está autenticada." }
+        val device = JChatApi.identityDevices(serverUrl, token).firstOrNull {
+            it.deviceId == deviceId && it.status == "ACTIVE" && it.type == "WEB"
+        }
+        return requireNotNull(device) {
+            "El dispositivo Web no está registrado, activo o vinculado a esta identidad."
+        }
+    }
+
+    private suspend fun verifyWebHistorySignature(
+        deviceId: String,
+        canonicalBytes: ByteArray,
+        encodedSignature: String
+    ) {
+        val device = authorizedWebDevice(deviceId)
+        val publicKey = Base64.getUrlDecoder().decode(device.signingPublicKey)
+        val signature = HistoryTransferProtocol.decode(encodedSignature)
+        require(IdentityKeyService.verify(publicKey, canonicalBytes, signature)) {
+            "La firma del dispositivo Web no es válida."
+        }
+    }
+
+    private fun activeHistoryDeviceKey(): StoredDeviceKey {
+        val serverUrl = requireNotNull(realtimeServerUrl)
+        val remoteUserId = requireNotNull(realtimeRemoteUserId)
+        val identityRef = requireNotNull(localIdentityRef)
+        val deviceId = requireNotNull(localDeviceId)
+        val key = requireNotNull(
+            requireNotNull(chatStore).activeDeviceKey(serverUrl, remoteUserId, identityRef)
+        ) { "No hay una clave privada activa para este dispositivo Android." }
+        if (key.deviceId != deviceId) {
+            key.close()
+            error("La clave privada no corresponde al dispositivo autenticado.")
+        }
+        return key
+    }
+
+    private fun signHistoryTransfer(canonicalBytes: ByteArray): String {
+        val key = activeHistoryDeviceKey()
+        return try {
+            HistoryTransferProtocol.encode(
+                IdentityKeyService.sign(key.privateSeed, canonicalBytes)
+            )
+        } finally {
+            key.close()
+        }
+    }
+
+    private suspend fun handleHistoryTransferEvent(
+        store: SqlCipherChatStore,
+        accountId: String,
+        event: RealtimeInboundEvent
+    ) {
+        when (event) {
+            is RealtimeInboundEvent.HistoryTransferRequest -> {
+                ensureLocalRealtimeIdentity()
+                val identityId = requireNotNull(localIdentityId)
+                val deviceId = requireNotNull(localDeviceId)
+                require(event.senderIdentityId == identityId)
+                require(event.recipientIdentityId == identityId && event.recipientDeviceId == deviceId)
+                require(event.senderDeviceId != deviceId)
+                verifyWebHistorySignature(
+                    event.senderDeviceId,
+                    HistoryTransferProtocol.requestSigningBytes(
+                        event.transferId,
+                        event.senderIdentityId,
+                        event.senderDeviceId,
+                        event.recipientIdentityId,
+                        event.recipientDeviceId
+                    ),
+                    event.signature
+                )
+                val existing = store.historyTransfer(event.transferId, accountId)
+                val transfer = if (existing != null) {
+                    require(existing.serverOrigin == realtimeServerUrl?.trimEnd('/'))
+                    require(existing.identityId == identityId)
+                    require(existing.senderDeviceId == deviceId)
+                    require(existing.recipientDeviceId == event.senderDeviceId)
+                    existing
+                } else {
+                    createHistoryTransfer(store, accountId, event, identityId, deviceId)
+                }
+                sendHistoryTransferOffer(transfer)
+                _historyTransferStatus.value = "Snapshot preparado; esperando confirmación Web."
+                ensureHistoryTransferRetryLoop()
+            }
+            is RealtimeInboundEvent.HistoryTransferResume -> {
+                val transfer = requireNotNull(store.historyTransfer(event.transferId, accountId))
+                require(event.snapshotId == transfer.snapshotId)
+                require(event.recipientIdentityId == transfer.identityId)
+                require(event.recipientDeviceId == transfer.recipientDeviceId)
+                require(event.receivedBlocks.size <= transfer.totalBlocks)
+                require(event.receivedBlocks.toSet().size == event.receivedBlocks.size)
+                verifyWebHistorySignature(
+                    event.recipientDeviceId,
+                    HistoryTransferProtocol.resumeSigningBytes(
+                        event.transferId,
+                        event.snapshotId,
+                        event.receivedBlocks,
+                        event.recipientIdentityId,
+                        event.recipientDeviceId
+                    ),
+                    event.signature
+                )
+                store.markHistoryTransferBlocksReceived(event.transferId, event.receivedBlocks)
+                event.receivedBlocks.forEach { index ->
+                    val key = "${event.transferId}:$index"
+                    inFlightHistoryBlocks.remove(key)
+                    historyBlockAttempts.remove(key)
+                }
+                sendPendingHistoryTransferBlocks(store, transfer)
+            }
+            is RealtimeInboundEvent.HistoryTransferAck -> {
+                val transfer = requireNotNull(store.historyTransfer(event.transferId, accountId))
+                require(event.snapshotId == transfer.snapshotId)
+                require(event.recipientIdentityId == transfer.identityId)
+                require(event.recipientDeviceId == transfer.recipientDeviceId)
+                require(event.blockId == "${transfer.snapshotId}:${event.blockIndex}")
+                require(event.operationId == event.blockId)
+                verifyWebHistorySignature(
+                    event.recipientDeviceId,
+                    HistoryTransferProtocol.ackSigningBytes(
+                        event.transferId,
+                        event.snapshotId,
+                        event.blockId,
+                        event.blockIndex,
+                        event.blockHash,
+                        event.recipientIdentityId,
+                        event.recipientDeviceId
+                    ),
+                    event.signature
+                )
+                require(store.acknowledgeHistoryTransferBlock(
+                    event.transferId,
+                    event.blockIndex,
+                    event.blockHash
+                )) { "ACK recibido para un bloque desconocido." }
+                val key = "${event.transferId}:${event.blockIndex}"
+                inFlightHistoryBlocks.remove(key)
+                historyBlockAttempts.remove(key)
+                sendPendingHistoryTransferBlocks(store, transfer)
+            }
+            is RealtimeInboundEvent.HistoryTransferCancel -> {
+                val transfer = requireNotNull(store.historyTransfer(event.transferId, accountId))
+                require(event.senderIdentityId == transfer.identityId)
+                require(event.senderDeviceId == transfer.senderDeviceId)
+                require(event.recipientIdentityId == transfer.identityId)
+                require(event.recipientDeviceId == transfer.recipientDeviceId)
+                verifyWebHistorySignature(
+                    transfer.recipientDeviceId,
+                    HistoryTransferProtocol.cancelSigningBytes(
+                        event.transferId,
+                        event.reason,
+                        event.senderIdentityId,
+                        event.senderDeviceId,
+                        event.recipientIdentityId,
+                        event.recipientDeviceId
+                    ),
+                    event.signature
+                )
+                store.removeHistoryTransfer(event.transferId)
+                clearHistoryTransferRuntimeState(event.transferId)
+                _historyTransferStatus.value = "La transferencia fue cancelada desde Web."
+            }
+            is RealtimeInboundEvent.HistoryTransferComplete -> {
+                val transfer = requireNotNull(store.historyTransfer(event.transferId, accountId))
+                require(event.snapshotId == transfer.snapshotId)
+                require(event.snapshotHash == transfer.snapshotHash)
+                require(event.recipientIdentityId == transfer.identityId)
+                require(event.recipientDeviceId == transfer.recipientDeviceId)
+                verifyWebHistorySignature(
+                    event.recipientDeviceId,
+                    HistoryTransferProtocol.completeSigningBytes(
+                        event.transferId,
+                        event.snapshotId,
+                        event.snapshotHash,
+                        event.recipientIdentityId,
+                        event.recipientDeviceId
+                    ),
+                    event.signature
+                )
+                val blocks = store.historyTransferBlocks(event.transferId)
+                require(blocks.size == transfer.totalBlocks && blocks.all { it.acknowledged }) {
+                    "Web indicó finalización antes de confirmar todos los bloques."
+                }
+                store.saveWebHistorySyncCursor(
+                    accountId,
+                    transfer.serverOrigin,
+                    transfer.recipientDeviceId,
+                    transfer.snapshotCutoffCursor
+                )
+                store.removeHistoryTransfer(event.transferId)
+                clearHistoryTransferRuntimeState(event.transferId)
+                _historyTransferStatus.value = "Web confirmó que el snapshot quedó persistido."
+                startWebHistorySync(
+                    accountId,
+                    transfer.serverOrigin,
+                    transfer.recipientDeviceId
+                )
+            }
+            else -> Unit
+        }
+    }
+
+    private fun createHistoryTransfer(
+        store: SqlCipherChatStore,
+        accountId: String,
+        request: RealtimeInboundEvent.HistoryTransferRequest,
+        identityId: String,
+        deviceId: String
+    ): LocalHistoryTransfer {
+        val snapshotId = UUID.randomUUID().toString()
+        val snapshot: HistorySnapshot = store.exportHistorySnapshot(
+            accountId,
+            identityId,
+            snapshotId
+        )
+        val bytes = snapshot.toTransferBytes()
+        require(bytes.isNotEmpty() && bytes.size <= HistoryTransferProtocol.MAX_SNAPSHOT_BYTES) {
+            "El historial supera el máximo de 256 MiB admitido para un snapshot."
+        }
+        val chunkCount = ((bytes.size + HistoryTransferProtocol.MAX_BLOCK_BYTES - 1) /
+            HistoryTransferProtocol.MAX_BLOCK_BYTES).coerceAtLeast(1)
+        require(chunkCount <= HistoryTransferProtocol.MAX_BLOCKS) {
+            "El snapshot supera el máximo de bloques permitido."
+        }
+        val blocks = (0 until chunkCount).map { index ->
+            val start = index * HistoryTransferProtocol.MAX_BLOCK_BYTES
+            val end = minOf(start + HistoryTransferProtocol.MAX_BLOCK_BYTES, bytes.size)
+            val payload = bytes.copyOfRange(start, end)
+            LocalHistoryTransferBlock(
+                index = index,
+                blockHash = HistoryTransferProtocol.sha256(payload),
+                payload = payload,
+                acknowledged = false
+            )
+        }
+        val transfer = LocalHistoryTransfer(
+            transferId = request.transferId,
+            localAccountId = accountId,
+            serverOrigin = requireNotNull(realtimeServerUrl).trimEnd('/'),
+            snapshotId = snapshotId,
+            snapshotCutoffCursor = snapshot.snapshotCutoffCursor.toLong(),
+            totalBlocks = chunkCount,
+            snapshotHash = HistoryTransferProtocol.sha256(bytes),
+            identityId = identityId,
+            senderDeviceId = deviceId,
+            recipientDeviceId = request.senderDeviceId,
+            expiresAt = System.currentTimeMillis() + HistoryTransferProtocol.TRANSFER_TTL_MILLIS
+        )
+        store.persistHistoryTransfer(transfer, blocks)
+        bytes.fill(0)
+        return transfer
+    }
+
+    private fun sendHistoryTransferOffer(transfer: LocalHistoryTransfer) {
+        val signature = signHistoryTransfer(
+            HistoryTransferProtocol.startSigningBytes(
+                transfer.transferId,
+                transfer.snapshotId,
+                transfer.snapshotCutoffCursor.toString(),
+                transfer.totalBlocks,
+                transfer.snapshotHash,
+                transfer.identityId,
+                transfer.senderDeviceId,
+                transfer.identityId,
+                transfer.recipientDeviceId
+            )
+        )
+        check(
+            realtimeClient?.sendHistoryTransferStart(
+                transfer.transferId,
+                transfer.snapshotId,
+                transfer.snapshotCutoffCursor.toString(),
+                transfer.totalBlocks,
+                transfer.snapshotHash,
+                transfer.identityId,
+                transfer.recipientDeviceId,
+                signature
+            ) == true
+        ) { "No se pudo enviar el inicio del snapshot a Web." }
+    }
+
+    private suspend fun sendPendingHistoryTransferBlocks(
+        store: SqlCipherChatStore,
+        transfer: LocalHistoryTransfer
+    ) = historyTransferSendMutex.withLock {
+        val blocks = store.historyTransferBlocks(transfer.transferId)
+        val active = blocks.count { block ->
+            !block.acknowledged && inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}")
+        }
+        val available = (HISTORY_TRANSFER_WINDOW - active).coerceAtLeast(0)
+        blocks.asSequence()
+            .filter { block ->
+                !block.acknowledged &&
+                    !inFlightHistoryBlocks.containsKey("${transfer.transferId}:${block.index}") &&
+                    (historyBlockAttempts["${transfer.transferId}:${block.index}"] ?: 0) < HISTORY_TRANSFER_MAX_ATTEMPTS
+            }
+            .take(available)
+            .forEach { block -> sendHistoryTransferBlock(transfer, block) }
+    }
+
+    private fun sendHistoryTransferBlock(
+        transfer: LocalHistoryTransfer,
+        block: LocalHistoryTransferBlock
+    ) {
+        val blockId = "${transfer.snapshotId}:${block.index}"
+        val payload = HistoryTransferProtocol.encode(block.payload)
+        val signature = signHistoryTransfer(
+            HistoryTransferProtocol.blockSigningBytes(
+                transfer.transferId,
+                transfer.snapshotId,
+                blockId,
+                block.index,
+                transfer.totalBlocks,
+                block.blockHash
+            )
+        )
+        val sent = realtimeClient?.sendHistoryTransferBlock(
+            transfer.transferId,
+            transfer.snapshotId,
+            blockId,
+            blockId,
+            block.index,
+            transfer.totalBlocks,
+            block.blockHash,
+            payload,
+            signature
+        ) == true
+        if (sent) {
+            val key = "${transfer.transferId}:${block.index}"
+            inFlightHistoryBlocks[key] = System.currentTimeMillis()
+            historyBlockAttempts.merge(key, 1, Int::plus)
+            _historyTransferStatus.value =
+                "Enviando snapshot: bloque ${block.index + 1}/${transfer.totalBlocks}."
+        }
+    }
+
+    private fun ensureHistoryTransferRetryLoop() {
+        if (historyTransferRetryJob?.isActive == true) return
+        historyTransferRetryJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(HISTORY_TRANSFER_RETRY_INTERVAL_MILLIS)
+                retryHistoryTransferBlocks()
+            }
+        }
+    }
+
+    private suspend fun retryHistoryTransferBlocks() {
+        val accountId = activeAccountId ?: return
+        val store = chatStore ?: return
+        val now = System.currentTimeMillis()
+        for (transfer in store.activeHistoryTransfers(accountId)) {
+            for (block in store.historyTransferBlocks(transfer.transferId)) {
+                val key = "${transfer.transferId}:${block.index}"
+                if (block.acknowledged) {
+                    inFlightHistoryBlocks.remove(key)
+                    historyBlockAttempts.remove(key)
+                    continue
+                }
+                val lastSent = inFlightHistoryBlocks[key] ?: continue
+                if (now - lastSent < HISTORY_TRANSFER_RETRY_AFTER_MILLIS) continue
+                val attempts = historyBlockAttempts[key] ?: 0
+                if (attempts >= HISTORY_TRANSFER_MAX_ATTEMPTS) {
+                    inFlightHistoryBlocks.remove(key)
+                    continue
+                }
+                sendHistoryTransferBlock(transfer, block)
+            }
+            sendPendingHistoryTransferBlocks(store, transfer)
+        }
+    }
+
+    private suspend fun resumeLocalHistoryTransfers() {
+        val accountId = activeAccountId ?: return
+        val currentIdentityId = localIdentityId ?: return
+        val currentDeviceId = localDeviceId ?: return
+        val serverOrigin = realtimeServerUrl?.trimEnd('/') ?: return
+        val store = chatStore ?: return
+        store.cleanupExpiredHistoryTransfers()
+        val transfers = store.activeHistoryTransfers(accountId)
+        for (transfer in transfers) {
+            if (
+                transfer.serverOrigin != serverOrigin ||
+                transfer.identityId != currentIdentityId ||
+                transfer.senderDeviceId != currentDeviceId
+            ) continue
+            clearHistoryTransferRuntimeState(transfer.transferId)
+            sendHistoryTransferOffer(transfer)
+        }
+        if (transfers.isNotEmpty()) ensureHistoryTransferRetryLoop()
+    }
+
+    private suspend fun resumeWebHistorySyncs() {
+        val accountId = activeAccountId ?: return
+        val serverOrigin = realtimeServerUrl?.trimEnd('/') ?: return
+        val store = chatStore ?: return
+        store.cleanupWebHistorySyncOperations()
+        store.webHistorySyncDevices(accountId, serverOrigin).forEach { webDeviceId ->
+            startWebHistorySync(accountId, serverOrigin, webDeviceId)
+        }
+    }
+
+    private fun startWebHistorySync(
+        accountId: String,
+        serverOrigin: String,
+        webDeviceId: String
+    ) {
+        val key = "$accountId:$serverOrigin:$webDeviceId"
+        synchronized(webHistorySyncJobs) {
+            if (webHistorySyncJobs[key]?.isActive == true) return
+            val job = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val store = requireNotNull(chatStore)
+                    while (activeAccountId == accountId) {
+                        val cursor = store.webHistorySyncCursor(accountId, serverOrigin, webDeviceId)
+                        val changes = store.historyMessageChangesAfter(accountId, cursor)
+                        if (changes.isEmpty()) {
+                            delay(HISTORY_SYNC_POLL_INTERVAL_MILLIS)
+                            continue
+                        }
+                        var retryBatch = false
+                        for (change in changes) {
+                            if (change.cursor <= cursor) continue
+                            if (change.action == "DELETE") {
+                                _historyTransferStatus.value =
+                                    "La sincronización Web está detenida: Rust aún no ofrece una operación firmada para propagar borrados."
+                                retryBatch = true
+                                break
+                            }
+                            if (store.isWebHistoryOperationSynced(
+                                    accountId,
+                                    serverOrigin,
+                                    webDeviceId,
+                                    change.operationId
+                                )
+                            ) {
+                                store.saveWebHistorySyncCursor(
+                                    accountId,
+                                    serverOrigin,
+                                    webDeviceId,
+                                    change.cursor
+                                )
+                                continue
+                            }
+                            val message = store.historyMessageForChange(change, accountId)
+                            if (message == null) {
+                                store.saveWebHistorySyncCursor(
+                                    accountId,
+                                    serverOrigin,
+                                    webDeviceId,
+                                    change.cursor
+                                )
+                                continue
+                            }
+                            val payload = Base64.getDecoder().decode(message.payloadBase64)
+                            val identityId = requireNotNull(localIdentityId)
+                            val result = realtimeClient?.sendAndAwaitDurableAcknowledgment(
+                                messageId = message.messageId,
+                                conversationId = message.conversationId,
+                                recipientIdentityId = identityId,
+                                recipientDeviceId = webDeviceId,
+                                encryptedPayload = Base64.getUrlEncoder().withoutPadding()
+                                    .encodeToString(payload),
+                                clientCreatedAt = message.clientCreatedAt,
+                                senderSequence = message.senderSequence ?: 0L,
+                                operationId = message.operationId
+                            ) ?: RealtimeSendResult.NotConnected
+                            payload.fill(0)
+                            if (result !is RealtimeSendResult.Acknowledged
+                                || result.status != "delivered"
+                            ) {
+                                _historyTransferStatus.value =
+                                    "Esperando confirmación Web para ${message.operationId}."
+                                retryBatch = true
+                                break
+                            }
+                            store.markWebHistoryOperationSynced(
+                                accountId,
+                                serverOrigin,
+                                webDeviceId,
+                                message.operationId
+                            )
+                            store.saveWebHistorySyncCursor(
+                                accountId,
+                                serverOrigin,
+                                webDeviceId,
+                                change.cursor
+                            )
+                        }
+                        if (retryBatch) delay(HISTORY_SYNC_POLL_INTERVAL_MILLIS)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    _historyTransferStatus.value = exception.message
+                        ?: "Falló la sincronización incremental Web."
+                    Log.w(TAG, "Falló la sincronización incremental con Web.", exception)
+                } finally {
+                    webHistorySyncJobs.remove(key)
+                }
+            }
+            webHistorySyncJobs[key] = job
+        }
+    }
+
+    private fun clearHistoryTransferRuntimeState(transferId: String) {
+        val prefix = "$transferId:"
+        inFlightHistoryBlocks.keys.removeAll { it.startsWith(prefix) }
+        historyBlockAttempts.keys.removeAll { it.startsWith(prefix) }
+    }
+
     fun onRealtimeEvent(event: RealtimeInboundEvent) {
         viewModelScope.launch(Dispatchers.IO) {
             var eventStore: SqlCipherChatStore? = null
@@ -3310,6 +3839,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 val accountId = activeAccountId ?: return@launch
                 eventStore = store
                 eventAccountId = accountId
+                if (
+                    event is RealtimeInboundEvent.HistoryTransferRequest ||
+                    event is RealtimeInboundEvent.HistoryTransferAck ||
+                    event is RealtimeInboundEvent.HistoryTransferResume ||
+                    event is RealtimeInboundEvent.HistoryTransferCancel ||
+                    event is RealtimeInboundEvent.HistoryTransferComplete
+                ) {
+                    handleHistoryTransferEvent(store, accountId, event)
+                    return@launch
+                }
                 if (
                     event is RealtimeInboundEvent.RecipientOnline ||
                     event is RealtimeInboundEvent.FileTransferOffer ||
@@ -3732,6 +4271,11 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 }
             } catch (exception: Exception) {
                 val transferId = when (event) {
+                    is RealtimeInboundEvent.HistoryTransferRequest -> event.transferId
+                    is RealtimeInboundEvent.HistoryTransferAck -> event.transferId
+                    is RealtimeInboundEvent.HistoryTransferResume -> event.transferId
+                    is RealtimeInboundEvent.HistoryTransferCancel -> event.transferId
+                    is RealtimeInboundEvent.HistoryTransferComplete -> event.transferId
                     is RealtimeInboundEvent.FileTransferOffer -> event.transferId
                     is RealtimeInboundEvent.FileTransferAccept -> event.transferId
                     is RealtimeInboundEvent.FileChunkAck -> event.transferId
@@ -3742,6 +4286,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     is RealtimeInboundEvent.BinaryFrame ->
                         FileTransferProtocol.transferIdOrNull(event.bytes)
                     else -> null
+                }
+                if (
+                    event is RealtimeInboundEvent.HistoryTransferRequest ||
+                    event is RealtimeInboundEvent.HistoryTransferAck ||
+                    event is RealtimeInboundEvent.HistoryTransferResume ||
+                    event is RealtimeInboundEvent.HistoryTransferCancel ||
+                    event is RealtimeInboundEvent.HistoryTransferComplete
+                ) {
+                    _historyTransferStatus.value = exception.message
+                        ?: "No se pudo procesar la transferencia de historial."
                 }
                 transferId?.let { id ->
                     val transfer = eventStore?.let { store ->
@@ -4689,6 +5243,11 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         const val MAX_FILE_TRANSFER_STACK_TRACE_LENGTH = 4_000
         const val MAX_FILE_TRANSFER_REALTIME_DIAGNOSTIC_LENGTH = 6_000
         const val MESSAGE_DELETE_WINDOW_MILLIS = 60L * 60L * 60L * 1_000L
+        const val HISTORY_TRANSFER_WINDOW = 4
+        const val HISTORY_TRANSFER_MAX_ATTEMPTS = 8
+        const val HISTORY_TRANSFER_RETRY_INTERVAL_MILLIS = 1_000L
+        const val HISTORY_TRANSFER_RETRY_AFTER_MILLIS = 3_000L
+        const val HISTORY_SYNC_POLL_INTERVAL_MILLIS = 5_000L
         const val PROFILE_POLICY = "POLICY"
         const val PROFILE_MANIFEST = "MANIFEST"
         const val FILE_TRANSFER_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1_000
