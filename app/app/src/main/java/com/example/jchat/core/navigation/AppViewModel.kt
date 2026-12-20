@@ -490,9 +490,18 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val conversations = requireNotNull(chatStore).conversations(accountId)
+            val conversations = visibleConversations(requireNotNull(chatStore), accountId)
             if (activeAccountId == accountId) _conversations.value = conversations
         }
+    }
+
+    private fun visibleConversations(
+        store: SqlCipherChatStore,
+        accountId: String
+    ) = store.conversations(accountId).filterNot { conversation ->
+        conversation.title == SELF_DEVICE_CONVERSATION_TITLE ||
+            (!localIdentityId.isNullOrBlank() &&
+                conversation.peerIdentityId == localIdentityId)
     }
 
     suspend fun startDirectConversation(
@@ -551,7 +560,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             id
         }
         val conversations = withContext(Dispatchers.IO) {
-            store.conversations(localAccountId)
+            visibleConversations(store, localAccountId)
         }
         if (activeAccountId == localAccountId) _conversations.value = conversations
         return conversationId
@@ -590,7 +599,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     accountId,
                     conversationId
                 )
-                val conversations = store.conversations(accountId)
+                val conversations = visibleConversations(store, accountId)
                 if (activeAccountId == accountId) _conversations.value = conversations
             } catch (exception: CancellationException) {
                 throw exception
@@ -2432,7 +2441,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         messagesRevision += 1
         val refreshed = withContext(Dispatchers.IO) {
             store.deleteImageMessages(conversationId, messageIds, accountId)
-            store.messages(conversationId, accountId) to store.conversations(accountId)
+            store.messages(conversationId, accountId) to
+                visibleConversations(store, accountId)
         }
         if (activeAccountId == accountId) {
             if (activeConversationId == conversationId) _messages.value = refreshed.first
@@ -2982,14 +2992,14 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     if (activeAccountId == accountId) {
                         messagesRevision += 1
                         _messages.value = store.messages(conversationId)
-                        _conversations.value = store.conversations(accountId)
+                        _conversations.value = visibleConversations(store, accountId)
                     }
                     return@launch
                 }
                 messagesRevision += 1
                 if (activeAccountId == accountId) {
                     _messages.value = store.messages(conversationId)
-                    _conversations.value = store.conversations(accountId)
+                    _conversations.value = visibleConversations(store, accountId)
                 }
                 Log.i(TAG, "MESSAGE_CREATED message_id=$messageId")
                 Log.i(TAG, "MESSAGE_SERIALIZED message_id=$messageId")
@@ -3149,7 +3159,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     }
                 if (activeAccountId == accountId) {
                     _messages.value = store.messages(conversationId)
-                    _conversations.value = store.conversations(accountId)
+                    _conversations.value = visibleConversations(store, accountId)
                 }
             } catch (exception: Exception) {
                 val messageId = pendingMessageId
@@ -3183,7 +3193,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     runCatching {
                         val currentStore = requireNotNull(chatStore)
                         _messages.value = currentStore.messages(conversationId)
-                        _conversations.value = currentStore.conversations(accountId)
+                        _conversations.value = visibleConversations(currentStore, accountId)
                     }.onFailure { refreshError ->
                         Log.w(TAG, "No se pudo refrescar la conversación tras el error.", refreshError)
                     }
@@ -3988,23 +3998,18 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         handleCallSignal(store, accountId, event.signal)
                     }
                     is RealtimeInboundEvent.Delivery -> {
-                    var conversation =
-                        store.conversationForPeerIdentity(accountId, event.senderIdentityId)
-                    if (conversation == null && event.senderIdentityId == localIdentityId) {
-                        val selfConversationId = store.startDirectConversation(
-                            serverOrigin = realtimeServerUrl.orEmpty(),
-                            remoteUserId = realtimeRemoteUserId.orEmpty(),
-                            title = "Mis dispositivos",
-                            localAccountId = accountId,
-                            peerIdentityId = event.senderIdentityId,
-                            peerDeviceId = event.senderDeviceId,
-                            peerIdentityRef = localIdentityRef,
-                            localIdentityRef = localIdentityRef
-                        )
-                        conversation = store.conversations(accountId)
-                            .firstOrNull { it.id == selfConversationId }
+                    val senderIsLocal = event.senderIdentityId == localIdentityId
+                        val senderIdentityRef =
+                            if (senderIsLocal) "local" else event.senderIdentityId
+                    val accountConversations = store.conversations(accountId)
+                    var conversation = event.conversationId?.let { conversationId ->
+                        accountConversations.firstOrNull { it.id == conversationId }
                     }
-                    if (conversation == null) {
+                    if (conversation == null && !senderIsLocal) {
+                        conversation =
+                            store.conversationForPeerIdentity(accountId, event.senderIdentityId)
+                    }
+                    if (conversation == null && !senderIsLocal) {
                         synchronizeRealtimeRoutes()
                         conversation =
                             store.conversationForPeerIdentity(accountId, event.senderIdentityId)
@@ -4012,7 +4017,12 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     if (conversation == null) {
                         Log.w(
                             TAG,
-                            "MESSAGE_DROPPED_UNKNOWN_SENDER identity_id=${event.senderIdentityId}"
+                            if (senderIsLocal) {
+                                "MESSAGE_DROPPED_SELF_SYNC_UNKNOWN_CONVERSATION " +
+                                    "conversation_id=${event.conversationId}"
+                            } else {
+                                "MESSAGE_DROPPED_UNKNOWN_SENDER identity_id=${event.senderIdentityId}"
+                            }
                         )
                         return@launch
                     }
@@ -4074,13 +4084,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             messageId = event.messageId,
                             operationId = event.operationId,
                             conversationId = conversation.id,
-                            senderIdentityRef = event.senderIdentityId,
+                            senderIdentityRef = senderIdentityRef,
                             senderDeviceId = event.senderDeviceId,
                             createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                             plaintext = ChatMessagePayload.displayText(payload),
                             encryptedEnvelope = payload,
                             deliveryState = "DELIVERED",
-                            isMine = false,
+                            isMine = senderIsLocal,
                             clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                             senderSequence = event.senderSequence,
                             acceptedAt = event.acceptedAt,
@@ -4107,7 +4117,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                                 messageId = event.messageId,
                                 operationId = event.operationId,
                                 conversationId = conversation.id,
-                                senderIdentityRef = event.senderIdentityId,
+                                senderIdentityRef = senderIdentityRef,
                                 senderDeviceId = event.senderDeviceId,
                                 createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                                 plaintext = ChatMessagePayload.STICKER_PLACEHOLDER,
@@ -4115,7 +4125,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                                     UUID.randomUUID().toString()
                                 ),
                                 deliveryState = "DELIVERED",
-                                isMine = false,
+                                isMine = senderIsLocal,
                                 clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                                 senderSequence = event.senderSequence,
                                 acceptedAt = event.acceptedAt,
@@ -4163,7 +4173,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                                 messageId = event.messageId,
                                 operationId = event.operationId,
                                 conversationId = conversation.id,
-                                senderIdentityRef = event.senderIdentityId,
+                                senderIdentityRef = senderIdentityRef,
                                 senderDeviceId = event.senderDeviceId,
                                 createdAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                                 plaintext = ChatMessagePayload.GIF_PLACEHOLDER,
@@ -4171,7 +4181,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                                     UUID.randomUUID().toString()
                                 ),
                                 deliveryState = "DELIVERED",
-                                isMine = false,
+                                isMine = senderIsLocal,
                                 clientCreatedAt = event.clientCreatedAt ?: System.currentTimeMillis(),
                                 senderSequence = event.senderSequence,
                                 acceptedAt = event.acceptedAt,
@@ -4202,7 +4212,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         event.operationId
                     )
                     val notificationContext = appContext
-                    if (notificationContext != null) {
+                    if (notificationContext != null && !senderIsLocal) {
                         NotificationDiagnosticStore.record(
                             notificationContext,
                             "REALTIME_MESSAGE",
@@ -4224,7 +4234,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             accountId,
                             conversation.id
                         )
-                    } else {
+                    } else if (notificationContext == null) {
                         Log.e(TAG, "No hay contexto de aplicación para publicar el aviso Realtime.")
                     }
                     Log.i(TAG, "MESSAGE_RECEIVED_BY_RECIPIENT message_id=${event.messageId}")
@@ -5288,7 +5298,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 messagesRevision += 1
                 _messages.value = store.messages(conversationId)
             }
-            _conversations.value = store.conversations(accountId)
+            _conversations.value = visibleConversations(store, accountId)
         }
     }
 
@@ -5312,6 +5322,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
 
     private companion object {
         const val TAG = "JChatMessaging"
+        const val SELF_DEVICE_CONVERSATION_TITLE = "Mis dispositivos"
         const val MAX_MESSAGE_DELETION_DIAGNOSTICS = 20
         const val MAX_MESSAGE_DELETION_DIAGNOSTIC_LENGTH = 180
         const val MAX_FILE_TRANSFER_DIAGNOSTICS = 10

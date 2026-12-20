@@ -279,6 +279,7 @@ export class WebRealtimeClient {
     recipientDeviceId: string,
     conversationId: string,
     text: string,
+    mirrorDeviceId?: string,
   ): Promise<PendingWebOperation | null> {
     const trimmed = text.trim();
     if (!trimmed) return null;
@@ -295,16 +296,19 @@ export class WebRealtimeClient {
       senderSequence: createdAt,
     };
     const scopeKey = `${this.identityId ?? "unknown"}:${this.deviceId ?? "unknown"}`;
+    const existingConversation = (await persistedConversations(scopeKey))
+      .find((conversation) => conversation.conversationId === conversationId);
     await putPersistedConversation({
+      ...existingConversation,
       scopeKey,
       conversationId,
-      canonicalConversationId: conversationId,
-      kind: "DIRECT",
-      title: "Conversación",
-      localIdentityId: this.identityId ?? "",
-      peerIdentityId: recipientIdentityId,
-      peerDeviceId: recipientDeviceId,
-      lastActivityAt: createdAt,
+      canonicalConversationId: existingConversation?.canonicalConversationId ?? conversationId,
+      kind: existingConversation?.kind ?? "DIRECT",
+      title: existingConversation?.title || "Conversación",
+      localIdentityId: this.identityId ?? existingConversation?.localIdentityId ?? "",
+      peerIdentityId: existingConversation?.peerIdentityId ?? recipientIdentityId,
+      peerDeviceId: existingConversation?.peerDeviceId ?? recipientDeviceId,
+      lastActivityAt: Math.max(existingConversation?.lastActivityAt ?? 0, createdAt),
     });
     await savePersistedMessage({
       scopeKey,
@@ -325,6 +329,20 @@ export class WebRealtimeClient {
     });
     await putPendingWebOperation(operation);
     this.sendPendingOperation(operation);
+    if (
+      mirrorDeviceId
+      && this.identityId
+      && this.identityId !== recipientIdentityId
+    ) {
+      const mirrorOperation: PendingWebOperation = {
+        ...operation,
+        operationId: crypto.randomUUID(),
+        recipientIdentityId: this.identityId,
+        recipientDeviceId: mirrorDeviceId,
+      };
+      await putPendingWebOperation(mirrorOperation);
+      this.sendPendingOperation(mirrorOperation);
+    }
     return operation;
   }
 
@@ -1142,8 +1160,17 @@ export class WebRealtimeClient {
       throw new Error("El contenido del snapshot no coincide con la oferta firmada.");
     }
     const scopeKey = `${this.identityId}:${this.deviceId}`;
+    const selfConversationIds = new Set(
+      snapshot.conversations
+        .filter((conversation) => conversation.peerIdentityId === this.identityId)
+        .map((conversation) => conversation.conversationId)
+        .filter((conversationId): conversationId is string => Boolean(conversationId)),
+    );
+    const importedConversations = snapshot.conversations.filter(
+      (conversation) => conversation.peerIdentityId !== this.identityId,
+    );
     const conversationById = new Map<string, NonNullable<typeof snapshot.conversations>[number]>();
-    const conversations: PersistedWebConversation[] = snapshot.conversations.map((conversation) => {
+    const conversations: PersistedWebConversation[] = importedConversations.map((conversation) => {
       if (!conversation.conversationId || conversationById.has(conversation.conversationId)) {
         throw new Error("El snapshot contiene conversaciones duplicadas o sin ID.");
       }
@@ -1162,59 +1189,63 @@ export class WebRealtimeClient {
         lastActivityAt: 0,
       };
     });
-    const messages: PersistedWebMessage[] = snapshot.messages.map((message) => {
-      const conversation = message.conversationId
-        ? conversationById.get(message.conversationId)
-        : undefined;
-      if (
-        !conversation
-        || !message.messageId
-        || !message.operationId
-        || !message.conversationId
-        || !Number.isFinite(message.clientCreatedAt)
-        || typeof message.isMine !== "boolean"
-      ) {
-        throw new Error("El snapshot contiene un mensaje incompleto o sin conversación.");
-      }
-      const peerIdentityId = conversation.peerIdentityId ?? "";
-      const senderIdentityId = message.isMine
-        ? this.identityId as string
-        : message.senderIdentityRef || peerIdentityId;
-      const recipientIdentityId = message.isMine
-        ? peerIdentityId || undefined
-        : this.identityId as string;
-      const deliveryState = message.deliveryState === "DELIVERED"
-        ? "DELIVERED"
-        : message.deliveryState === "SENT"
-          ? "SENT"
-          : message.deliveryState === "FAILED"
-            ? "FAILED"
-            : "PENDING";
-      return {
-        scopeKey,
-        messageId: message.messageId,
-        operationId: message.operationId,
-        conversationId: message.conversationId,
-        senderIdentityId,
-        senderDeviceId: message.senderDeviceId ?? undefined,
-        recipientIdentityId,
-        recipientDeviceId: message.isMine ? conversation.peerDeviceId ?? undefined : this.deviceId ?? undefined,
-        messageType: "TEXT",
-        encryptedPayload: message.payloadBase64 ?? "",
-        text: message.deletedForEveryone ? "" : message.plaintext ?? "",
-        clientCreatedAt: message.clientCreatedAt as number,
-        createdAt: message.createdAt,
-        senderSequence: message.senderSequence ?? undefined,
-        acceptedAt: message.acceptedAt ?? undefined,
-        deliveredAt: message.deliveredAt ?? undefined,
-        serverSequence: message.serverSequence ?? undefined,
-        encryptionMode: message.encryptionMode,
-        deletedForEveryone: message.deletedForEveryone ?? false,
-        deliveryState,
-        readAt: message.readAt ?? undefined,
-        isMine: message.isMine,
-      };
-    });
+    const messages: PersistedWebMessage[] = snapshot.messages
+      .filter((message) => !selfConversationIds.has(message.conversationId ?? ""))
+      .map((message) => {
+        const conversation = message.conversationId
+          ? conversationById.get(message.conversationId)
+          : undefined;
+        if (
+          !conversation
+          || !message.messageId
+          || !message.operationId
+          || !message.conversationId
+          || !Number.isFinite(message.clientCreatedAt)
+          || typeof message.isMine !== "boolean"
+        ) {
+          throw new Error("El snapshot contiene un mensaje incompleto o sin conversación.");
+        }
+        const peerIdentityId = conversation.peerIdentityId ?? "";
+        const senderIdentityId = message.isMine
+          ? this.identityId as string
+          : message.senderIdentityRef || peerIdentityId;
+        const recipientIdentityId = message.isMine
+          ? peerIdentityId || undefined
+          : this.identityId as string;
+        const deliveryState = message.deliveryState === "DELIVERED"
+          ? "DELIVERED"
+          : message.deliveryState === "SENT"
+            ? "SENT"
+            : message.deliveryState === "FAILED"
+              ? "FAILED"
+              : "PENDING";
+        return {
+          scopeKey,
+          messageId: message.messageId,
+          operationId: message.operationId,
+          conversationId: message.conversationId,
+          senderIdentityId,
+          senderDeviceId: message.senderDeviceId ?? undefined,
+          recipientIdentityId,
+          recipientDeviceId: message.isMine
+            ? conversation.peerDeviceId ?? undefined
+            : this.deviceId ?? undefined,
+          messageType: "TEXT",
+          encryptedPayload: message.payloadBase64 ?? "",
+          text: message.deletedForEveryone ? "" : message.plaintext ?? "",
+          clientCreatedAt: message.clientCreatedAt as number,
+          createdAt: message.createdAt,
+          senderSequence: message.senderSequence ?? undefined,
+          acceptedAt: message.acceptedAt ?? undefined,
+          deliveredAt: message.deliveredAt ?? undefined,
+          serverSequence: message.serverSequence ?? undefined,
+          encryptionMode: message.encryptionMode,
+          deletedForEveryone: message.deletedForEveryone ?? false,
+          deliveryState,
+          readAt: message.readAt ?? undefined,
+          isMine: message.isMine,
+        };
+      });
     for (const message of messages) {
       const conversation = conversations.find((candidate) => candidate.conversationId === message.conversationId);
       if (conversation) conversation.lastActivityAt = Math.max(conversation.lastActivityAt, message.clientCreatedAt);
@@ -1340,28 +1371,39 @@ export class WebRealtimeClient {
       if (operation.conversationId) {
         const scopeKey = `${this.identityId ?? "unknown"}:${this.deviceId ?? "unknown"}`;
         const isMine = operation.senderIdentityId === this.identityId;
-        const existingConversation = (await persistedConversations(scopeKey))
+        const storedConversations = await persistedConversations(scopeKey);
+        const existingConversation = storedConversations
           .find((conversation) => conversation.conversationId === operation.conversationId);
+        const matchedConversation = existingConversation ?? (
+          isMine
+            ? undefined
+            : storedConversations.find((conversation) =>
+              conversation.kind === "DIRECT"
+              && conversation.peerIdentityId === operation.senderIdentityId)
+        );
+        const targetConversationId =
+          matchedConversation?.conversationId ?? operation.conversationId;
         const encoded = operation.encryptedPayload.replace(/-/g, "+").replace(/_/g, "/");
         const binary = atob(encoded);
         const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
         const text = new TextDecoder().decode(bytes);
         await putPersistedConversation({
-          ...existingConversation,
+          ...matchedConversation,
           scopeKey,
-          conversationId: operation.conversationId,
-          canonicalConversationId: operation.conversationId,
-          kind: existingConversation?.kind ?? "DIRECT",
-          title: existingConversation?.title ?? "Conversación",
+          conversationId: targetConversationId,
+          canonicalConversationId:
+            matchedConversation?.canonicalConversationId ?? targetConversationId,
+          kind: matchedConversation?.kind ?? "DIRECT",
+          title: matchedConversation?.title || "Conversación",
           localIdentityId: this.identityId ?? "",
-          peerIdentityId: existingConversation?.peerIdentityId
+          peerIdentityId: matchedConversation?.peerIdentityId
             ?? (isMine ? undefined : operation.senderIdentityId),
-          peerDeviceId: existingConversation?.peerDeviceId
+          peerDeviceId: matchedConversation?.peerDeviceId
             ?? (isMine ? undefined : operation.senderDeviceId),
-          members: existingConversation?.members ?? [],
-          serverOrigin: existingConversation?.serverOrigin ?? "",
+          members: matchedConversation?.members ?? [],
+          serverOrigin: matchedConversation?.serverOrigin ?? "",
           lastActivityAt: Math.max(
-            existingConversation?.lastActivityAt ?? 0,
+            matchedConversation?.lastActivityAt ?? 0,
             operation.clientCreatedAt ?? Date.now(),
           ),
         });
@@ -1369,7 +1411,7 @@ export class WebRealtimeClient {
           scopeKey,
           messageId: operation.messageId,
           operationId: operation.operationId,
-          conversationId: operation.conversationId,
+          conversationId: targetConversationId,
           senderIdentityId: operation.senderIdentityId,
           senderDeviceId: operation.senderDeviceId,
           messageType: "TEXT",

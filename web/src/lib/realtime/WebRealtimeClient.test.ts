@@ -4,6 +4,7 @@ import { webcrypto } from "node:crypto";
 import { WebRealtimeClient } from "./WebRealtimeClient";
 import {
   openRealtimeDatabase,
+  pendingWebOperations,
   persistedConversations,
   persistedMessages,
   putPersistedConversation,
@@ -357,6 +358,69 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(frame.kind).toBe("MESSAGE_CREATED");
   });
 
+  it("mantiene los metadatos del chat y sincroniza el texto a Android con otro operation_id", async () => {
+    vi.stubGlobal("crypto", {
+      randomUUID: vi.fn()
+        .mockReturnValueOnce("00000000-0000-4000-8000-000000000031")
+        .mockReturnValueOnce("00000000-0000-4000-8000-000000000032"),
+      subtle: webcrypto.subtle,
+      getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
+    });
+    const client = new WebRealtimeClient();
+    const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
+    socket.readyState = MockWebSocket.OPEN;
+    Object.assign(client, {
+      identityId: "identity-1",
+      deviceId: "device-web",
+      socket,
+    });
+    await putPersistedConversation({
+      scopeKey: "identity-1:device-web",
+      conversationId: "direct:alice",
+      canonicalConversationId: "direct:alice",
+      kind: "DIRECT",
+      title: "Alice Pérez",
+      localIdentityId: "identity-1",
+      peerIdentityId: "identity-2",
+      peerDeviceId: "device-alice",
+      serverOrigin: "https://chat.example",
+      members: ["identity-1", "identity-2"],
+      lastActivityAt: 100,
+    });
+
+    await client.queueText(
+      "identity-2",
+      "device-alice",
+      "direct:alice",
+      "Hola desde Web",
+      "device-android",
+    );
+
+    const frames = vi.mocked(socket.send).mock.calls
+      .map(([frame]) => JSON.parse(frame) as Record<string, unknown>);
+    expect(frames).toHaveLength(2);
+    expect(frames[0]).toMatchObject({
+      recipient_identity_id: "identity-2",
+      recipient_device_id: "device-alice",
+      message_id: "00000000-0000-4000-8000-000000000031",
+      operation_id: "00000000-0000-4000-8000-000000000031",
+    });
+    expect(frames[1]).toMatchObject({
+      recipient_identity_id: "identity-1",
+      recipient_device_id: "device-android",
+      message_id: "00000000-0000-4000-8000-000000000031",
+      operation_id: "00000000-0000-4000-8000-000000000032",
+    });
+    expect(await pendingWebOperations()).toHaveLength(2);
+    await expect(persistedConversations("identity-1:device-web")).resolves.toEqual([
+      expect.objectContaining({
+        title: "Alice Pérez",
+        peerIdentityId: "identity-2",
+        members: ["identity-1", "identity-2"],
+      }),
+    ]);
+  });
+
   it("envía READ con el mismo operation_id y el remitente exacto", () => {
     const client = new WebRealtimeClient();
     const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
@@ -528,6 +592,55 @@ describe("WebRealtimeClient lifecycle", () => {
         peerIdentityId: "identity-2",
         lastActivityAt: 200,
       }),
+    ]);
+  });
+
+  it("places a peer message in the existing chat when its conversation ID differs", async () => {
+    const scopeKey = "identity-1:device-web";
+    await putPersistedConversation({
+      scopeKey,
+      conversationId: "direct:alice-local",
+      canonicalConversationId: "direct:alice-local",
+      kind: "DIRECT",
+      title: "Alice Pérez",
+      localIdentityId: "identity-1",
+      peerIdentityId: "identity-2",
+      peerDeviceId: "device-alice",
+      serverOrigin: "https://chat.example",
+      members: ["identity-1", "identity-2"],
+      lastActivityAt: 100,
+    });
+    const client = new WebRealtimeClient() as unknown as {
+      identityId: string;
+      deviceId: string;
+      processInboundOperation: (operation: {
+        operationId: string;
+        messageId: string;
+        conversationId: string;
+        senderIdentityId: string;
+        senderDeviceId: string;
+        encryptedPayload: string;
+        clientCreatedAt: number;
+      }) => Promise<void>;
+    };
+    Object.assign(client, { identityId: "identity-1", deviceId: "device-web" });
+
+    await client.processInboundOperation({
+      operationId: "00000000-0000-4000-8000-000000000041",
+      messageId: "00000000-0000-4000-8000-000000000042",
+      conversationId: "direct:alice-remote",
+      senderIdentityId: "identity-2",
+      senderDeviceId: "device-alice",
+      encryptedPayload: "SG9sYQ",
+      clientCreatedAt: 200,
+    });
+
+    await expect(persistedMessages(scopeKey, "direct:alice-local")).resolves.toEqual([
+      expect.objectContaining({ text: "Hola", isMine: false }),
+    ]);
+    await expect(persistedMessages(scopeKey, "direct:alice-remote")).resolves.toEqual([]);
+    await expect(persistedConversations(scopeKey)).resolves.toEqual([
+      expect.objectContaining({ conversationId: "direct:alice-local", title: "Alice Pérez" }),
     ]);
   });
 

@@ -129,11 +129,13 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     for (const message of orderedMessages) {
       lastActivity.set(message.conversationId, message.clientCreatedAt);
     }
-    const orderedConversations = storedConversations.sort(
-      (left, right) =>
-        (lastActivity.get(right.conversationId) ?? right.lastActivityAt) -
-        (lastActivity.get(left.conversationId) ?? left.lastActivityAt),
-    );
+    const orderedConversations = storedConversations
+      .filter((conversation) => conversation.peerIdentityId !== identityId)
+      .sort(
+        (left, right) =>
+          (lastActivity.get(right.conversationId) ?? right.lastActivityAt) -
+          (lastActivity.get(left.conversationId) ?? left.lastActivityAt),
+      );
     setConversations(orderedConversations);
     setAllMessages(orderedMessages);
     setChatLoadError(null);
@@ -693,6 +695,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         selectedConversation.peerDeviceId,
         conversationId,
         text,
+        targetDeviceId,
       );
       if (!operation) return;
       setAllMessages((current) => [...current, {

@@ -2626,9 +2626,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                                    peer_identity_id, peer_device_id
                             FROM conversations
                             WHERE local_account_id = ?
+                              AND (peer_identity_id IS NULL OR peer_identity_id != ?)
                             ORDER BY conversation_id
                             """.trimIndent(),
-                            arrayOf(localAccountId)
+                            arrayOf(localAccountId, localIdentityId)
                         ).use { rows ->
                             buildList {
                                 while (rows.moveToNext()) {
@@ -2673,11 +2674,12 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             FROM messages m
                             JOIN conversations c ON c.conversation_id = m.conversation_id
                             WHERE c.local_account_id = ?
+                              AND (c.peer_identity_id IS NULL OR c.peer_identity_id != ?)
                             ORDER BY m.client_created_at, m.sender_identity_ref,
                                      COALESCE(m.sender_device_id, ''), COALESCE(m.sender_sequence, 0),
                                      m.message_id
                             """.trimIndent(),
-                            arrayOf(localAccountId)
+                            arrayOf(localAccountId, localIdentityId)
                         ).use { rows ->
                             buildList {
                                 while (rows.moveToNext()) {
