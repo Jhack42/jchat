@@ -696,7 +696,6 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         selectedConversation.peerDeviceId,
         conversationId,
         text,
-        targetDeviceId,
       );
       if (!operation) return;
       setAllMessages((current) => [...current, {

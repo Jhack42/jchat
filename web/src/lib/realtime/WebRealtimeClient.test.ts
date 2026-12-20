@@ -358,11 +358,10 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(frame.kind).toBe("MESSAGE_CREATED");
   });
 
-  it("mantiene los metadatos del chat y sincroniza el texto a Android con otro operation_id", async () => {
+  it("mantiene los metadatos del chat y envía el mensaje al destinatario", async () => {
     vi.stubGlobal("crypto", {
       randomUUID: vi.fn()
-        .mockReturnValueOnce("00000000-0000-4000-8000-000000000031")
-        .mockReturnValueOnce("00000000-0000-4000-8000-000000000032"),
+        .mockReturnValueOnce("00000000-0000-4000-8000-000000000031"),
       subtle: webcrypto.subtle,
       getRandomValues: webcrypto.getRandomValues.bind(webcrypto),
     });
@@ -393,25 +392,18 @@ describe("WebRealtimeClient lifecycle", () => {
       "device-alice",
       "direct:alice",
       "Hola desde Web",
-      "device-android",
     );
 
     const frames = vi.mocked(socket.send).mock.calls
       .map(([frame]) => JSON.parse(frame) as Record<string, unknown>);
-    expect(frames).toHaveLength(2);
+    expect(frames).toHaveLength(1);
     expect(frames[0]).toMatchObject({
       recipient_identity_id: "identity-2",
       recipient_device_id: "device-alice",
       message_id: "00000000-0000-4000-8000-000000000031",
       operation_id: "00000000-0000-4000-8000-000000000031",
     });
-    expect(frames[1]).toMatchObject({
-      recipient_identity_id: "identity-1",
-      recipient_device_id: "device-android",
-      message_id: "00000000-0000-4000-8000-000000000031",
-      operation_id: "00000000-0000-4000-8000-000000000032",
-    });
-    expect(await pendingWebOperations()).toHaveLength(2);
+    expect(await pendingWebOperations()).toHaveLength(1);
     await expect(persistedConversations("identity-1:device-web")).resolves.toEqual([
       expect.objectContaining({
         title: "Alice Pérez",

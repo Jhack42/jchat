@@ -2841,6 +2841,12 @@ fn handle_client_event(
                     &state.deliveries,
                     &pending,
                 );
+                fanout_message_to_sender_devices(
+                    &state.connections,
+                    &state.deduplicator,
+                    &state.deliveries,
+                    &pending,
+                );
                 tracing::info!(
                     event = "MESSAGE_DUPLICATE_ACCEPTED",
                     message_id = %message_id,
@@ -2864,6 +2870,12 @@ fn handle_client_event(
                 return Ok(());
             }
             let additional_deliveries = fanout_message_to_connected_devices(
+                &state.connections,
+                &state.deduplicator,
+                &state.deliveries,
+                &pending,
+            );
+            fanout_message_to_sender_devices(
                 &state.connections,
                 &state.deduplicator,
                 &state.deliveries,
@@ -3118,32 +3130,35 @@ fn handle_client_event(
                 recipient_identity_id = %principal.identity_id,
                 recipient_device_id = %principal.device_id
             );
-            let ack = ServerEvent::Acknowledgment {
-                message_id,
-                operation_id,
-                sender_identity_id,
-                sender_device_id,
-                recipient_identity_id: principal.identity_id,
-                recipient_device_id: principal.device_id,
-                status: "delivered",
-                accepted_at: None,
-            }
-            .json();
-            let delivered = state
-                .connections
-                .deliver(sender_identity_id, sender_device_id, &ack);
-            if delivered == 0 {
-                send_ack(
-                    outbound,
-                    operation_id,
+            if sender_identity_id != principal.identity_id {
+                let ack = ServerEvent::Acknowledgment {
                     message_id,
+                    operation_id,
                     sender_identity_id,
                     sender_device_id,
-                    principal.identity_id,
-                    principal.device_id,
-                    "sender_offline",
-                    None,
-                );
+                    recipient_identity_id: principal.identity_id,
+                    recipient_device_id: principal.device_id,
+                    status: "delivered",
+                    accepted_at: None,
+                }
+                .json();
+                let delivered =
+                    state
+                        .connections
+                        .deliver(sender_identity_id, sender_device_id, &ack);
+                if delivered == 0 {
+                    send_ack(
+                        outbound,
+                        operation_id,
+                        message_id,
+                        sender_identity_id,
+                        sender_device_id,
+                        principal.identity_id,
+                        principal.device_id,
+                        "sender_offline",
+                        None,
+                    );
+                }
             }
         }
         ClientEvent::Read {
@@ -3589,6 +3604,22 @@ fn fanout_message_to_connected_devices(
     delivered
 }
 
+fn fanout_message_to_sender_devices(
+    connections: &ConnectionManager,
+    deduplicator: &Deduplicator,
+    deliveries: &DeliveryTracker,
+    message: &PendingMessage,
+) -> usize {
+    if message.sender_identity_id == message.recipient_identity_id {
+        return 0;
+    }
+
+    let mut sender_copy = message.clone();
+    sender_copy.recipient_identity_id = message.sender_identity_id;
+    sender_copy.recipient_device_id = message.sender_device_id;
+    fanout_message_to_connected_devices(connections, deduplicator, deliveries, &sender_copy)
+}
+
 fn pending_delivery_event(message: &PendingMessage) -> String {
     ServerEvent::Delivery {
         message_id: message.message_id,
@@ -3651,8 +3682,8 @@ mod tests {
     use super::{
         AuthorizationOutcome, MESSAGE_DELETE_WINDOW_MILLIS, RealtimeAuthorizationRequest,
         RealtimeAuthorizationResponse, admin_error, bearer_token, classify_authorization_response,
-        fanout_message_to_connected_devices, has_valid_admin_bearer, history_block_hash_matches,
-        is_within_message_delete_window,
+        fanout_message_to_connected_devices, fanout_message_to_sender_devices,
+        has_valid_admin_bearer, history_block_hash_matches, is_within_message_delete_window,
     };
     use crate::{
         connection::{ConnectionInfo, ConnectionManager, Deduplicator, DeliveryTracker},
@@ -3746,6 +3777,74 @@ mod tests {
             sender_device_id,
             recipient_identity_id,
             secondary_device_id,
+            message.operation_id,
+        ));
+    }
+
+    #[test]
+    fn outgoing_message_fanout_syncs_to_other_sender_devices() {
+        let connections = ConnectionManager::default();
+        let deduplicator = Deduplicator::default();
+        let deliveries = DeliveryTracker::default();
+        let sender_identity_id = Uuid::new_v4();
+        let sender_device_id = Uuid::new_v4();
+        let sender_web_device_id = Uuid::new_v4();
+        let recipient_identity_id = Uuid::new_v4();
+        let recipient_device_id = Uuid::new_v4();
+        let mut sender = register_test_device(&connections, sender_identity_id, sender_device_id);
+        let mut sender_web =
+            register_test_device(&connections, sender_identity_id, sender_web_device_id);
+        let mut recipient =
+            register_test_device(&connections, recipient_identity_id, recipient_device_id);
+        let message = PendingMessage {
+            message_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            conversation_id: Some("direct:peer".to_owned()),
+            sender_identity_id,
+            sender_device_id,
+            recipient_identity_id,
+            recipient_device_id,
+            client_created_at: Some(123),
+            sender_sequence: Some(7),
+            encrypted_payload: "payload".to_owned(),
+            accepted_at: 456,
+        };
+
+        assert_eq!(
+            fanout_message_to_sender_devices(&connections, &deduplicator, &deliveries, &message,),
+            1
+        );
+        assert!(sender.try_recv().is_err());
+        assert!(recipient.try_recv().is_err());
+
+        let delivery: serde_json::Value =
+            serde_json::from_str(&sender_web.try_recv().expect("sender device delivery"))
+                .expect("valid delivery event");
+        assert_eq!(delivery["type"], "delivery");
+        assert_eq!(
+            delivery["sender_identity_id"],
+            sender_identity_id.to_string()
+        );
+        assert_eq!(delivery["sender_device_id"], sender_device_id.to_string());
+        assert_eq!(
+            delivery["recipient_identity_id"],
+            sender_identity_id.to_string()
+        );
+        assert_eq!(
+            delivery["recipient_device_id"],
+            sender_web_device_id.to_string()
+        );
+        assert_eq!(delivery["message_id"], message.message_id.to_string());
+        assert_eq!(delivery["operation_id"], message.operation_id.to_string());
+        assert_eq!(
+            fanout_message_to_sender_devices(&connections, &deduplicator, &deliveries, &message,),
+            0
+        );
+        assert!(deliveries.acknowledge(
+            sender_identity_id,
+            sender_device_id,
+            sender_identity_id,
+            sender_web_device_id,
             message.operation_id,
         ));
     }

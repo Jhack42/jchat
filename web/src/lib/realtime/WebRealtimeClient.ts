@@ -279,7 +279,6 @@ export class WebRealtimeClient {
     recipientDeviceId: string,
     conversationId: string,
     text: string,
-    mirrorDeviceId?: string,
   ): Promise<PendingWebOperation | null> {
     const trimmed = text.trim();
     if (!trimmed) return null;
@@ -329,20 +328,6 @@ export class WebRealtimeClient {
     });
     await putPendingWebOperation(operation);
     this.sendPendingOperation(operation);
-    if (
-      mirrorDeviceId
-      && this.identityId
-      && this.identityId !== recipientIdentityId
-    ) {
-      const mirrorOperation: PendingWebOperation = {
-        ...operation,
-        operationId: crypto.randomUUID(),
-        recipientIdentityId: this.identityId,
-        recipientDeviceId: mirrorDeviceId,
-      };
-      await putPendingWebOperation(mirrorOperation);
-      this.sendPendingOperation(mirrorOperation);
-    }
     return operation;
   }
 
