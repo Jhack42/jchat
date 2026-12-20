@@ -357,6 +357,12 @@ For an existing database, run `backend/doc/migracion_qr_login_settings.sql`
 before opening Dashboard → Acceso con QR. The `AUTH_QR_LOGIN_ENABLED`
 environment variable remains the fallback until the QR configuration is saved
 from the administration page.
+For an existing database, apply
+`backend/doc/migracion_registro_dispositivo_web.sql` before using Web Realtime.
+It allows the `REGISTER_WEB_DEVICE` challenge operation in
+`desafios_operacion_identidad`; without this database constraint update, the
+web-device registration endpoint fails with HTTP 500 when it inserts a
+challenge.
 Set `AUTH_DEV_EXPOSE_TOKENS=true` only in a local development environment to
 include verification/reset tokens in responses when email delivery is unavailable.
 

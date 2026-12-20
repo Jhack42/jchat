@@ -537,6 +537,8 @@ public class IdentityResource {
         device.status = "PENDING";
         device.createdAt = now;
         entityManager.persist(device);
+        // The challenge has a foreign key to the newly reserved device.
+        entityManager.flush();
 
         IdentityOperationChallenge challenge = new IdentityOperationChallenge();
         challenge.id = UUID.randomUUID();

@@ -66,3 +66,10 @@
 2026-12-19 16:51:58 [Test worker] INFO  io.quarkus - Installed features: [agroal, cdi, compose, flyway, hibernate-accessor, hibernate-orm, hibernate-orm-panache, jdbc-h2, jdbc-postgresql, narayana-jta, rest, rest-jackson, smallrye-context-propagation, vertx]
 2026-12-19 16:51:59 [Test worker] INFO  io.quarkus.vertx.netty-cleanup - Cleaning up Netty InternalThreadLocalMap
 2026-12-19 16:51:59 [Test worker] INFO  io.quarkus - demo-authorization-server stopped in 0.039s
+2026-12-19 21:40:59 [Test worker] DEBUG java.lang.Runtime - Runtime.exit() called with status: 0: java.lang.Throwable: Runtime.exit(0)
+	at java.base/java.lang.Shutdown.logRuntimeExit(Shutdown.java:179)
+	at java.base/java.lang.Shutdown.exit(Shutdown.java:160)
+	at java.base/java.lang.Runtime.exit(Runtime.java:188)
+	at java.base/java.lang.System.exit(System.java:1923)
+	at worker.org.gradle.process.internal.worker.GradleWorkerMain.main(GradleWorkerMain.java:75)
+

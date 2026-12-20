@@ -110,6 +110,82 @@ class IdentityResourceTest {
         assertTrue(devicePersisted < deviceFlushed && deviceFlushed < challengePersisted);
     }
 
+    @Test
+    void webDeviceChallengeFlushesDeviceBeforePersistingItsForeignKey() throws Exception {
+        UserAccount user = new UserAccount();
+        user.id = 1L;
+        AuthSession session = new AuthSession();
+        session.id = "test-session";
+        session.userId = user.id;
+        session.deviceType = "WEB";
+        UUID identityId = UUID.randomUUID();
+        UUID serverId = UUID.randomUUID();
+        Identity identity = new Identity();
+        identity.id = identityId;
+        identity.status = "ACTIVE";
+        UserIdentityLink link = new UserIdentityLink();
+        link.userId = user.id;
+        link.identityId = identityId;
+        List<Object> persisted = new ArrayList<>();
+        List<String> operations = new ArrayList<>();
+
+        IdentityResource resource = new IdentityResource() {
+            @Override
+            UUID localServerId() {
+                return serverId;
+            }
+        };
+        resource.auth = new AuthService() {
+            @Override
+            public AuthenticationResult authenticateSession(String token) {
+                return new AuthenticationResult(user, session, null);
+            }
+        };
+        resource.authControllerSupport = new AuthControllerSupport() {
+            @Override
+            public String tokenFrom(HttpHeaders headers) {
+                return "test-session";
+            }
+        };
+        resource.entityManager = (EntityManager) Proxy.newProxyInstance(
+                EntityManager.class.getClassLoader(),
+                new Class<?>[]{EntityManager.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "find" -> {
+                        if (args[0] == UserIdentityLink.class) yield link;
+                        if (args[0] == Identity.class) yield identity;
+                        yield null;
+                    }
+                    case "createQuery" -> typedQuery();
+                    case "persist" -> {
+                        persisted.add(args[0]);
+                        operations.add("persist:" + args[0].getClass().getSimpleName());
+                        yield null;
+                    }
+                    case "flush" -> {
+                        operations.add("flush");
+                        yield null;
+                    }
+                    case "toString" -> "test-entity-manager";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+
+        byte[] signingPublicKey = new byte[32];
+        signingPublicKey[0] = 1;
+        resource.requestWebDevice(
+                null,
+                new IdentityResource.WebDeviceRegistrationRequest(
+                        IdentityCrypto.encode(signingPublicKey),
+                        "Navegador web"));
+
+        int devicePersisted = operations.indexOf("persist:IdentityDevice");
+        int deviceFlushed = operations.indexOf("flush");
+        int challengePersisted = operations.indexOf("persist:IdentityOperationChallenge");
+        assertTrue(devicePersisted >= 0);
+        assertTrue(devicePersisted < deviceFlushed && deviceFlushed < challengePersisted);
+        assertTrue(persisted.stream().anyMatch(IdentityOperationChallenge.class::isInstance));
+    }
+
     private static EntityManager entityManager(
             UserAccount user,
             List<Object> persisted,

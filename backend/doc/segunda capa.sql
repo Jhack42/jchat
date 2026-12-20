@@ -246,12 +246,15 @@ CREATE TABLE public.desafios_operacion_identidad (
         REFERENCES public.auth_sessions(jti)
         ON DELETE CASCADE,
 
-    operacion VARCHAR(40) NOT NULL
+    operacion VARCHAR(40) NOT NULL,
+
+    CONSTRAINT desafios_operacion_identidad_operacion_check
         CHECK (
             operacion IN (
                 'REGISTER_RECOVERY_KEY',
                 'REVOKE_RECOVERY_KEY',
-                'BIND_REST_SESSION'
+                'BIND_REST_SESSION',
+                'REGISTER_WEB_DEVICE'
             )
         ),
 
@@ -292,7 +295,7 @@ CREATE TABLE public.desafios_operacion_identidad (
             )
             OR
             (
-                operacion = 'BIND_REST_SESSION'
+                operacion IN ('BIND_REST_SESSION', 'REGISTER_WEB_DEVICE')
                 AND recovery_key_id IS NULL
                 AND recovery_public_key IS NULL
             )
