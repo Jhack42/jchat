@@ -96,12 +96,11 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     let active = true;
     if (identityConfigured === true) {
       void realtime.start().catch((error: unknown) => {
+        if (!active) return;
         realtime.close();
-        if (active) {
-          setRealtimeError(
-            error instanceof Error ? error.message : "No se pudo conectar con Realtime.",
-          );
-        }
+        setRealtimeError(
+          error instanceof Error ? error.message : "No se pudo conectar con Realtime.",
+        );
       });
     } else {
       realtime.close();

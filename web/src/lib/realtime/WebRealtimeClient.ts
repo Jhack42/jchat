@@ -108,6 +108,7 @@ export class WebRealtimeClient {
   private renewalPromise: Promise<RealtimeToken & { accessToken: string }> | null = null;
   private renewalController: AbortController | null = null;
   private renewalInProgress = false;
+  private startPromise: Promise<void> | null = null;
   private reconnectAttempt = 0;
   private stopped = false;
   private deviceId: string | null = null;
@@ -208,14 +209,21 @@ export class WebRealtimeClient {
     return true;
   }
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
     if (this.socket?.readyState === WebSocket.OPEN
       || this.socket?.readyState === WebSocket.CONNECTING) {
-      return;
+      return Promise.resolve();
     }
     this.stopped = false;
-    await this.registerDevice();
-    await this.connect();
+    if (this.startPromise) return this.startPromise;
+
+    const starting = this.registerDevice()
+      .then(() => this.connect())
+      .finally(() => {
+        this.startPromise = null;
+      });
+    this.startPromise = starting;
+    return starting;
   }
 
   close(): void {

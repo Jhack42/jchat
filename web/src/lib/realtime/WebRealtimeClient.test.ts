@@ -87,6 +87,32 @@ describe("WebRealtimeClient lifecycle", () => {
     await expect(first).resolves.toMatchObject({ accessToken: "jwt" });
   });
 
+  it("comparte el registro del dispositivo en inicios simultáneos", async () => {
+    let resolveRegistration: (() => void) | undefined;
+    const registration = new Promise<void>((resolve) => {
+      resolveRegistration = resolve;
+    });
+    const client = new WebRealtimeClient() as unknown as {
+      start: () => Promise<void>;
+      registerDevice: () => Promise<void>;
+      connect: () => Promise<void>;
+      close: () => void;
+    };
+    const registerDevice = vi.fn(() => registration);
+    const connect = vi.fn(async () => {});
+    Object.assign(client, { registerDevice, connect });
+
+    const firstStart = client.start();
+    client.close();
+    const secondStart = client.start();
+
+    expect(secondStart).toBe(firstStart);
+    expect(registerDevice).toHaveBeenCalledOnce();
+    resolveRegistration?.();
+    await Promise.all([firstStart, secondStart]);
+    expect(connect).toHaveBeenCalledOnce();
+  });
+
   it("envía texto con los identificadores exactos de identidad y dispositivo", () => {
     vi.stubGlobal("crypto", {
       randomUUID: () => "00000000-0000-4000-8000-000000000001",
