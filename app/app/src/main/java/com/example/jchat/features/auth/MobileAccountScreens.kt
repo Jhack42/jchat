@@ -554,7 +554,7 @@ fun LinkedDevicesScreen(
                                                 }
                                             } catch (pollError: Exception) {
                                                 closingDiagnostic = buildString {
-                                                    append("GET /api/mobile/auth/linked-devices\n")
+                                                    append("GET /bak/api/mobile/auth/linked-devices\n")
                                                     append(pollError.javaClass.simpleName)
                                                     append(": ")
                                                     append(pollError.message ?: "Error desconocido")
@@ -564,7 +564,7 @@ fun LinkedDevicesScreen(
                                         if (!confirmed) {
                                             closingStatus = null
                                             closingDiagnostic = buildString {
-                                                append("DELETE /api/mobile/auth/linked-devices/")
+                                                append("DELETE /bak/api/mobile/auth/linked-devices/")
                                                 append(device.sessionId)
                                                 append('\n')
                                                 append("La sesión no dejó de aparecer después de 10 segundos.")

@@ -239,7 +239,7 @@ class RealtimePresenceClient {
         var activeSessionToken = sessionToken
         try {
             while (currentCoroutineContext().isActive) {
-                var step = "GET /api/identities/current"
+                var step = "GET /bak/api/identities/current"
                 mutableStatus.value = RealtimePresenceStatus(
                     RealtimeConnectionState.CONNECTING,
                     "Verificando identidad y dispositivo autorizado."
@@ -298,7 +298,7 @@ class RealtimePresenceClient {
                         delay(INITIAL_RETRY_DELAY_MILLIS)
                         continue
                     }
-                    step = "POST /api/identities/devices/$deviceId/realtime-token"
+                    step = "POST /bak/api/identities/devices/$deviceId/realtime-token"
                     val accessToken = JChatApi.realtimeAccessToken(
                         serverUrl,
                         activeSessionToken,

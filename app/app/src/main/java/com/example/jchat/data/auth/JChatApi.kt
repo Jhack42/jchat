@@ -137,8 +137,8 @@ class JChatApiException(
     val responseContentType: String? = null
 ) : IllegalStateException(message)
 
-private const val IDENTITY_API_PREFIX = "/api/identities/"
-private const val MOBILE_IDENTITY_API_PREFIX = "/api/mobile/identities/"
+private const val API_PREFIX = "/api/"
+private const val NGINX_BACKEND_PREFIX = "/bak"
 
 object JChatApi {
     suspend fun googleOAuthConfig(serverUrl: String): GoogleOAuthConfig {
@@ -814,8 +814,8 @@ object JChatApi {
         allowEmptyResponse: Boolean = false
     ): JSONObject = withContext(Dispatchers.IO) {
         val normalizedServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
-        val requestPath = if (path.startsWith(IDENTITY_API_PREFIX)) {
-            MOBILE_IDENTITY_API_PREFIX + path.removePrefix(IDENTITY_API_PREFIX)
+        val requestPath = if (path.startsWith(API_PREFIX)) {
+            NGINX_BACKEND_PREFIX + path
         } else {
             path
         }

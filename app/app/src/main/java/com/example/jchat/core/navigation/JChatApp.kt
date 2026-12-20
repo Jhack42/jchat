@@ -251,7 +251,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                         loginNotice = "La sesión guardada pertenece a otra cuenta. Inicia sesión de nuevo."
                         loginDiagnostic = buildSessionErrorDiagnostic(
                             serverUrl = detectedUrl,
-                            operation = "GET /api/mobile/auth/check",
+                            operation = "GET /bak/api/mobile/auth/check",
                             reason = "saved_session_account_mismatch",
                             serverResponse = "authenticated=true, saved_account_matches=false",
                             nextAction = "cleared_saved_token_and_returned_to_login"
@@ -269,7 +269,7 @@ fun JChatApp(appViewModel: AppViewModel = viewModel()) {
                     loginNotice = "La sesión guardada ya no es válida. Inicia sesión de nuevo."
                     loginDiagnostic = buildSessionErrorDiagnostic(
                         serverUrl = detectedUrl,
-                        operation = "GET /api/mobile/auth/check",
+                        operation = "GET /bak/api/mobile/auth/check",
                         reason = "saved_session_not_authenticated",
                         serverResponse = "authenticated=false",
                         nextAction = "cleared_saved_token_and_returned_to_login"

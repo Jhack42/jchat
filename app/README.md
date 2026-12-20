@@ -347,11 +347,11 @@ están implementados. La sección de enlaces se deriva del texto local:
 - sincronización del perfil, privacidad y preferencias de notificaciones.
 
 La tabla de paquetes pendientes no envía ni reintenta mensajes por sí sola.
-NGINX enruta `/api/` a Quarkus y `/ws` al gateway, preservando el encabezado
-de autorización y el protocolo WebSocket. Las llamadas Android de identidad
-usan `/api/mobile/identities/`, que NGINX reescribe y envía directamente a
-Quarkus sin pasar por Next.js. Para producción, el origen público debe usar
-HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante del NGINX documentado).
+NGINX enruta las llamadas de la app a `/bak/api/` hacia Quarkus, quitando
+`/bak` y preservando el encabezado de autorización; `/ws` llega al gateway
+Realtime. Android no usa las rutas web `/api/...` de Next.js. Para producción,
+el origen público debe usar HTTPS/WSS (por ejemplo, con Cloudflare Tunnel
+delante del NGINX documentado).
 
 ## Requisitos y configuración
 
@@ -361,8 +361,8 @@ HTTPS/WSS (por ejemplo, con Cloudflare Tunnel delante del NGINX documentado).
 - Un backend Quarkus accesible desde el emulador o dispositivo.
 
 La URL del servidor se configura con la propiedad Gradle `jchatBackendUrl`.
-Debe apuntar al origen de NGINX para que tanto `/api/` como el WebSocket `/ws`
-lleguen a sus servicios. El valor predeterminado es
+Debe apuntar al origen de NGINX para que tanto `/bak/api/` como el WebSocket
+`/ws` lleguen a sus servicios. El valor predeterminado es
 `http://10.0.2.2:8080` (NGINX en la computadora anfitriona desde el emulador).
 Para un dispositivo físico, usa la IP LAN del equipo que ejecuta NGINX:
 

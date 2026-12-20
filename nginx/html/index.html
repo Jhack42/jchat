@@ -234,16 +234,14 @@
         </div>
     </div>
     <section class="routing" aria-label="Reglas de enrutamiento">
-        <div class="route-row"><span class="route-path">/</span><span class="route-target">Panel NGINX · nginx/html/index.html</span></div>
-        <div class="route-row"><span class="route-path">/bak/api/*</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
-        <div class="route-row"><span class="route-path">/api/*</span><span class="route-target">Quarkus · ruta compatible con clientes existentes · 127.0.0.1:9016</span></div>
-        <div class="route-row"><span class="route-path">/bak/{api/*}</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
+        <div class="route-row"><span class="route-path">/</span><span class="route-target">Web Next.js · 127.0.0.1:3016</span></div>
+        <div class="route-row"><span class="route-path">/bak/*</span><span class="route-target">Quarkus · NGINX quita /bak · 127.0.0.1:9016</span></div>
+        <div class="route-row"><span class="route-path">/nginx/</span><span class="route-target">Panel de diagnóstico · nginx/html/index.html</span></div>
         <div class="route-row"><span class="route-path">/ws</span><span class="route-target">Rust WebSocket · 127.0.0.1:9020</span></div>
         <div class="route-row"><span class="route-path">/ws/{ruta Rust}</span><span class="route-target">Rust · NGINX quita /ws · 127.0.0.1:9020</span></div>
-        <div class="route-row"><span class="route-path">/__health/diagnostics</span><span class="route-target">Esta página de diagnóstico</span></div>
     </section>
 
-    <p class="footnote">NGINX no sirve ni reenvía la aplicación Next.js. Next.js consulta Quarkus a través de /bak/api/*; NGINX elimina /bak antes de reenviar. /api/* se conserva para clientes existentes. /ws conserva el WebSocket y /ws/{ruta Rust} llega a Rust sin el prefijo. La sonda de API valida conectividad, no la salud de la base de datos.</p>
+    <p class="footnote">NGINX envía la web (incluidas sus rutas /api/* de Next.js) por /. Android y Next.js acceden a Quarkus mediante /bak/api/*; NGINX elimina /bak antes de reenviar. /ws conserva el WebSocket y /ws/{ruta Rust} llega a Rust sin el prefijo. La sonda de API valida conectividad, no la salud de la base de datos.</p>
 </main>
 <script>
     const refreshButton = document.getElementById("refresh");
@@ -271,7 +269,7 @@
 
     async function checkNginx() {
         try {
-            const response = await request("/__health/nginx");
+            const response = await request("/nginx/health/nginx");
             if (response.ok && (await response.text()).trim() === "ok") {
                 showResult("nginx", "online", "Online", "NGINX respondió correctamente.");
             } else {
@@ -284,7 +282,7 @@
 
     async function checkBackend() {
         try {
-            const response = await request("/__health/backend");
+            const response = await request("/nginx/health/backend");
             if (response.status === 502 || response.status === 504) {
                 showResult("backend", "offline", "No disponible", `NGINX respondió HTTP ${response.status}; revisa Quarkus en el puerto 9016.`);
             } else if (response.status >= 500) {
@@ -302,7 +300,7 @@
 
     async function checkGateway() {
         try {
-            const response = await request("/__health/gateway");
+            const response = await request("/nginx/health/gateway");
             const body = (await response.text()).trim();
             if (response.ok && body === "ready") {
                 showResult("gateway", "online", "Online", "El endpoint /health/ready respondió ready.");

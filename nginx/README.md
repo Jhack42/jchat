@@ -2,32 +2,23 @@
 
 Esta configuracion independiente vive en `nginx/` y enruta:
 
-- `/` reenvía la aplicación Next.js a `127.0.0.1:3016`.
-- El proxy `/` conserva `Upgrade` y `Connection` para el HMR de Next.js.
+- `/` reenvía la aplicación Next.js a `127.0.0.1:3016`; sus rutas web `/api/...`
+  también llegan a Next.js por esta ruta general.
+- El proxy de la web conserva `Upgrade` y `Connection` para el HMR de Next.js.
 - `/nginx/` sirve el panel de estado `html/index.html`.
-- `/web/` redirige a `/`.
 - `/bak/{ruta}` a Quarkus en `127.0.0.1:9016`, quitando `/bak` antes de
   reenviar; por ejemplo, `/bak/api/auth/login` llega a Quarkus como
   `/api/auth/login`.
+- Android usa `/bak/api/{ruta}` para acceder a la API de Quarkus. NGINX no tiene
+  una ruta pública especial `/api`; el prefijo `/bak` es el único acceso de la
+  app al backend.
 - La web solicita el perfil público mediante `/bak/api/public/server-profile`
   y su imagen mediante `/bak/api/public/server-profile/image`; ambas rutas
   llegan a Quarkus sin el prefijo `/bak`.
-- `/api/{ruta}` a Quarkus sin cambiar la ruta, para mantener compatibilidad
-  con clientes existentes. La web nueva usa `/bak/api/...`.
-- `/api/mobile/identities/{ruta}` se reescribe como
-  `/api/identities/{ruta}` y va directamente a Quarkus en `127.0.0.1:9016`.
-  Android usa este prefijo para que sus llamadas de identidad no dependan del
-  proceso Next.js.
-- Las rutas implementadas por Next.js bajo `/api/status` y los prefijos
-  `/api/auth/`, `/api/admin/`, `/api/federation/`, `/api/identities/` y
-  `/api/public/` se enrutan a Next.js en `127.0.0.1:3016`. Esos Route Handlers
-  consumen Quarkus internamente mediante `/bak/api/...`; no deben reenviarse
-  directamente a Quarkus desde el navegador. El prefijo móvil anterior es una
-  excepción explícita que evita Next.js.
 - `/ws` al endpoint WebSocket Rust y `/ws/{ruta}` a las rutas HTTP de Rust en
   `127.0.0.1:9020`, quitando `/ws` de estas ultimas.
 - Escucha en HTTP `8080` para `jchat.jakdev.com`; el panel de diagnostico
-  esta disponible en `/__health/diagnostics`.
+  esta disponible en `/nginx/`, con sus sondas bajo `/nginx/health/`.
 
 La señalización de llamadas implementada en Rust reutiliza el mismo `/ws`; esta
 fase no requiere ni añade rutas NGINX nuevas. Tampoco se configuró TURN aún,
@@ -44,10 +35,9 @@ desde su directorio de instalacion ni agregarlo al `PATH` en Windows.
 - Inicia Quarkus en `9016` y Rust en `9020`. Next.js se ejecuta por separado;
   NGINX publica la aplicación y sus recursos de desarrollo desde `3016`.
 - Configura Android con el origen de NGINX (por ejemplo
-  `http://<IP-LAN>:8080`): `/api/...` y `/api/mobile/identities/...` llegan
-  directamente a Quarkus, y `/ws` se actualiza a WebSocket hacia Rust. No
-  configures la app con los puertos directos `9016` o `9020`. En producción, usa
-  el dominio HTTPS para que Android conecte por WSS.
+  `http://<IP-LAN>:8080`): `/bak/api/...` llega a Quarkus y `/ws` se actualiza
+  a WebSocket hacia Rust. No configures la app con los puertos directos `9016`
+  o `9020`. En producción, usa el dominio HTTPS para que Android conecte por WSS.
 - Configura `web/.env` con `NGINX_API_URL=http://127.0.0.1:8080`. Es el
   origen al que el servidor Next.js llama para llegar a Quarkus mediante
   `/bak/api/...`; no apuntes la web directamente a Quarkus.
@@ -119,16 +109,14 @@ ejecucion con `chmod +x bin/linux/nginx`.
 
 ## Panel de diagnóstico
 
-El panel `html/index.html` se publica en `http://localhost:8080/nginx/` y
-tambien en `http://localhost:8080/__health/diagnostics`; se actualiza cada 15
-segundos. La aplicacion web se publica en `http://localhost:8080/` y Next.js
-escucha en `127.0.0.1:3016`. `/web/` conserva compatibilidad como redireccion
-a `/`.
+El panel `html/index.html` se publica en `http://localhost:8080/nginx/` y se
+actualiza cada 15 segundos. La aplicacion web se publica en
+`http://localhost:8080/` y Next.js escucha en `127.0.0.1:3016`.
 
-- NGINX se comprueba mediante `GET /__health/nginx`.
-- Quarkus se sondea mediante `/__health/backend`.
+- NGINX se comprueba mediante `GET /nginx/health/nginx`.
+- Quarkus se sondea mediante `/nginx/health/backend`.
 - Rust se comprueba con su endpoint real `/health/ready`, publicado por NGINX
-  como `/__health/gateway`.
+  como `/nginx/health/gateway`.
 
 El sondeo de Quarkus solo verifica conectividad HTTP; no consulta su estado de
 base de datos ni publica datos administrativos.
@@ -164,13 +152,12 @@ listeners de Quarkus y Rust. Comprueba el panel de diagnostico y las sondas:
 curl -i http://127.0.0.1:8080/
 curl -i http://127.0.0.1:8080/nginx/
 curl -i http://127.0.0.1:8080/
-curl -i http://127.0.0.1:8080/__health/diagnostics
-curl -i http://127.0.0.1:8080/__health/nginx
-curl -i http://127.0.0.1:8080/__health/backend
-curl -i http://127.0.0.1:8080/__health/gateway
+curl -i http://127.0.0.1:8080/nginx/health/nginx
+curl -i http://127.0.0.1:8080/nginx/health/backend
+curl -i http://127.0.0.1:8080/nginx/health/gateway
 ```
 
-`/__health/gateway` debe responder `200` y `ready`. La sonda de Quarkus puede
+`/nginx/health/gateway` debe responder `200` y `ready`. La sonda de Quarkus puede
 responder `404` cuando no define un recurso raiz; eso confirma que el upstream
 respondio. `502` o `504` indican un problema al contactar al upstream. Para
 diagnosticar, consulta `logs/error.log` y `logs/access.log`.

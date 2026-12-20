@@ -86,7 +86,7 @@ class IdentityErrorDiagnosticsTest {
             responseBody = """{"success":false,"message":"database failure","access_token":"sensitive-token"}""",
             message = "Error del servidor (500).",
             method = "POST",
-            path = "/api/identities/bootstrap-challenges"
+            path = "/bak/api/identities/bootstrap-challenges"
         )
 
         val diagnostic = buildIdentityErrorDiagnostic(
@@ -96,7 +96,7 @@ class IdentityErrorDiagnosticsTest {
             lastCompletedStep = "recovery_key_proof_signed"
         )
 
-        assertTrue(diagnostic.contains("operation=POST /api/identities/bootstrap-challenges"))
+        assertTrue(diagnostic.contains("operation=POST /bak/api/identities/bootstrap-challenges"))
         assertTrue(diagnostic.contains("operation_label=Crear identidad segura"))
         assertTrue(diagnostic.contains("last_completed_step=recovery_key_proof_signed"))
         assertTrue(diagnostic.contains("http_status=500"))
@@ -111,7 +111,7 @@ class IdentityErrorDiagnosticsTest {
             responseBody = """{"message":"session revoked","access_token":"sensitive-token"}""",
             message = "Session rejected: Bearer sensitive-token",
             method = "GET",
-            path = "/api/identities/current"
+            path = "/bak/api/identities/current"
         )
 
         val diagnostic = buildSessionErrorDiagnostic(
@@ -122,7 +122,7 @@ class IdentityErrorDiagnosticsTest {
             nextAction = "cleared_saved_token_and_returned_to_login"
         )
 
-        assertTrue(diagnostic.contains("operation=GET /api/identities/current"))
+        assertTrue(diagnostic.contains("operation=GET /bak/api/identities/current"))
         assertTrue(diagnostic.contains("reason=server_rejected_active_session"))
         assertTrue(diagnostic.contains("next_action=cleared_saved_token_and_returned_to_login"))
         assertTrue(diagnostic.contains("http_status=401"))
