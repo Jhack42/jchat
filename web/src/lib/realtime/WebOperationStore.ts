@@ -69,10 +69,11 @@ export type PersistedWebMessage = {
   isMine: boolean;
 };
 
-type StoredWebMessage = Omit<PersistedWebMessage, "text" | "encryptedPayload"> & {
+type EncryptedStoredWebMessage = Omit<PersistedWebMessage, "text" | "encryptedPayload"> & {
   contentIv: string;
   contentCiphertext: string;
 };
+type StoredWebMessage = PersistedWebMessage | EncryptedStoredWebMessage;
 
 export type PersistedHistoryTransfer = {
   scopeKey: string;
@@ -99,18 +100,13 @@ export type PersistedHistoryBlock = {
   payload: string;
 };
 
-type StoredHistoryBlock = Omit<PersistedHistoryBlock, "payload"> & {
+type EncryptedStoredHistoryBlock = Omit<PersistedHistoryBlock, "payload"> & {
   payloadIv: string;
   payloadCiphertext: string;
 };
+type StoredHistoryBlock = PersistedHistoryBlock | EncryptedStoredHistoryBlock;
 
 const HISTORY_KEY_NAME = "history-aes-gcm-v1";
-
-function base64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
 
 function fromBase64Url(value: string): Uint8Array {
   const encoded = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -125,48 +121,25 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 async function historyEncryptionKey(): Promise<CryptoKey> {
-  const generated = await crypto.subtle.generateKey(
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
   const database = await openRealtimeDatabase();
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(DEVICE_KEY_STORE, "readwrite");
+    const transaction = database.transaction(DEVICE_KEY_STORE, "readonly");
     const store = transaction.objectStore(DEVICE_KEY_STORE);
-    let key: CryptoKey = generated;
+    let key: CryptoKey | undefined;
     const request = store.get(HISTORY_KEY_NAME);
     request.onsuccess = () => {
       if (request.result) key = request.result as CryptoKey;
-      else store.add(generated, HISTORY_KEY_NAME);
     };
     transaction.oncomplete = () => {
       database.close();
-      resolve(key);
+      if (key) resolve(key);
+      else reject(new Error("No se encontró la clave para leer contenido histórico cifrado."));
     };
     transaction.onerror = () => {
       database.close();
-      reject(transaction.error ?? new Error("No se pudo proteger el historial local."));
+      reject(transaction.error ?? new Error("No se pudo leer la clave histórica."));
     };
   });
-}
-
-async function encryptHistoryContent(
-  key: CryptoKey,
-  aad: string,
-  value: string,
-): Promise<{ iv: string; ciphertext: string }> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: arrayBuffer(iv),
-      additionalData: arrayBuffer(new TextEncoder().encode(aad)),
-    },
-    key,
-    arrayBuffer(new TextEncoder().encode(value)),
-  );
-  return { iv: base64Url(iv), ciphertext: base64Url(new Uint8Array(ciphertext)) };
 }
 
 async function decryptHistoryContent(
@@ -397,18 +370,6 @@ export async function persistedConversations(scopeKey: string): Promise<Persiste
 export async function savePersistedMessage(
   message: PersistedWebMessage,
 ): Promise<"new" | "duplicate"> {
-  const key = await historyEncryptionKey();
-  const sealed = await encryptHistoryContent(
-    key,
-    `${message.scopeKey}\n${message.messageId}\n${message.operationId}`,
-    JSON.stringify({ text: message.text, encryptedPayload: message.encryptedPayload }),
-  );
-  const { text: _text, encryptedPayload: _payload, ...metadata } = message;
-  const stored: StoredWebMessage = {
-    ...metadata,
-    contentIv: sealed.iv,
-    contentCiphertext: sealed.ciphertext,
-  };
   const database = await openRealtimeDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(MESSAGE_STORE, "readwrite");
@@ -423,7 +384,7 @@ export async function savePersistedMessage(
         result = "duplicate";
         return;
       }
-      store.add(stored);
+      store.add(message);
     };
     transaction.oncomplete = () => {
       database.close();
@@ -440,67 +401,39 @@ export async function persistedMessages(
   scopeKey: string,
   conversationId?: string,
 ): Promise<PersistedWebMessage[]> {
-  const key = await historyEncryptionKey();
   const database = await openRealtimeDatabase();
-  const storedMessages = await new Promise<Array<StoredWebMessage | PersistedWebMessage>>((resolve, reject) => {
+  const storedMessages = await new Promise<StoredWebMessage[]>((resolve, reject) => {
     const transaction = database.transaction(MESSAGE_STORE, "readonly");
     const store = transaction.objectStore(MESSAGE_STORE);
     const request = conversationId
       ? store.index("conversation").getAll([scopeKey, conversationId])
       : store.index("conversation").getAll();
     request.onsuccess = () => {
-      resolve((request.result as Array<StoredWebMessage | PersistedWebMessage>)
+      resolve((request.result as StoredWebMessage[])
         .filter((message) => message.scopeKey === scopeKey));
     };
     request.onerror = () => reject(request.error ?? new Error("No se pudieron recuperar los mensajes."));
     transaction.oncomplete = () => database.close();
   });
-  const decrypted: PersistedWebMessage[] = [];
+  const messages: PersistedWebMessage[] = [];
   for (const stored of storedMessages) {
     if ("contentCiphertext" in stored) {
+      const key = await historyEncryptionKey();
       const content = JSON.parse(await decryptHistoryContent(
         key,
         `${stored.scopeKey}\n${stored.messageId}\n${stored.operationId}`,
         stored.contentIv,
         stored.contentCiphertext,
       )) as { text: string; encryptedPayload: string };
-      const { contentIv: _iv, contentCiphertext: _ciphertext, ...metadata } = stored;
-      decrypted.push({ ...metadata, ...content });
+      const { contentIv, contentCiphertext, ...metadata } = stored;
+      void contentIv;
+      void contentCiphertext;
+      messages.push({ ...metadata, ...content });
       continue;
     }
-
-    const sealed = await encryptHistoryContent(
-      key,
-      `${stored.scopeKey}\n${stored.messageId}\n${stored.operationId}`,
-      JSON.stringify({ text: stored.text, encryptedPayload: stored.encryptedPayload }),
-    );
-    const { text: _text, encryptedPayload: _payload, ...metadata } = stored;
-    const migrated: StoredWebMessage = {
-      ...metadata,
-      contentIv: sealed.iv,
-      contentCiphertext: sealed.ciphertext,
-    };
-    const writeDatabase = await openRealtimeDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = writeDatabase.transaction(MESSAGE_STORE, "readwrite");
-      const messageStore = transaction.objectStore(MESSAGE_STORE);
-      const currentRequest = messageStore.get([stored.scopeKey, stored.messageId]);
-      currentRequest.onsuccess = () => {
-        const current = currentRequest.result as StoredWebMessage | PersistedWebMessage | undefined;
-        if (current && !("contentCiphertext" in current)) messageStore.put(migrated);
-      };
-      transaction.oncomplete = () => {
-        writeDatabase.close();
-        resolve();
-      };
-      transaction.onerror = () => {
-        writeDatabase.close();
-        reject(transaction.error ?? new Error("No se pudo cifrar el historial Web existente."));
-      };
-    });
-    decrypted.push(stored);
+    messages.push(stored);
   }
-  return decrypted;
+  return messages;
 }
 
 export async function beginHistoryTransfer(transfer: PersistedHistoryTransfer): Promise<void> {
@@ -654,18 +587,6 @@ export async function activeHistoryTransfers(scopeKey: string): Promise<Persiste
 export async function persistHistoryBlock(
   block: PersistedHistoryBlock,
 ): Promise<"new" | "duplicate"> {
-  const key = await historyEncryptionKey();
-  const sealed = await encryptHistoryContent(
-    key,
-    `${block.scopeKey}\n${block.transferId}\n${block.blockIndex}`,
-    block.payload,
-  );
-  const { payload: _payload, ...metadata } = block;
-  const stored: StoredHistoryBlock = {
-    ...metadata,
-    payloadIv: sealed.iv,
-    payloadCiphertext: sealed.ciphertext,
-  };
   const database = await openRealtimeDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(HISTORY_BLOCK_STORE, "readwrite");
@@ -682,7 +603,7 @@ export async function persistHistoryBlock(
         result = "duplicate";
         return;
       }
-      store.add(stored);
+      store.add(block);
       result = "new";
     };
     transaction.oncomplete = () => {
@@ -705,7 +626,6 @@ export async function persistedHistoryBlocks(
   scopeKey: string,
   transferId: string,
 ): Promise<PersistedHistoryBlock[]> {
-  const key = await historyEncryptionKey();
   const database = await openRealtimeDatabase();
   const blocks = await new Promise<StoredHistoryBlock[]>((resolve, reject) => {
     const transaction = database.transaction(HISTORY_BLOCK_STORE, "readonly");
@@ -718,14 +638,21 @@ export async function persistedHistoryBlocks(
   });
   const result: PersistedHistoryBlock[] = [];
   for (const block of blocks) {
-    const payload = await decryptHistoryContent(
-      key,
-      `${block.scopeKey}\n${block.transferId}\n${block.blockIndex}`,
-      block.payloadIv,
-      block.payloadCiphertext,
-    );
-    const { payloadIv: _iv, payloadCiphertext: _ciphertext, ...metadata } = block;
-    result.push({ ...metadata, payload });
+    if ("payloadCiphertext" in block) {
+      const key = await historyEncryptionKey();
+      const payload = await decryptHistoryContent(
+        key,
+        `${block.scopeKey}\n${block.transferId}\n${block.blockIndex}`,
+        block.payloadIv,
+        block.payloadCiphertext,
+      );
+      const { payloadIv, payloadCiphertext, ...metadata } = block;
+      void payloadIv;
+      void payloadCiphertext;
+      result.push({ ...metadata, payload });
+    } else {
+      result.push(block);
+    }
   }
   return result;
 }
@@ -746,20 +673,6 @@ export async function finalizeHistoryTransfer(
     || new Set(stagedBlocks.map((block) => block.blockIndex)).size !== transfer.totalBlocks) {
     throw new Error("El snapshot no está completo para su finalización.");
   }
-  const key = await historyEncryptionKey();
-  const encryptedMessages = await Promise.all(messages.map(async (message) => {
-    const sealed = await encryptHistoryContent(
-      key,
-      `${message.scopeKey}\n${message.messageId}\n${message.operationId}`,
-      JSON.stringify({ text: message.text, encryptedPayload: message.encryptedPayload }),
-    );
-    const { text: _text, encryptedPayload: _payload, ...metadata } = message;
-    return {
-      ...metadata,
-      contentIv: sealed.iv,
-      contentCiphertext: sealed.ciphertext,
-    } satisfies StoredWebMessage;
-  }));
   const database = await openRealtimeDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(
@@ -793,7 +706,7 @@ export async function finalizeHistoryTransfer(
         conversations.forEach((conversation) => conversationStore.put(conversation));
         const messageStore = transaction.objectStore(MESSAGE_STORE);
         const addNextMessage = () => {
-          if (messageIndex >= encryptedMessages.length) {
+          if (messageIndex >= messages.length) {
             transferStore.put({ ...current, status: "COMPLETE" });
             const blockStore = transaction.objectStore(HISTORY_BLOCK_STORE);
             const blockRequest = blockStore.index("transfer").openCursor(
@@ -807,7 +720,7 @@ export async function finalizeHistoryTransfer(
             };
             return;
           }
-          const message = encryptedMessages[messageIndex++];
+          const message = messages[messageIndex++];
           const existing = messageStore.index("scopeOperation").get([
             message.scopeKey,
             message.operationId,

@@ -149,7 +149,7 @@ describe("WebRealtimeClient lifecycle", () => {
     );
   });
 
-  it("registra el dispositivo Web directamente por la ruta NGINX /bak", async () => {
+  it("registra el dispositivo Web por la ruta Next que reenvía la sesión autenticada", async () => {
     await seedDeviceKeyPair();
     stubDeviceCrypto();
     vi.mocked(fetch)
@@ -176,7 +176,7 @@ describe("WebRealtimeClient lifecycle", () => {
 
     expect(fetch).toHaveBeenNthCalledWith(
       1,
-      "/bak/api/identities/devices/web/register/request",
+      "/api/identities/web-device/register/request",
       expect.objectContaining({
         method: "POST",
         credentials: "same-origin",
@@ -184,7 +184,7 @@ describe("WebRealtimeClient lifecycle", () => {
     );
     expect(fetch).toHaveBeenNthCalledWith(
       2,
-      "/bak/api/identities/devices/web/register/confirm",
+      "/api/identities/web-device/register/confirm",
       expect.objectContaining({
         method: "POST",
         credentials: "same-origin",
@@ -205,6 +205,22 @@ describe("WebRealtimeClient lifecycle", () => {
 
     await expect(client.registerDevice()).rejects.toThrow(
       "Registro del dispositivo Web: el servidor devolvió una respuesta vacía (HTTP 500; Content-Type: application/json).",
+    );
+  });
+
+  it("explica que el registro requiere una sesión Web autorizada ante HTTP 403", async () => {
+    await seedDeviceKeyPair();
+    stubDeviceCrypto();
+    vi.mocked(fetch).mockResolvedValue(new Response(null, {
+      status: 403,
+      headers: { "Content-Type": "application/json" },
+    }));
+    const client = new WebRealtimeClient() as unknown as {
+      registerDevice: () => Promise<void>;
+    };
+
+    await expect(client.registerDevice()).rejects.toThrow(
+      "Registro Web rechazado (HTTP 403). La sesión debe ser de tipo WEB",
     );
   });
 

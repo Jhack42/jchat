@@ -172,7 +172,7 @@ describe("Web operation persistence", () => {
     expect(await persistedMessages("account-2:device-1")).toHaveLength(1);
   });
 
-  it("stages encrypted blocks and atomically publishes only a complete snapshot", async () => {
+  it("stages plaintext blocks and atomically publishes only a complete snapshot", async () => {
     const transfer = {
       scopeKey: "identity-web:device-web",
       transferId: "transfer-1",
@@ -192,6 +192,17 @@ describe("Web operation persistence", () => {
       blockHash: "b".repeat(64),
       payload: "first",
     })).resolves.toBe("new");
+    const blockDatabase = await openRealtimeDatabase();
+    const storedBlock = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const request = blockDatabase.transaction("history-transfer-blocks")
+        .objectStore("history-transfer-blocks")
+        .get([transfer.scopeKey, transfer.transferId, 0]);
+      request.onsuccess = () => resolve(request.result as Record<string, unknown>);
+      request.onerror = () => reject(request.error);
+    });
+    blockDatabase.close();
+    expect(storedBlock.payload).toBe("first");
+    expect(storedBlock.payloadCiphertext).toBeUndefined();
     await expect(persistedMessages(transfer.scopeKey)).resolves.toEqual([]);
     await expect(finalizeHistoryTransfer(transfer, [], [])).rejects.toThrow();
     await expect(historyTransfer(transfer.scopeKey, transfer.transferId))
@@ -271,11 +282,11 @@ describe("Web operation persistence", () => {
       .resolves.toEqual([]);
   });
 
-  it("stores message content as authenticated ciphertext in IndexedDB", async () => {
+  it("stores message content as plaintext in IndexedDB for the temporary unencrypted mode", async () => {
     const message = {
       scopeKey: "identity-web:device-web",
-      messageId: "encrypted-message",
-      operationId: "encrypted-operation",
+      messageId: "plaintext-message",
+      operationId: "plaintext-operation",
       conversationId: "direct:v1:conversation",
       senderIdentityId: "identity-peer",
       messageType: "TEXT" as const,
@@ -294,9 +305,9 @@ describe("Web operation persistence", () => {
       request.onerror = () => reject(request.error);
     });
     database.close();
-    expect(stored.text).toBeUndefined();
-    expect(stored.encryptedPayload).toBeUndefined();
-    expect(stored.contentCiphertext).toEqual(expect.any(String));
+    expect(stored.text).toBe("secreto");
+    expect(stored.encryptedPayload).toBe("c2VjcmV0");
+    expect(stored.contentCiphertext).toBeUndefined();
     await expect(persistedMessages(message.scopeKey)).resolves.toEqual([message]);
   });
 });

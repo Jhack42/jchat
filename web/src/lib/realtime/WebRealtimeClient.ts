@@ -60,6 +60,8 @@ type RealtimeToken = {
 const STORE_NAME = "device-keys";
 const KEY_NAME = "ed25519";
 const BACKEND_API_PREFIX = "/bak/api/identities";
+const WEB_DEVICE_REGISTER_REQUEST = "/api/identities/web-device/register/request";
+const WEB_DEVICE_REGISTER_CONFIRM = "/api/identities/web-device/register/confirm";
 
 function base64Url(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -377,7 +379,7 @@ export class WebRealtimeClient {
     const keyPair = await getEd25519KeyPair();
     const signingPublicKey = await publicKeyRaw(keyPair);
     const requestResponse = await fetch(
-      `${BACKEND_API_PREFIX}/devices/web/register/request`,
+      WEB_DEVICE_REGISTER_REQUEST,
       {
         method: "POST",
         credentials: "same-origin",
@@ -389,11 +391,28 @@ export class WebRealtimeClient {
         cache: "no-store",
       },
     );
-    const challenge = await readApiJson<WebDeviceChallenge & { message?: string }>(
-      requestResponse,
-      "Registro del dispositivo Web",
-    );
+    let challenge: WebDeviceChallenge & { message?: string };
+    try {
+      challenge = await readApiJson<WebDeviceChallenge & { message?: string }>(
+        requestResponse,
+        "Registro del dispositivo Web",
+      );
+    } catch (error) {
+      if (requestResponse.status === 403 && error instanceof Error) {
+        throw new Error(
+          "Registro Web rechazado (HTTP 403). La sesión debe ser de tipo WEB y no puede estar vinculada a otro dispositivo o a uno revocado. " +
+            error.message,
+        );
+      }
+      throw error;
+    }
     if (!requestResponse.ok) {
+      if (requestResponse.status === 403) {
+        throw new Error(
+          `Registro Web rechazado (HTTP 403): ${challenge.message ?? "el backend no autorizó esta sesión o dispositivo."} ` +
+            "La sesión debe ser de tipo WEB y pertenecer al dispositivo vinculado.",
+        );
+      }
       throw new Error(
         challenge.message ?? `No se pudo registrar el dispositivo Web (HTTP ${requestResponse.status}).`,
       );
@@ -428,7 +447,7 @@ export class WebRealtimeClient {
       `device_public_key=${signingPublicKey}`,
     ].join("\n");
     const confirmResponse = await fetch(
-      `${BACKEND_API_PREFIX}/devices/web/register/confirm`,
+      WEB_DEVICE_REGISTER_CONFIRM,
       {
         method: "POST",
         credentials: "same-origin",

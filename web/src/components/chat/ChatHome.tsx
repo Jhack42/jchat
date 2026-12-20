@@ -14,6 +14,7 @@ import { directConversationId } from "@/lib/conversation/ConversationIdentity";
 
 type IconName =
   | "archive"
+  | "info"
   | "lock"
   | "message"
   | "more"
@@ -29,6 +30,7 @@ function Icon({
 }: Readonly<{ name: IconName; className?: string }>) {
   const paths: Record<IconName, React.ReactNode> = {
     archive: <><rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11h16V8M8 12h8" /></>,
+    info: <><circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" /></>,
     lock: <><rect width="16" height="11" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
     message: <><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z" /></>,
     more: <><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>,
@@ -633,8 +635,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           </div>
 
           <div className="hidden items-center justify-center gap-2 border-t border-slate-200 px-3 py-3 text-[11px] text-slate-500 dark:border-[#26343b] dark:text-[#8696a0] lg:flex">
-            <Icon name="lock" className="size-3.5" />
-            Tus mensajes personales son privados
+            <Icon name="info" className="size-3.5 text-amber-600 dark:text-amber-400" />
+            Historial Web sin cifrado local (temporal)
           </div>
 
           <nav
@@ -718,7 +720,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   <p className="max-w-xs text-center text-sm text-slate-500 dark:text-[#8696a0]">
                     {androidDevices.length === 0
                       ? "No hay ningún dispositivo Android activo."
-                      : "Envía el primer mensaje a tu Android."}
+                      : "Todavía no hay mensajes. Escribe abajo para enviar el primero desde Web; lo recibirás en Android."}
                   </p>
                 </div>
               ) : (
