@@ -71,13 +71,20 @@ async function seedDeviceKeyPair() {
   });
 }
 
-function stubDeviceCrypto() {
+function stubDeviceCrypto(signedMessages?: string[]) {
   const subtle = {
     generateKey: webcrypto.subtle.generateKey.bind(webcrypto.subtle),
     encrypt: webcrypto.subtle.encrypt.bind(webcrypto.subtle),
     decrypt: webcrypto.subtle.decrypt.bind(webcrypto.subtle),
     exportKey: vi.fn(async () => new Uint8Array(32).buffer),
-    sign: vi.fn(async () => new Uint8Array(64).buffer),
+    sign: vi.fn(async (
+      _algorithm: AlgorithmIdentifier,
+      _key: CryptoKey,
+      data: BufferSource,
+    ) => {
+      signedMessages?.push(new TextDecoder().decode(data));
+      return new Uint8Array(64).buffer;
+    }),
   };
   vi.stubGlobal("crypto", {
     subtle,
@@ -169,7 +176,8 @@ describe("WebRealtimeClient lifecycle", () => {
 
   it("registra el dispositivo Web por la ruta Next que reenvía la sesión autenticada", async () => {
     await seedDeviceKeyPair();
-    stubDeviceCrypto();
+    const signedMessages: string[] = [];
+    stubDeviceCrypto(signedMessages);
     vi.mocked(fetch)
       .mockResolvedValueOnce(Response.json({
         registered: false,
@@ -192,6 +200,9 @@ describe("WebRealtimeClient lifecycle", () => {
 
     await client.registerDevice();
 
+    expect(signedMessages).toHaveLength(1);
+    expect(signedMessages[0]).toContain("session_id=session-1\n");
+    expect(signedMessages[0]).toMatch(/device_public_key=[A-Za-z0-9_-]+\n$/);
     expect(fetch).toHaveBeenNthCalledWith(
       1,
       "/api/identities/web-device/register/request",

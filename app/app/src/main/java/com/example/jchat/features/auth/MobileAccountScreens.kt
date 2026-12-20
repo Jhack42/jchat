@@ -483,27 +483,6 @@ fun LinkedDevicesScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            OutlinedButton(
-                onClick = {
-                    clipboardManager.setText(
-                        AnnotatedString(
-                            historyTransferDiagnostics.joinToString("\n")
-                                .ifBlank { "No hay eventos de transferencia de historial." }
-                        )
-                    )
-                    historyDiagnosticCopied = true
-                    feedback = "Proceso de transferencia copiado."
-                },
-                enabled = historyTransferDiagnostics.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                MaterialSymbol("content_copy", size = 18.sp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (historyDiagnosticCopied) "Proceso copiado"
-                    else "Copiar proceso de transferencia"
-                )
-            }
             if (loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
             } else if (devices.isEmpty()) {
@@ -550,6 +529,45 @@ fun LinkedDevicesScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                            }
+                            if (device.deviceType.equals("WEB", ignoreCase = true)) {
+                                Text(
+                                    historyTransferDiagnostics.lastOrNull()?.substringAfter(' ')
+                                        ?: "Esperando una solicitud de historial desde JChat Web. Aún no se han exportado ni enviado chats.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2
+                                )
+                                TextButton(
+                                    onClick = {
+                                        clipboardManager.setText(
+                                            AnnotatedString(
+                                                historyTransferDiagnostics.joinToString("\n")
+                                                    .ifBlank {
+                                                        """
+                                                        Estado: esperando solicitud de historial desde JChat Web.
+                                                        No se ha leído ni exportado el historial.
+                                                        No se han enviado bloques.
+                                                        Abre JChat Web, corrige el registro/conexión Realtime y vuelve a solicitar la importación.
+                                                        """.trimIndent()
+                                                    }
+                                            )
+                                        )
+                                        historyDiagnosticCopied = true
+                                        feedback = "Proceso de transferencia copiado."
+                                    },
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                        horizontal = 0.dp,
+                                        vertical = 0.dp
+                                    )
+                                ) {
+                                    MaterialSymbol("content_copy", size = 16.sp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (historyDiagnosticCopied) "Proceso copiado"
+                                        else "Copiar proceso de chats"
+                                    )
+                                }
                             }
                         }
                         if (!device.current) {

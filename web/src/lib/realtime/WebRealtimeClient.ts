@@ -487,7 +487,7 @@ export class WebRealtimeClient {
       `expires_at=${challenge.expiresAt}`,
       `nonce=${challenge.nonce}`,
       `device_public_key=${signingPublicKey}`,
-    ].join("\n");
+    ].join("\n") + "\n";
     const confirmResponse = await fetch(
       WEB_DEVICE_REGISTER_CONFIRM,
       {

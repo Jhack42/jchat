@@ -3394,6 +3394,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     ),
                     event.signature
                 )
+                recordHistoryTransferStatus(
+                    "Solicitud autenticada desde Web ${event.senderDeviceId}; preparando transferencia ${event.transferId}."
+                )
                 val existing = store.historyTransfer(event.transferId, accountId)
                 val transfer = if (existing != null) {
                     require(existing.serverOrigin == realtimeServerUrl?.trimEnd('/'))
@@ -3405,7 +3408,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     createHistoryTransfer(store, accountId, event, identityId, deviceId)
                 }
                 sendHistoryTransferOffer(transfer)
-                recordHistoryTransferStatus("Snapshot preparado; esperando confirmación Web.")
+                recordHistoryTransferStatus(
+                    "Inicio del snapshot ${transfer.snapshotId} enviado a Web ${transfer.recipientDeviceId}; esperando su confirmación para empezar los bloques."
+                )
                 ensureHistoryTransferRetryLoop()
             }
             is RealtimeInboundEvent.HistoryTransferResume -> {
@@ -3433,7 +3438,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     historyBlockAttempts.remove(key)
                 }
                 recordHistoryTransferStatus(
-                    "Web reanudó la transferencia con ${event.receivedBlocks.size}/${transfer.totalBlocks} bloques confirmados."
+                    "Web ${transfer.recipientDeviceId} reanudó ${event.transferId} con ${event.receivedBlocks.size}/${transfer.totalBlocks} bloques confirmados."
                 )
                 sendPendingHistoryTransferBlocks(store, transfer)
             }
@@ -3462,8 +3467,10 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     event.blockIndex,
                     event.blockHash
                 )) { "ACK recibido para un bloque desconocido." }
+                val acknowledgedBlocks = store.historyTransferBlocks(event.transferId)
+                    .count { it.acknowledged }
                 recordHistoryTransferStatus(
-                    "Web confirmó el bloque ${event.blockIndex + 1}/${transfer.totalBlocks}."
+                    "Web ${transfer.recipientDeviceId} confirmó el bloque ${event.blockIndex + 1}/${transfer.totalBlocks} de ${event.transferId}; confirmados $acknowledgedBlocks/${transfer.totalBlocks}."
                 )
                 val key = "${event.transferId}:${event.blockIndex}"
                 inFlightHistoryBlocks.remove(key)
@@ -3521,7 +3528,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 )
                 store.removeHistoryTransfer(event.transferId)
                 clearHistoryTransferRuntimeState(event.transferId)
-                recordHistoryTransferStatus("Web confirmó que el snapshot quedó persistido.")
+                recordHistoryTransferStatus(
+                    "Transferencia ${event.transferId} completada: Web ${transfer.recipientDeviceId} confirmó los ${transfer.totalBlocks} bloques y el snapshot ${transfer.snapshotId}."
+                )
                 startWebHistorySync(
                     accountId,
                     transfer.serverOrigin,
@@ -3540,10 +3549,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         deviceId: String
     ): LocalHistoryTransfer {
         val snapshotId = UUID.randomUUID().toString()
+        recordHistoryTransferStatus(
+            "Leyendo conversaciones y mensajes de SQLCipher para Web ${request.senderDeviceId}."
+        )
         val snapshot: HistorySnapshot = store.exportHistorySnapshot(
             accountId,
             identityId,
             snapshotId
+        )
+        recordHistoryTransferStatus(
+            "Historial detectado: ${snapshot.conversations.size} conversaciones y ${snapshot.messages.size} mensajes; cursor de corte ${snapshot.snapshotCutoffCursor}."
         )
         val bytes = snapshot.toTransferBytes()
         require(bytes.isNotEmpty() && bytes.size <= HistoryTransferProtocol.MAX_SNAPSHOT_BYTES) {
@@ -3554,6 +3569,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         require(chunkCount <= HistoryTransferProtocol.MAX_BLOCKS) {
             "El snapshot supera el máximo de bloques permitido."
         }
+        recordHistoryTransferStatus(
+            "Snapshot serializado: ${bytes.size} bytes en $chunkCount bloques; guardando para reintentos y reanudación."
+        )
         val blocks = (0 until chunkCount).map { index ->
             val start = index * HistoryTransferProtocol.MAX_BLOCK_BYTES
             val end = minOf(start + HistoryTransferProtocol.MAX_BLOCK_BYTES, bytes.size)
@@ -3579,6 +3597,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             expiresAt = System.currentTimeMillis() + HistoryTransferProtocol.TRANSFER_TTL_MILLIS
         )
         store.persistHistoryTransfer(transfer, blocks)
+        recordHistoryTransferStatus(
+            "Snapshot ${transfer.snapshotId} guardado localmente con ${blocks.size} bloques para Web ${transfer.recipientDeviceId}."
+        )
         bytes.fill(0)
         return transfer
     }
@@ -3660,9 +3681,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         if (sent) {
             val key = "${transfer.transferId}:${block.index}"
             inFlightHistoryBlocks[key] = System.currentTimeMillis()
-            historyBlockAttempts.merge(key, 1, Int::plus)
+            val attempt = historyBlockAttempts.merge(key, 1, Int::plus) ?: 1
             recordHistoryTransferStatus(
-                "Enviando snapshot: bloque ${block.index + 1}/${transfer.totalBlocks}."
+                "Bloque ${block.index + 1}/${transfer.totalBlocks} de ${transfer.transferId} enviado por Realtime a Web ${transfer.recipientDeviceId} (intento $attempt); esperando ACK firmado después de persistirlo."
             )
         }
     }
@@ -3848,8 +3869,12 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         _historyTransferStatus.value = message
         synchronized(historyTransferDiagnosticsLock) {
             val timestampedMessage = "${java.time.Instant.now()} $message"
-            _historyTransferDiagnostics.value =
-                (_historyTransferDiagnostics.value + timestampedMessage).takeLast(100)
+            val updated = _historyTransferDiagnostics.value + timestampedMessage
+            _historyTransferDiagnostics.value = if (updated.size <= 100) {
+                updated
+            } else {
+                updated.take(5) + updated.takeLast(95)
+            }
         }
     }
 
