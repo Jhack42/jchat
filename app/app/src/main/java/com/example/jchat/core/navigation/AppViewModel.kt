@@ -490,7 +490,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val conversations = visibleConversations(requireNotNull(chatStore), accountId)
+            val store = requireNotNull(chatStore)
+            purgeSelfConversations(store, accountId)
+            val conversations = visibleConversations(store, accountId)
             if (activeAccountId == accountId) _conversations.value = conversations
         }
     }
@@ -499,9 +501,20 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         store: SqlCipherChatStore,
         accountId: String
     ) = store.conversations(accountId).filterNot { conversation ->
-        conversation.title == SELF_DEVICE_CONVERSATION_TITLE ||
-            (!localIdentityId.isNullOrBlank() &&
-                conversation.peerIdentityId == localIdentityId)
+        !localIdentityId.isNullOrBlank() && conversation.peerIdentityId == localIdentityId
+    }
+
+    private fun purgeSelfConversations(store: SqlCipherChatStore, accountId: String) {
+        val identityId = localIdentityId?.takeIf(String::isNotBlank) ?: return
+        val deletedConversationIds = store.deleteSelfConversations(accountId, identityId)
+        if (deletedConversationIds.isEmpty() || activeAccountId != accountId) return
+        if (activeConversationId?.let(deletedConversationIds::contains) == true) {
+            messagesRevision += 1
+            messagesJob?.cancel()
+            activeConversationId = null
+            _messages.value = emptyList()
+        }
+        _conversations.value = visibleConversations(store, accountId)
     }
 
     suspend fun startDirectConversation(
@@ -3217,6 +3230,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureLocalRealtimeIdentity()
+                activeAccountId?.let { accountId ->
+                    purgeSelfConversations(requireNotNull(chatStore), accountId)
+                }
                 synchronizeRealtimeRoutes()
                 refreshRealtimeMessagePolicy()
             } catch (cancelled: CancellationException) {
@@ -3237,6 +3253,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 ensureLocalRealtimeIdentity()
+                activeAccountId?.let { accountId ->
+                    purgeSelfConversations(requireNotNull(chatStore), accountId)
+                }
                 publishCurrentProfileMetadata()
                 requestKnownContactProfileMetadata()
                 resumeLocalHistoryTransfers()
@@ -5322,7 +5341,6 @@ class AppViewModel : ViewModel(), CallSignalingClient {
 
     private companion object {
         const val TAG = "JChatMessaging"
-        const val SELF_DEVICE_CONVERSATION_TITLE = "Mis dispositivos"
         const val MAX_MESSAGE_DELETION_DIAGNOSTICS = 20
         const val MAX_MESSAGE_DELETION_DIAGNOSTIC_LENGTH = 180
         const val MAX_FILE_TRANSFER_DIAGNOSTICS = 10

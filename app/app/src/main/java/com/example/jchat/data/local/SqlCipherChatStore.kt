@@ -2529,6 +2529,63 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         it.peerIdentityId == peerIdentityId
     }
 
+    fun deleteSelfConversations(localAccountId: String, localIdentityId: String): List<String> {
+        require(localAccountId.isNotBlank()) { "La cuenta local es obligatoria." }
+        require(localIdentityId.isNotBlank()) { "La identidad local es obligatoria." }
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val conversationIds = database.rawQuery(
+                """
+                SELECT conversation_id
+                FROM conversations
+                WHERE local_account_id = ? AND kind = 'DIRECT' AND peer_identity_id = ?
+                """.trimIndent(),
+                arrayOf(localAccountId, localIdentityId)
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(cursor.getString(0))
+                }
+            }
+            conversationIds.forEach { conversationId ->
+                val messageIds = database.rawQuery(
+                    "SELECT message_id FROM messages WHERE conversation_id = ?",
+                    arrayOf(conversationId)
+                ).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) add(cursor.getString(0))
+                    }
+                }
+                database.delete(
+                    "conversations",
+                    "conversation_id = ? AND local_account_id = ?",
+                    arrayOf(conversationId, localAccountId)
+                )
+                messageIds.forEach { messageId ->
+                    database.delete(
+                        "remote_message_deletions",
+                        "message_id = ?",
+                        arrayOf(messageId)
+                    )
+                }
+                database.delete(
+                    "history_message_changes",
+                    "conversation_id = ? AND local_account_id = ?",
+                    arrayOf(conversationId, localAccountId)
+                )
+                database.delete(
+                    "file_transfers",
+                    "conversation_id = ? AND local_account_id = ?",
+                    arrayOf(conversationId, localAccountId)
+                )
+            }
+            database.setTransactionSuccessful()
+            return conversationIds
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun senderDisplayName(conversationId: String, identityRef: String): String? =
         requireDatabase().rawQuery(
             """

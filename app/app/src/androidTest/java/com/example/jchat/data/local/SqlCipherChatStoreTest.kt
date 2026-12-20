@@ -114,6 +114,55 @@ class SqlCipherChatStoreTest {
     }
 
     @Test
+    fun deleteSelfConversationsRemovesTheirMessagesWithoutTouchingContactChats() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        val accountId = UUID.randomUUID().toString()
+        val identityId = UUID.randomUUID().toString()
+        store.open()
+        try {
+            val selfConversationId = store.startDirectConversation(
+                serverOrigin = serverOrigin,
+                remoteUserId = "self-user",
+                title = "Mis dispositivos",
+                localAccountId = accountId,
+                peerIdentityId = identityId
+            )
+            val contactConversationId = store.startDirectConversation(
+                serverOrigin = serverOrigin,
+                remoteUserId = "contact-user",
+                title = "Contacto",
+                localAccountId = accountId,
+                peerIdentityId = UUID.randomUUID().toString()
+            )
+            val selfMessageId = UUID.randomUUID().toString()
+            assertTrue(
+                store.saveMessage(
+                    messageId = selfMessageId,
+                    conversationId = selfConversationId,
+                    senderIdentityRef = "local",
+                    createdAt = 1234L,
+                    plaintext = "mensaje propio",
+                    encryptedEnvelope = byteArrayOf(1),
+                    deliveryState = "DELIVERED",
+                    isMine = true
+                )
+            )
+
+            assertEquals(
+                listOf(selfConversationId),
+                store.deleteSelfConversations(accountId, identityId)
+            )
+            assertTrue(store.conversations(accountId).none { it.id == selfConversationId })
+            assertTrue(store.conversations(accountId).any { it.id == contactConversationId })
+            assertTrue(store.messages(selfConversationId, accountId).isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun historySnapshotCapturesAccountScopedRowsAndPostCutoffChanges() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = SqlCipherChatStore(context)
