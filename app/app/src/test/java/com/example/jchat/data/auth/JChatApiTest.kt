@@ -34,6 +34,46 @@ class JChatApiTest {
     }
 
     @Test
+    fun registrationUsesTheWebRegistrationEndpointAndPayload() = runBlocking {
+        val requestPath = AtomicReference<String>()
+        val requestBody = AtomicReference<String>()
+        val server = testServer(
+            "/api/mobile/auth/register",
+            201,
+            JSONObject()
+                .put("success", true)
+                .put("message", "Registro exitoso")
+                .put("accountStatus", "verification_pending")
+                .put("notificationTitle", "Correo de verificación enviado")
+        ) {
+            requestPath.set(it.requestURI.path)
+            requestBody.set(it.requestBody.bufferedReader(Charsets.UTF_8).use { body -> body.readText() })
+        }
+
+        try {
+            val result = JChatApi.register(
+                serverUrl = serverOrigin(server),
+                username = "jchat_user",
+                email = "user@example.com",
+                password = "password123",
+                terms = true
+            )
+
+            val body = JSONObject(requestBody.get())
+            assertEquals("/bak/api/mobile/auth/register", requestPath.get())
+            assertEquals("jchat_user", body.getString("username"))
+            assertEquals("user@example.com", body.getString("email"))
+            assertEquals("password123", body.getString("password"))
+            assertTrue(body.getBoolean("terms"))
+            assertEquals("verification_pending", result.accountStatus)
+            assertEquals("Correo de verificación enviado", result.notificationTitle)
+            assertEquals("Registro exitoso", result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun recoveryRegistrationUsesTheExpectedEndpointAndOnlyPublicKeyMaterial() = runBlocking {
         val requestPath = AtomicReference<String>()
         val requestBody = AtomicReference<String>()

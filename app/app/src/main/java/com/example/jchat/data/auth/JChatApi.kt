@@ -30,6 +30,12 @@ data class AccountProfile(
 
 data class MobileAccountSession(val profile: AccountProfile, val token: String)
 
+data class MobileRegistrationResult(
+    val message: String,
+    val accountStatus: String?,
+    val notificationTitle: String?
+)
+
 data class SavedAccount(
     val id: String,
     val serverUrl: String,
@@ -225,6 +231,33 @@ object JChatApi {
                 body = JSONObject().put("email", email).put("password", password)
             )
         )
+
+    suspend fun register(
+        serverUrl: String,
+        username: String,
+        email: String,
+        password: String,
+        terms: Boolean
+    ): MobileRegistrationResult {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/register",
+            method = "POST",
+            body = JSONObject()
+                .put("username", username)
+                .put("email", email)
+                .put("password", password)
+                .put("terms", terms),
+            timeoutMillis = 130_000
+        )
+        return MobileRegistrationResult(
+            message = response.optString("message").ifBlank {
+                "Registro procesado. Revisa el estado del correo de verificación."
+            },
+            accountStatus = response.optString("accountStatus").takeIf(String::isNotBlank),
+            notificationTitle = response.optString("notificationTitle").takeIf(String::isNotBlank)
+        )
+    }
 
     suspend fun currentAccount(serverUrl: String, token: String): AccountProfile? {
         val response = request(serverUrl, "/api/mobile/auth/check", "GET", token = token)

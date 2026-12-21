@@ -23,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -75,9 +76,14 @@ fun MobileAccountScreen(
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var email by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var termsAccepted by remember { mutableStateOf(false) }
+    var isRegistering by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
     var diagnosticCopied by remember(loginDiagnostic) { mutableStateOf(false) }
+    var accountNotice by remember(loginNotice) { mutableStateOf(loginNotice) }
     var googleEnabled by remember(serverUrl) { mutableStateOf(false) }
     var googleConfigMessage by remember(serverUrl) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -149,8 +155,12 @@ fun MobileAccountScreen(
                         )
                     }
                 }
-                Text("Inicia sesión para continuar", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                loginNotice?.let {
+                Text(
+                    if (isRegistering) "Crea tu cuenta" else "Inicia sesión para continuar",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                accountNotice?.let {
                     Text(
                         it,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -198,6 +208,16 @@ fun MobileAccountScreen(
                         }
                     }
                 }
+                if (isRegistering) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Nombre de usuario") },
+                        leadingIcon = { MaterialSymbol("person") },
+                        singleLine = true
+                    )
+                }
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it },
@@ -215,6 +235,39 @@ fun MobileAccountScreen(
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
+                if (isRegistering) {
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Confirmar contraseña") },
+                        leadingIcon = { MaterialSymbol("lock") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = termsAccepted,
+                            onCheckedChange = { termsAccepted = it },
+                            enabled = !submitting
+                        )
+                        Text(
+                            "Acepto los términos de servicio y la política de privacidad.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.clickable(enabled = !submitting) {
+                                termsAccepted = !termsAccepted
+                            }
+                        )
+                    }
+                    Text(
+                        "Si esta es la primera cuenta de la instancia, recibirá el rol de administrador.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 error?.let {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         MaterialSymbol("error", color = MaterialTheme.colorScheme.error)
@@ -229,6 +282,57 @@ fun MobileAccountScreen(
                 Button(
                     onClick = {
                         if (submitting) return@Button
+                        if (isRegistering) {
+                            val cleanUsername = username.trim()
+                            val cleanEmail = email.trim()
+                            val validationError = when {
+                                !Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$").matches(cleanEmail) ->
+                                    "Escribe un correo electrónico válido."
+                                password.length !in 6..100 ->
+                                    "La contraseña debe tener entre 6 y 100 caracteres."
+                                password != confirmPassword ->
+                                    "Las contraseñas no coinciden."
+                                !termsAccepted ->
+                                    "Acepta los términos para poder crear tu cuenta."
+                                else -> null
+                            }
+                            if (validationError != null) {
+                                error = validationError
+                                return@Button
+                            }
+                            submitting = true
+                            error = null
+                            scope.launch {
+                                try {
+                                    val result = JChatApi.register(
+                                        serverUrl,
+                                        cleanUsername,
+                                        cleanEmail,
+                                        password,
+                                        termsAccepted
+                                    )
+                                    email = cleanEmail
+                                    password = ""
+                                    confirmPassword = ""
+                                    isRegistering = false
+                                    error = null
+                                    val registrationMessage = when (result.accountStatus) {
+                                        "created" -> "Cuenta creada. Ya puedes iniciar sesión. ${result.message}"
+                                        "verification_pending" ->
+                                            "Cuenta creada. Revisa tu correo para verificarla. ${result.message}"
+                                        else -> result.message
+                                    }
+                                    accountNotice = result.notificationTitle?.let { title ->
+                                        "$title. ${result.message}"
+                                    } ?: registrationMessage
+                                } catch (registrationError: Exception) {
+                                    error = registrationError.message ?: "No se pudo crear la cuenta."
+                                } finally {
+                                    submitting = false
+                                }
+                            }
+                            return@Button
+                        }
                         submitting = true
                         error = null
                         scope.launch {
@@ -250,12 +354,12 @@ fun MobileAccountScreen(
                             color = MaterialTheme.colorScheme.onPrimary,
                             strokeWidth = 2.dp
                         )
-                        Text("  Iniciando sesión…")
+                        Text(if (isRegistering) "  Creando cuenta…" else "  Iniciando sesión…")
                     } else {
-                        Text("Iniciar sesión")
+                        Text(if (isRegistering) "Crear cuenta" else "Iniciar sesión")
                     }
                 }
-                OutlinedButton(
+                if (!isRegistering) OutlinedButton(
                     onClick = {
                         if (submitting) return@OutlinedButton
                         submitting = true
@@ -289,21 +393,36 @@ fun MobileAccountScreen(
                         Text("Continuar con Google")
                     }
                 }
-                googleConfigMessage?.let {
+                if (!isRegistering) googleConfigMessage?.let {
                     Text(
                         it,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                TextButton(
+                    onClick = {
+                        isRegistering = !isRegistering
+                        error = null
+                        accountNotice = null
+                    },
+                    enabled = !submitting
+                ) {
+                    Text(
+                        if (isRegistering) "¿Ya tienes cuenta? Inicia sesión"
+                        else "¿No tienes cuenta? Regístrate"
+                    )
+                }
             }
         }
         Spacer(Modifier.height(14.dp))
-        Text(
-            "Tu cuenta debe tener el correo verificado. La sesión se guarda cifrada en este dispositivo.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        if (!isRegistering) {
+            Text(
+                "Tu cuenta debe tener el correo verificado. La sesión se guarda cifrada en este dispositivo.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         TextButton(onClick = onConfigureServer) {
             MaterialSymbol("dns", size = 18.sp, color = MaterialTheme.colorScheme.primary)
             Text("  Cambiar servidor")
