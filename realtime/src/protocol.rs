@@ -272,6 +272,10 @@ pub enum ClientEvent {
         #[serde(default)]
         payload: Option<serde_json::Value>,
     },
+    CallTerminationAck {
+        #[serde(flatten)]
+        envelope: CallClientEnvelope,
+    },
     CallTimeout {
         #[serde(flatten)]
         envelope: CallClientEnvelope,
@@ -599,6 +603,10 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         payload: Option<serde_json::Value>,
     },
+    CallTerminationAck {
+        #[serde(flatten)]
+        envelope: CallServerEnvelope,
+    },
     CallTimeout {
         #[serde(flatten)]
         envelope: CallServerEnvelope,
@@ -625,7 +633,7 @@ impl ServerEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{CALL_PROTOCOL_VERSION, CallKind, CallServerEnvelope, ClientEvent, ServerEvent};
+    use super::{CallKind, CallServerEnvelope, ClientEvent, ServerEvent, CALL_PROTOCOL_VERSION};
     use crate::profile::ProfileAvatarManifest;
     use serde_json::Value;
     use uuid::Uuid;
@@ -964,6 +972,22 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(connected, ClientEvent::CallConnected { .. }));
+        let termination_ack: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "call_termination_ack",
+            "protocol_version": CALL_PROTOCOL_VERSION,
+            "call_id": Uuid::from_u128(1),
+            "event_id": Uuid::from_u128(10),
+            "recipient_identity_id": Uuid::from_u128(3),
+            "recipient_device_id": Uuid::from_u128(4),
+            "kind": "VOICE",
+            "created_at": 1_700_000_000_000_u64,
+            "expires_at": 1_700_000_030_000_u64
+        }))
+        .unwrap();
+        assert!(matches!(
+            termination_ack,
+            ClientEvent::CallTerminationAck { .. }
+        ));
 
         let event = ServerEvent::CallOffer {
             envelope: CallServerEnvelope {
@@ -989,6 +1013,28 @@ mod tests {
         assert_eq!(
             decoded["recipient_device_id"],
             Uuid::from_u128(4).to_string()
+        );
+
+        let termination_ack = ServerEvent::CallTerminationAck {
+            envelope: CallServerEnvelope {
+                protocol_version: CALL_PROTOCOL_VERSION,
+                call_id: Uuid::from_u128(1),
+                event_id: Uuid::from_u128(11),
+                sender_identity_id: Uuid::from_u128(6),
+                sender_device_id: Uuid::from_u128(7),
+                recipient_identity_id: Uuid::from_u128(3),
+                recipient_device_id: Some(Uuid::from_u128(4)),
+                kind: CallKind::Voice,
+                created_at: 1_700_000_000_000,
+                expires_at: 1_700_000_030_000,
+            },
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&termination_ack).unwrap();
+        assert_eq!(decoded["type"], "call_termination_ack");
+        assert_eq!(
+            decoded["recipient_identity_id"],
+            Uuid::from_u128(3).to_string()
         );
     }
 }

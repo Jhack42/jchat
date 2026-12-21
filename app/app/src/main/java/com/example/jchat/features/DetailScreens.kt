@@ -1143,7 +1143,23 @@ internal fun CallScreen(
     val conversationId = route.substringAfter(':').takeUnless { it.startsWith("incoming-") }.orEmpty()
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    var closeWhenTerminationCompletes by remember { mutableStateOf(false) }
+    val copyCallDiagnostic = {
+        clipboardManager.setText(
+            AnnotatedString(callManager.diagnosticReport())
+        )
+        Toast.makeText(
+            context,
+            "Diagnóstico de llamada copiado",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
     val callState by callManager.state.collectAsState()
+    LaunchedEffect(callState?.callId, callState?.status) {
+        if (closeWhenTerminationCompletes && callState?.status == CallUiStatus.ENDED) {
+            onBack()
+        }
+    }
     var microphonePermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(
@@ -1210,8 +1226,20 @@ internal fun CallScreen(
         MaterialSymbol(
             "arrow_back",
             Modifier.align(Alignment.Start).clickable {
-                if (!videoCall) callManager.endCall()
-                onBack()
+                if (
+                    videoCall ||
+                    callState == null ||
+                    callState?.status in setOf(
+                        CallUiStatus.ENDED,
+                        CallUiStatus.END_CONFIRMATION_FAILED,
+                        CallUiStatus.FAILED
+                    )
+                ) {
+                    onBack()
+                } else {
+                    closeWhenTerminationCompletes = true
+                    callManager.endCall()
+                }
             }.padding(12.dp),
             color = MaterialTheme.colorScheme.primary
         )
@@ -1238,22 +1266,6 @@ internal fun CallScreen(
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium
             )
-        }
-        if (callState != null) {
-            TextButton(
-                onClick = {
-                    clipboardManager.setText(
-                        AnnotatedString(callManager.diagnosticReport())
-                    )
-                    Toast.makeText(
-                        context,
-                        "Diagnóstico de llamada copiado",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            ) {
-                Text("Copiar diagnóstico de la llamada")
-            }
         }
         when {
             videoCall -> Unit
@@ -1286,8 +1298,37 @@ internal fun CallScreen(
                     }
                 }
             }
+            callState?.status == CallUiStatus.ENDING -> {
+                CircularProgressIndicator(
+                    modifier = Modifier.padding(top = 24.dp),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "Esperando confirmación del otro dispositivo…",
+                    modifier = Modifier.padding(top = 12.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            callState?.status == CallUiStatus.END_CONFIRMATION_FAILED -> {
+                Text(
+                    "No se confirmó que el otro dispositivo dejó de sonar.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TextButton(onClick = copyCallDiagnostic) {
+                        Text("Copiar diagnóstico detallado")
+                    }
+                    TextButton(onClick = onBack) { Text("Cerrar") }
+                }
+            }
             callState?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED) -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (callState?.status == CallUiStatus.FAILED) {
+                        TextButton(onClick = copyCallDiagnostic) {
+                            Text("Copiar diagnóstico")
+                        }
+                    }
                     TextButton(onClick = onBack) { Text("Cerrar") }
                     if (!incoming) {
                         Button(onClick = {
@@ -1324,8 +1365,8 @@ internal fun CallScreen(
                 }
                 Button(
                     onClick = {
+                        closeWhenTerminationCompletes = true
                         callManager.endCall()
-                        onBack()
                     },
                     modifier = Modifier.padding(top = 20.dp).height(56.dp).widthIn(min = 180.dp),
                     colors = ButtonDefaults.buttonColors(

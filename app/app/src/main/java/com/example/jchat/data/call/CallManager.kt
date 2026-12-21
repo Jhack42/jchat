@@ -43,7 +43,9 @@ internal enum class CallUiStatus {
     CONNECTING,
     CONNECTED,
     RECONNECTING,
+    ENDING,
     ENDED,
+    END_CONFIRMATION_FAILED,
     FAILED
 }
 
@@ -65,6 +67,7 @@ internal class CallManager(
     companion object {
         private const val HEARTBEAT_INTERVAL_MILLIS = 25_000L
         private const val RECOVERY_TIMEOUT_MILLIS = 30_000L
+        private const val TERMINATION_ACK_TIMEOUT_MILLIS = 12_000L
         private const val TAG = "JChatCallManager"
     }
 
@@ -93,6 +96,7 @@ internal class CallManager(
     private var ringtone: Ringtone? = null
     private var heartbeatJob: Job? = null
     private var recoveryJob: Job? = null
+    private var terminationAcknowledgementJob: Job? = null
     private var offlineRetryJob: Job? = null
     private var offlineRetryCount = 0
     private var restartingIce = false
@@ -136,6 +140,10 @@ internal class CallManager(
             appendLine("speakerEnabled=$speakerEnabled")
             appendLine("offlineRetryCount=$offlineRetryCount")
             appendLine("offlineRetryActive=${offlineRetryJob?.isActive == true}")
+            appendLine(
+                "terminationAcknowledgementPending=" +
+                    "${terminationAcknowledgementJob?.isActive == true}"
+            )
             appendLine("audioPermission=${if (microphonePermission) "GRANTED" else "DENIED"}")
             appendLine("webrtcClient=${if (webRtcClient != null) "ACTIVE" else "NONE"}")
             appendLine("stun=stun.l.google.com:19302")
@@ -160,6 +168,7 @@ internal class CallManager(
         if (_state.value?.status !in setOf(
                 null,
                 CallUiStatus.ENDED,
+                CallUiStatus.END_CONFIRMATION_FAILED,
                 CallUiStatus.FAILED
             )
         ) return
@@ -273,21 +282,63 @@ internal class CallManager(
     }
 
     fun endCall() {
+        if (_state.value?.status == CallUiStatus.ENDING) return
         val context = remoteSignal ?: outgoingSignal ?: return
         val event = when {
             accepted -> CallEventType.END
             incoming -> CallEventType.REJECT
             else -> CallEventType.CANCEL
         }
-        val sent = signaling.sendCallEvent(event, context)
+        val reason = if (event == CallEventType.REJECT) "call_session_ended" else null
+        val payload = reason?.let { JSONObject().put("reason", it) }
+
+        if (event == CallEventType.REJECT) {
+            val sent = signaling.sendCallEvent(event, context, payload)
+            recordDiagnostic(
+                "call_end_requested",
+                "event=${event.wireValue}; reason=${reason ?: "(none)"}; sendAccepted=$sent"
+            )
+            finish(
+                if (sent) CallUiStatus.ENDED else CallUiStatus.FAILED,
+                if (sent) "Llamada finalizada." else "Se perdió la conexión de señalización."
+            )
+            return
+        }
+
+        stopRingtone()
+        cleanupMedia()
+        setStatus(CallUiStatus.ENDING, "Esperando confirmación del otro dispositivo…")
+        terminationAcknowledgementJob = scope.launch {
+            delay(TERMINATION_ACK_TIMEOUT_MILLIS)
+            if (
+                _state.value?.callId == context.callId &&
+                _state.value?.status == CallUiStatus.ENDING
+            ) {
+                recordDiagnostic(
+                    "termination_ack_timeout",
+                    "event=${event.wireValue}; callId=${context.callId}"
+                )
+                finish(
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    "No llegó confirmación: el otro dispositivo podría seguir sonando."
+                )
+            }
+        }
+        val sent = signaling.sendCallEvent(event, context, payload)
         recordDiagnostic(
             "call_end_requested",
-            "event=${event.wireValue}; sendAccepted=$sent"
+            "event=${event.wireValue}; reason=${reason ?: "(none)"}; sendAccepted=$sent"
         )
-        finish(
-            if (sent) CallUiStatus.ENDED else CallUiStatus.FAILED,
-            if (sent) "Llamada finalizada." else "Se perdió la conexión de señalización."
-        )
+        if (!sent) {
+            recordDiagnostic(
+                "termination_ack_unavailable",
+                "reason=termination_event_not_accepted; event=${event.wireValue}"
+            )
+            finish(
+                CallUiStatus.END_CONFIRMATION_FAILED,
+                "No se pudo enviar la solicitud de cierre al otro dispositivo."
+            )
+        }
     }
 
     fun toggleMicrophone() {
@@ -333,6 +384,7 @@ internal class CallManager(
 
     override fun onConnectionStateChanged(state: MediaConnectionState) {
         recordDiagnostic("webrtc_connection_state", state.name)
+        if (_state.value?.status == CallUiStatus.ENDING) return
         when (state) {
             MediaConnectionState.CONNECTED -> {
                 restartingIce = false
@@ -366,7 +418,9 @@ internal class CallManager(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         if (_state.value != null && _state.value?.status !in setOf(
+                CallUiStatus.ENDING,
                 CallUiStatus.ENDED,
+                CallUiStatus.END_CONFIRMATION_FAILED,
                 CallUiStatus.FAILED
             )
         ) {
@@ -379,15 +433,19 @@ internal class CallManager(
     private fun handleSignal(signal: CallSignal) {
         if (closed.get()) return
         val current = _state.value
-        recordDiagnostic(
-            "signal_received",
+        val signalDetail =
             "type=${signal.type.wireValue}; callId=${signal.callId}; " +
                 "senderIdentity=${signal.senderIdentityId}; " +
                 "recipientIdentity=${signal.recipientIdentityId}; " +
                 "recipientDevice=${signal.recipientDeviceId ?: "(null)"}"
-        )
+        recordDiagnostic("signal_received", signalDetail)
         if (signal.type == CallEventType.INVITE && current?.status in
-            setOf(null, CallUiStatus.ENDED, CallUiStatus.FAILED)
+            setOf(
+                null,
+                CallUiStatus.ENDED,
+                CallUiStatus.END_CONFIRMATION_FAILED,
+                CallUiStatus.FAILED
+            )
         ) {
             if (!signaling.isIncomingCall(signal)) {
                 outgoingSignal = signal
@@ -405,6 +463,8 @@ internal class CallManager(
                 )
                 return
             }
+            synchronized(diagnosticEvents) { diagnosticEvents.clear() }
+            recordDiagnostic("signal_received", signalDetail)
             remoteSignal = signal
             incoming = true
             accepted = false
@@ -415,10 +475,28 @@ internal class CallManager(
                 isIncoming = true,
                 message = "Llamada entrante"
             )
+            recordDiagnostic("incoming_session_retained", "callId=${signal.callId}")
+            onCallSessionStarting(this)
             startRingtone()
             return
         }
         if (current?.callId != signal.callId) return
+        if (
+            current.status == CallUiStatus.ENDING &&
+            signal.type !in setOf(
+                CallEventType.REJECT,
+                CallEventType.BUSY,
+                CallEventType.END,
+                CallEventType.CANCEL,
+                CallEventType.TERMINATION_ACK
+            )
+        ) {
+            recordDiagnostic(
+                "signal_ignored_while_ending",
+                "type=${signal.type.wireValue}"
+            )
+            return
+        }
         remoteSignal = signal
         when (signal.type) {
             CallEventType.RINGING -> {
@@ -458,6 +536,8 @@ internal class CallManager(
                         "La llamada fue rechazada: el servidor Realtime no está disponible."
                     "call_permission_check_failed" ->
                         "La llamada fue rechazada: no se pudo verificar el permiso local."
+                    "call_session_ended" ->
+                        "La llamada se cerró en el dispositivo receptor antes de responder."
                     "declined" -> "La llamada fue rechazada."
                     "unavailable" -> "La llamada fue rechazada porque el destinatario no está disponible."
                     else -> "La llamada fue rechazada ($reason)."
@@ -469,12 +549,28 @@ internal class CallManager(
                 finish(CallUiStatus.ENDED, "La otra persona está ocupada.")
             }
             CallEventType.END -> {
-                recordDiagnostic("call_ended", "remoteEnd=true")
-                finish(CallUiStatus.ENDED, "La llamada finalizó.")
+                acknowledgeRemoteTermination(signal, "La llamada finalizó.")
             }
             CallEventType.CANCEL -> {
-                recordDiagnostic("call_cancelled", "remoteCancel=true")
-                finish(CallUiStatus.ENDED, "La llamada fue cancelada.")
+                acknowledgeRemoteTermination(signal, "La llamada fue cancelada.")
+            }
+            CallEventType.TERMINATION_ACK -> {
+                if (current.status !in setOf(
+                        CallUiStatus.ENDING,
+                        CallUiStatus.END_CONFIRMATION_FAILED
+                    )
+                ) {
+                    recordDiagnostic(
+                        "termination_ack_ignored",
+                        "reason=not_waiting; status=${current.status.name}"
+                    )
+                    return
+                }
+                recordDiagnostic(
+                    "termination_ack_received",
+                    "callId=${signal.callId}; sender=${signal.senderIdentityId}"
+                )
+                finish(CallUiStatus.ENDED, "El otro dispositivo confirmó el cierre.")
             }
             CallEventType.TIMEOUT -> {
                 recordDiagnostic("call_timeout", "invitationExpired=true")
@@ -488,11 +584,29 @@ internal class CallManager(
         }
     }
 
+    private fun acknowledgeRemoteTermination(signal: CallSignal, message: String) {
+        recordDiagnostic(
+            "remote_termination_received",
+            "type=${signal.type.wireValue}; callId=${signal.callId}"
+        )
+        finish(CallUiStatus.ENDED, message)
+        val sent = signaling.sendCallEvent(CallEventType.TERMINATION_ACK, signal)
+        recordDiagnostic(
+            "termination_ack_sent",
+            "callId=${signal.callId}; sendAccepted=$sent"
+        )
+    }
+
     private fun handleError(error: RealtimeInboundEvent.Error) {
         recordDiagnostic("realtime_error", "code=${error.code}; message=${error.message}")
         if (error.code == "call_not_found") {
             val active = _state.value
-            if (active?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+            if (active?.status in setOf(
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
+            ) {
                 return
             }
         }
@@ -502,8 +616,12 @@ internal class CallManager(
         }
         if (error.code == "call_recipient_offline") {
             val context = outgoingSignal
-            if (context != null && _state.value?.status != CallUiStatus.ENDED &&
-                _state.value?.status != CallUiStatus.FAILED
+            if (context != null && _state.value?.status !in setOf(
+                    CallUiStatus.ENDING,
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
             ) {
                 setStatus(
                     CallUiStatus.RINGING,
@@ -518,7 +636,23 @@ internal class CallManager(
             }
         }
         val active = _state.value ?: return
-        if (active.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) return
+        if (active.status == CallUiStatus.ENDING) {
+            recordDiagnostic(
+                "termination_confirmation_error",
+                "code=${error.code}; message=${error.message}"
+            )
+            finish(
+                CallUiStatus.END_CONFIRMATION_FAILED,
+                "Falló la confirmación de cierre: ${error.message}"
+            )
+            return
+        }
+        if (active.status in setOf(
+                CallUiStatus.ENDED,
+                CallUiStatus.END_CONFIRMATION_FAILED,
+                CallUiStatus.FAILED
+            )
+        ) return
         finish(CallUiStatus.FAILED, error.message)
     }
 
@@ -532,7 +666,13 @@ internal class CallManager(
                 delay(2_000L)
                 if (closed.get()) return@launch
                 val active = _state.value ?: return@launch
-                if (active.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+                if (active.status in setOf(
+                        CallUiStatus.ENDING,
+                        CallUiStatus.ENDED,
+                        CallUiStatus.END_CONFIRMATION_FAILED,
+                        CallUiStatus.FAILED
+                    )
+                ) {
                     return@launch
                 }
                 offlineRetryCount += 1
@@ -556,8 +696,12 @@ internal class CallManager(
                     )
                 }
             }
-            if (_state.value?.status != CallUiStatus.ENDED &&
-                _state.value?.status != CallUiStatus.FAILED
+            if (_state.value?.status !in setOf(
+                    CallUiStatus.ENDING,
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
             ) {
                 recordDiagnostic(
                     "offline_retry_expired",
@@ -578,7 +722,13 @@ internal class CallManager(
 
     private suspend fun createAndSendOffer(iceRestart: Boolean = false) {
         try {
-            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+            if (_state.value?.status in setOf(
+                    CallUiStatus.ENDING,
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
+            ) {
                 recordDiagnostic(
                     "webrtc_offer_skipped",
                     "reason=call_finished; iceRestart=$iceRestart"
@@ -617,7 +767,13 @@ internal class CallManager(
 
     private suspend fun receiveOffer(signal: CallSignal) {
         try {
-            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+            if (_state.value?.status in setOf(
+                    CallUiStatus.ENDING,
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
+            ) {
                 recordDiagnostic("webrtc_offer_ignored", "reason=call_finished")
                 return
             }
@@ -645,7 +801,13 @@ internal class CallManager(
 
     private suspend fun receiveAnswer(signal: CallSignal) {
         try {
-            if (_state.value?.status in setOf(CallUiStatus.ENDED, CallUiStatus.FAILED)) {
+            if (_state.value?.status in setOf(
+                    CallUiStatus.ENDING,
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED
+                )
+            ) {
                 recordDiagnostic("webrtc_answer_ignored", "reason=call_finished")
                 return
             }
@@ -794,7 +956,16 @@ internal class CallManager(
 
     private fun startRingtone() {
         val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
-        ringtone = RingtoneManager.getRingtone(appContext, uri)?.apply { play() }
+        ringtone = RingtoneManager.getRingtone(appContext, uri)?.apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            setLooping(true)
+            play()
+        }
     }
 
     private fun stopRingtone() {
@@ -805,6 +976,8 @@ internal class CallManager(
     private fun finish(status: CallUiStatus, message: String) {
         val callId = _state.value?.callId
         recordDiagnostic("call_finished", "status=${status.name}; message=$message")
+        terminationAcknowledgementJob?.cancel()
+        terminationAcknowledgementJob = null
         if (!callId.isNullOrBlank()) {
             CallNotificationPublisher.cancel(appContext, callId)
         }

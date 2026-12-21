@@ -1438,6 +1438,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 CallEventType.BUSY,
                 CallEventType.END,
                 CallEventType.CANCEL,
+                CallEventType.TERMINATION_ACK,
                 CallEventType.TIMEOUT,
                 CallEventType.INVITATION_CANCELLED
             )
@@ -1451,6 +1452,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 CallEventType.BUSY,
                 CallEventType.END,
                 CallEventType.CANCEL,
+                CallEventType.TERMINATION_ACK,
                 CallEventType.TIMEOUT,
                 CallEventType.INVITATION_CANCELLED
             )

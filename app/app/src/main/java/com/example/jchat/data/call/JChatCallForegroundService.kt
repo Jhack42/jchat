@@ -15,7 +15,6 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import androidx.core.telecom.CallAttributesCompat
@@ -42,17 +41,27 @@ class JChatCallForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "jchat_active_calls"
         private const val NOTIFICATION_ID = 8202
-        private const val ACTION_END_CALL = "com.example.jchat.action.END_CALL"
+        internal const val ACTION_END_CALL = "com.example.jchat.action.END_CALL"
         private const val EXTRA_CALL_ID = "jchat.call.service.call_id"
         private const val TAG = "JChatCallService"
+        private val MEDIA_CALL_STATUSES = setOf(
+            CallUiStatus.CONNECTING,
+            CallUiStatus.CONNECTED,
+            CallUiStatus.RECONNECTING
+        )
 
-        internal fun start(context: Context, manager: CallManager, viewModel: AppViewModel) {
+        internal fun start(
+            context: Context,
+            manager: CallManager,
+            viewModel: AppViewModel,
+            accountId: String?
+        ) {
             val application = context.applicationContext as JChatApplication
-            application.retainCallSession(manager, viewModel)
+            application.retainCallSession(manager, viewModel, accountId)
             val intent = Intent(context, JChatCallForegroundService::class.java)
                 .putExtra(EXTRA_CALL_ID, manager.state.value?.callId)
             try {
-                ContextCompat.startForegroundService(context, intent)
+                ContextCompat.startForegroundService(application, intent)
             } catch (exception: RuntimeException) {
                 application.releaseCallManager(manager)
                 manager.recordClientDiagnostic(
@@ -96,7 +105,11 @@ class JChatCallForegroundService : Service() {
 
         if (intent?.action == ACTION_END_CALL) {
             if (intent.getStringExtra(EXTRA_CALL_ID) == state.callId) {
-                manager.endCall()
+                if (state.status == CallUiStatus.INCOMING_RINGING) {
+                    manager.rejectIncoming()
+                } else {
+                    manager.endCall()
+                }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
@@ -117,19 +130,33 @@ class JChatCallForegroundService : Service() {
         callStateJob = serviceScope.launch {
             manager.state.collect { state ->
                 if (state?.callId != callId) return@collect
-                try {
-                    NotificationManagerCompat.from(this@JChatCallForegroundService).notify(
-                        NOTIFICATION_ID,
-                        buildNotification(state)
+                if (state.status in setOf(
+                        CallUiStatus.ENDED,
+                        CallUiStatus.END_CONFIRMATION_FAILED,
+                        CallUiStatus.FAILED
                     )
-                } catch (exception: SecurityException) {
-                    NotificationDiagnosticStore.record(
-                        this@JChatCallForegroundService,
-                        "CALL_NOTIFICATION",
-                        "BLOCKED",
-                        "Android bloqueó la actualización de la notificación de llamada."
-                    )
-                    Log.w(TAG, "Android bloqueó la actualización de la notificación.", exception)
+                ) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    try {
+                        startCallForeground(state)
+                    } catch (exception: RuntimeException) {
+                        manager.recordClientDiagnostic(
+                            "call_foreground_update_failed",
+                            exception.javaClass.simpleName
+                        )
+                        NotificationDiagnosticStore.record(
+                            this@JChatCallForegroundService,
+                            "CALL_FOREGROUND_SERVICE",
+                            "ERROR",
+                            "No se pudo actualizar el servicio de llamada: " +
+                                exception.javaClass.simpleName
+                        )
+                        Log.e(TAG, "No se pudo actualizar el servicio de llamada.", exception)
+                        if (state.status in MEDIA_CALL_STATUSES) {
+                            manager.endCall()
+                        }
+                    }
                 }
                 val control = callControlScope
                 when (state.status) {
@@ -145,7 +172,9 @@ class JChatCallForegroundService : Service() {
                             }
                         }
                     }
-                    CallUiStatus.ENDED, CallUiStatus.FAILED -> {
+                    CallUiStatus.ENDED,
+                    CallUiStatus.END_CONFIRMATION_FAILED,
+                    CallUiStatus.FAILED -> {
                         if (control != null) {
                             when (val result = control.disconnect(
                                 android.telecom.DisconnectCause(
@@ -257,7 +286,9 @@ class JChatCallForegroundService : Service() {
                                 }
                             }
                         }
-                        CallUiStatus.ENDED, CallUiStatus.FAILED -> {
+                        CallUiStatus.ENDED,
+                        CallUiStatus.END_CONFIRMATION_FAILED,
+                        CallUiStatus.FAILED -> {
                             launch {
                                 when (val result = disconnect(
                                     android.telecom.DisconnectCause(
@@ -340,10 +371,11 @@ class JChatCallForegroundService : Service() {
 
     private fun startCallForeground(state: CallUiState) {
         val notification = buildNotification(state)
-        val microphoneGranted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+        val microphoneGranted = state.status in MEDIA_CALL_STATUSES &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
         when {
             Build.VERSION.SDK_INT >= 34 -> {
                 val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
@@ -365,6 +397,12 @@ class JChatCallForegroundService : Service() {
     }
 
     private fun buildNotification(state: CallUiState): Notification {
+        val isWaiting = state.status in setOf(
+            CallUiStatus.INCOMING_RINGING,
+            CallUiStatus.CALLING,
+            CallUiStatus.RINGING
+        )
+        val isTerminating = state.status == CallUiStatus.ENDING
         val person = Person.Builder()
             .setName("Llamada de JChat")
             .setImportant(true)
@@ -389,17 +427,29 @@ class JChatCallForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_stat_jchat)
             .setContentTitle("Llamada de JChat")
             .setContentText(state.message)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setCategory(
+                if (isWaiting || isTerminating) {
+                    NotificationCompat.CATEGORY_SERVICE
+                } else {
+                    NotificationCompat.CATEGORY_CALL
+                }
+            )
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .setStyle(
-                if (state.status == CallUiStatus.INCOMING_RINGING) {
-                    NotificationCompat.CallStyle.forIncomingCall(person, endIntent, openIntent)
-                } else {
-                    NotificationCompat.CallStyle.forOngoingCall(person, endIntent)
+            .apply {
+                if (isWaiting) {
+                    addAction(
+                        NotificationCompat.Action.Builder(
+                            android.R.drawable.ic_menu_close_clear_cancel,
+                            if (state.isIncoming) "Rechazar" else "Cancelar",
+                            endIntent
+                        ).build()
+                    )
+                } else if (!isTerminating) {
+                    setStyle(NotificationCompat.CallStyle.forOngoingCall(person, endIntent))
                 }
-            )
+            }
             .build()
     }
 

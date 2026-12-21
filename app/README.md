@@ -206,13 +206,20 @@ audio). Al reconectar, Rust vuelve a entregar la invitación autenticada desde
 su registro temporal. Quarkus valida la vinculación activa del dispositivo y
 envía el push sin guardar el estado de la llamada.
 
-Android muestra una notificación de llamada entrante y, al aceptar o iniciar
-una llamada, mantiene el servicio foreground con los tipos de teléfono y
-micrófono permitidos e integra la sesión con Core-Telecom. Esto permite que la
-sesión de voz continúe al minimizar o cerrar la pantalla de la app; el WebSocket
-Realtime sigue siendo la señalización directa con Rust. La entrega en segundo
-plano depende de la configuración de FCM, los permisos y las políticas de
-Android. No se garantiza después de «Forzar detención»; el acceso a pantalla
+Android muestra una notificación de llamada entrante y, al recibir una invitación
+autorizada, inicia el servicio foreground para conservar la sesión de timbrado
+aunque la pantalla se bloquee. Al aceptar o iniciar la llamada, el servicio
+actualiza sus tipos foreground a teléfono/micrófono e integra la sesión con
+Core-Telecom. El WebSocket Realtime sigue siendo la señalización directa con
+Rust. Con JChat visible, el tono de llamada se reproduce en bucle sin duplicar la
+notificación FCM; si la llamada se cancela o responde, se detiene el timbrado y
+se descartan también los avisos push retrasados. Se puede rechazar o colgar desde
+la notificación incluso con el teléfono bloqueado. La entrega en segundo plano
+depende de FCM, los permisos y las políticas de Android. Al colgar, el emisor
+espera el ACK de terminación del dispositivo receptor; si no llega en 12 segundos,
+la pantalla conserva un diagnóstico copiable en vez de cerrar como si el otro
+dispositivo hubiera dejado de sonar. No se garantiza después de «Forzar detención»;
+el acceso a pantalla
 completa puede estar restringido y, en ese caso, Android muestra la notificación
 normal. JChat todavía no soporta poner una llamada en espera: si Telecom solicita
 esa transición, la llamada se finaliza para evitar transmitir audio mientras

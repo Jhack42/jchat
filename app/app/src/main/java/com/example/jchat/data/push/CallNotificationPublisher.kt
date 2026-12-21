@@ -14,6 +14,7 @@ import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import com.example.jchat.MainActivity
 import com.example.jchat.R
+import com.example.jchat.data.call.CallEndActionReceiver
 
 internal object CallNotificationPublisher {
     const val EXTRA_CALL_ID = "jchat.extra.call_id"
@@ -84,13 +85,23 @@ internal object CallNotificationPublisher {
     }
 
     private fun actionIntent(context: Context, callId: String, action: String): PendingIntent {
+        val requestCode = (notificationId(callId) * 31 + action.hashCode()) and 0x7fffffff
+        if (action == ACTION_DECLINE) {
+            return PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                Intent(context, CallEndActionReceiver::class.java)
+                    .setAction(ACTION_DECLINE)
+                    .putExtra(EXTRA_CALL_ID, callId),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
         val intent = Intent(context, MainActivity::class.java).apply {
             this.action = action
             putExtra(EXTRA_CALL_ID, callId)
             putExtra(EXTRA_CALL_ACTION, action)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
-        val requestCode = (notificationId(callId) * 31 + action.hashCode()) and 0x7fffffff
         return PendingIntent.getActivity(
             context,
             requestCode,

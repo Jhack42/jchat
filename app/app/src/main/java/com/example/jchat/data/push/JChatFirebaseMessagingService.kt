@@ -105,25 +105,51 @@ class JChatFirebaseMessagingService : FirebaseMessagingService() {
             return
         }
 
-        try {
-            CallNotificationPublisher.showIncoming(applicationContext, call)
+        val application = applicationContext as JChatApplication
+        if (application.isForeground) {
             NotificationDiagnosticStore.record(
                 applicationContext,
                 "CALL_NOTIFICATION",
-                "PUBLISHED",
-                "Se publicó una notificación de llamada entrante."
+                "SKIPPED",
+                "JChat está visible; el timbrado lo gestiona la llamada en primer plano."
             )
-        } catch (exception: Exception) {
+        } else if (application.wasIncomingCallResolved(call.callId)) {
             NotificationDiagnosticStore.record(
                 applicationContext,
                 "CALL_NOTIFICATION",
-                "ERROR",
-                "No se pudo publicar la llamada: ${exception.javaClass.simpleName}."
+                "SKIPPED",
+                "Se ignoró un push retrasado de una llamada ya resuelta."
             )
-            Log.e(TAG, "No se pudo publicar la notificación de llamada.", exception)
+        } else {
+            try {
+                CallNotificationPublisher.showIncoming(applicationContext, call)
+                if (application.wasIncomingCallResolved(call.callId)) {
+                    CallNotificationPublisher.cancel(applicationContext, call.callId)
+                    NotificationDiagnosticStore.record(
+                        applicationContext,
+                        "CALL_NOTIFICATION",
+                        "SKIPPED",
+                        "Se canceló un push retrasado de una llamada ya resuelta."
+                    )
+                } else {
+                    NotificationDiagnosticStore.record(
+                        applicationContext,
+                        "CALL_NOTIFICATION",
+                        "PUBLISHED",
+                        "Se publicó una notificación de llamada entrante."
+                    )
+                }
+            } catch (exception: Exception) {
+                NotificationDiagnosticStore.record(
+                    applicationContext,
+                    "CALL_NOTIFICATION",
+                    "ERROR",
+                    "No se pudo publicar la llamada: ${exception.javaClass.simpleName}."
+                )
+                Log.e(TAG, "No se pudo publicar la notificación de llamada.", exception)
+            }
         }
 
-        val application = applicationContext as JChatApplication
         if (
             application.isForeground ||
             JChatRealtimeService.isConnectionOwnerActive ||

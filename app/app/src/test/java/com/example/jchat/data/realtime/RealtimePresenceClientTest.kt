@@ -231,6 +231,7 @@ class RealtimePresenceClientTest {
             "ice_candidate",
             "call_end",
             "call_cancel",
+            "call_termination_ack",
             "call_timeout",
             "call_connected",
             "call_invitation_cancelled"

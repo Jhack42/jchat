@@ -778,6 +778,7 @@ class RealtimePresenceClient {
                 CallEventType.ICE_CANDIDATE,
                 CallEventType.END,
                 CallEventType.CANCEL,
+                CallEventType.TERMINATION_ACK,
                 CallEventType.TIMEOUT
             )
         ) { "El evento no es una respuesta válida para esta llamada." }
@@ -1215,6 +1216,7 @@ class RealtimePresenceClient {
             "ice_candidate",
             "call_end",
             "call_cancel",
+            "call_termination_ack",
             "call_timeout",
             "call_connected",
             "call_invitation_cancelled" -> {

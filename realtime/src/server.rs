@@ -1538,6 +1538,39 @@ fn handle_call_event(
                 }
             }
         }
+        "call_termination_ack" => {
+            match state.calls.acknowledge_termination(
+                &envelope,
+                principal.identity_id,
+                principal.device_id,
+            ) {
+                Ok(CallOutcome::TerminationAcknowledged {
+                    sender_identity_id,
+                    sender_device_id,
+                }) => {
+                    let mut routed = envelope.clone();
+                    routed.recipient_identity_id = sender_identity_id;
+                    routed.recipient_device_id = Some(sender_device_id);
+                    let event = ServerEvent::CallTerminationAck {
+                        envelope: call_server_envelope(
+                            principal,
+                            &routed,
+                            Some(sender_device_id),
+                        ),
+                    }
+                    .json();
+                    state
+                        .connections
+                        .deliver(sender_identity_id, sender_device_id, &event);
+                }
+                Ok(CallOutcome::TerminationAckPending) => {}
+                Ok(_) => {}
+                Err(error) => {
+                    let (code, message) = call_error_code(error);
+                    send_call_error(outbound, code, message);
+                }
+            }
+        }
         "call_timeout" => {
             match state.calls.timeout(
                 &envelope,
@@ -1654,6 +1687,16 @@ fn handle_client_event(
         }
         ClientEvent::CallCancel { envelope, payload } => {
             handle_call_event(state, principal, "call_cancel", envelope, payload, outbound);
+        }
+        ClientEvent::CallTerminationAck { envelope } => {
+            handle_call_event(
+                state,
+                principal,
+                "call_termination_ack",
+                envelope,
+                None,
+                outbound,
+            );
         }
         ClientEvent::CallTimeout { envelope, payload } => {
             handle_call_event(

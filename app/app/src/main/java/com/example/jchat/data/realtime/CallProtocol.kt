@@ -29,6 +29,7 @@ enum class CallEventType(
     ICE_CANDIDATE("ice_candidate"),
     END("call_end"),
     CANCEL("call_cancel"),
+    TERMINATION_ACK("call_termination_ack"),
     TIMEOUT("call_timeout"),
     HEARTBEAT("call_heartbeat"),
     CONNECTED("call_connected"),

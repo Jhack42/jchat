@@ -643,10 +643,17 @@ private fun AuthenticatedJChatApp(
     onConnectServer: (String, (Boolean) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
-    val callManager = remember(context, activeAccountId) {
-        CallManager(context.applicationContext, appViewModel) { manager ->
-            JChatCallForegroundService.start(context, manager, appViewModel)
-        }
+    val application = context.applicationContext as JChatApplication
+    val callManager = remember(application, activeAccountId) {
+        application.callManagerForAccount(activeAccountId)
+            ?: CallManager(application, appViewModel) { manager ->
+                JChatCallForegroundService.start(
+                    application,
+                    manager,
+                    appViewModel,
+                    activeAccountId
+                )
+            }
     }
     val callState by callManager.state.collectAsState()
     val activeCallSignal by appViewModel.activeCallSignal.collectAsState()
@@ -660,7 +667,6 @@ private fun AuthenticatedJChatApp(
         callManager.observeActiveSignal(activeCallSignal)
     }
     DisposableEffect(callManager) {
-        val application = context.applicationContext as JChatApplication
         onDispose {
             if (application.activeCallManager !== callManager) {
                 callManager.close()

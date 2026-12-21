@@ -8,12 +8,16 @@ import coil3.gif.AnimatedImageDecoder
 import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.call.CallManager
+import com.example.jchat.data.call.CallUiStatus
 import com.example.jchat.data.media.AudioPlaybackManager
+import com.example.jchat.data.push.CallNotificationPublisher
+import com.example.jchat.data.push.NotificationDiagnosticStore
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.data.realtime.CallEventType
 import com.example.jchat.data.realtime.RealtimeConnectionState
 import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimePresenceClient
+import org.json.JSONObject
 
 class JChatApplication : Application() {
     private data class RealtimeCallbacks(
@@ -25,6 +29,8 @@ class JChatApplication : Application() {
     private var startedActivities = 0
     private val realtimeCallbacksLock = Any()
     private val pendingCallEvents = mutableListOf<RealtimeInboundEvent.CallEvent>()
+    private val pendingCallDeclines = LinkedHashMap<String, Long>()
+    private val resolvedIncomingCalls = LinkedHashMap<String, Long>()
     private var deferredRealtimeCallbackClose: AutoCloseable? = null
 
     @Volatile
@@ -36,6 +42,8 @@ class JChatApplication : Application() {
     @Volatile
     internal var activeCallManager: CallManager? = null
         private set
+    @Volatile
+    private var activeCallAccountId: String? = null
     @Volatile
     private var activeCallViewModel: AppViewModel? = null
 
@@ -66,7 +74,7 @@ class JChatApplication : Application() {
             queuedCallEvents = pendingCallEvents.toList()
             pendingCallEvents.clear()
         }
-        queuedCallEvents.forEach(callbacks.onEvent)
+        queuedCallEvents.forEach(::dispatchRealtimeEvent)
         return AutoCloseable {
             synchronized(realtimeCallbacksLock) {
                 if (realtimeCallbacks === callbacks) {
@@ -88,9 +96,25 @@ class JChatApplication : Application() {
         if (closeNow) registration.close()
     }
 
-    internal fun retainCallSession(manager: CallManager, viewModel: AppViewModel) {
-        activeCallManager = manager
-        activeCallViewModel = viewModel
+    internal fun callManagerForAccount(accountId: String?): CallManager? =
+        synchronized(realtimeCallbacksLock) {
+            if (accountId != null && activeCallAccountId == accountId) {
+                activeCallManager
+            } else {
+                null
+            }
+        }
+
+    internal fun retainCallSession(
+        manager: CallManager,
+        viewModel: AppViewModel,
+        accountId: String?
+    ) {
+        synchronized(realtimeCallbacksLock) {
+            activeCallManager = manager
+            activeCallAccountId = accountId
+            activeCallViewModel = viewModel
+        }
         viewModel.retainCallSession()
     }
 
@@ -99,6 +123,7 @@ class JChatApplication : Application() {
             synchronized(realtimeCallbacksLock) {
             if (activeCallManager !== manager) return false
             activeCallManager = null
+            activeCallAccountId = null
             val retainedViewModel = activeCallViewModel
             activeCallViewModel = null
             val closeManager = deferredRealtimeCallbackClose != null
@@ -111,11 +136,81 @@ class JChatApplication : Application() {
         return shouldCloseManager
     }
 
+    internal fun endCallFromNotification(callId: String) {
+        val manager = synchronized(realtimeCallbacksLock) { activeCallManager }
+        val state = manager?.state?.value
+        if (state?.callId == callId) {
+            if (state.status == CallUiStatus.INCOMING_RINGING) {
+                manager.rejectIncoming()
+            } else {
+                manager.endCall()
+            }
+            return
+        }
+
+        synchronized(realtimeCallbacksLock) {
+            val now = System.currentTimeMillis()
+            pendingCallDeclines.entries.removeAll {
+                now - it.value > CALL_RESOLUTION_RETENTION_MILLIS
+            }
+            pendingCallDeclines[callId] = now
+            while (pendingCallDeclines.size > MAX_RESOLVED_CALLS) {
+                pendingCallDeclines.remove(pendingCallDeclines.keys.first())
+            }
+        }
+        CallNotificationPublisher.cancel(this, callId)
+    }
+
     fun dispatchRealtimeEvent(event: RealtimeInboundEvent): Boolean {
+        val callSignal = (event as? RealtimeInboundEvent.CallEvent)?.signal
+        if (callSignal?.type == CallEventType.INVITE) {
+            val declineRequested = synchronized(realtimeCallbacksLock) {
+                pendingCallDeclines.containsKey(callSignal.callId)
+            }
+            if (declineRequested) {
+                val sent = realtimePresenceClient.sendCallResponse(
+                    CallEventType.REJECT,
+                    callSignal,
+                    JSONObject().put("reason", "declined")
+                )
+                CallNotificationPublisher.cancel(this, callSignal.callId)
+                if (sent) {
+                    synchronized(realtimeCallbacksLock) {
+                        pendingCallDeclines.remove(callSignal.callId)
+                        rememberResolvedIncomingCall(callSignal.callId)
+                    }
+                } else {
+                    NotificationDiagnosticStore.record(
+                        this,
+                        "CALL_NOTIFICATION",
+                        "ERROR",
+                        "No se pudo enviar el rechazo desde la pantalla bloqueada."
+                    )
+                }
+                return true
+            }
+        }
+        val resolvedCallId =
+            callSignal?.takeIf { it.type in RESOLVED_CALL_EVENTS }?.callId
         val callbacks = synchronized(realtimeCallbacksLock) {
+            val now = System.currentTimeMillis()
+            resolvedIncomingCalls.entries.removeAll {
+                now - it.value > CALL_RESOLUTION_RETENTION_MILLIS
+            }
+            pendingCallDeclines.entries.removeAll {
+                now - it.value > CALL_RESOLUTION_RETENTION_MILLIS
+            }
+            if (resolvedCallId != null) {
+                rememberResolvedIncomingCall(resolvedCallId)
+            }
+            if (
+                callSignal?.type == CallEventType.INVITE &&
+                resolvedIncomingCalls.containsKey(callSignal.callId)
+            ) {
+                return true
+            }
             val registered = realtimeCallbacks
             if (registered == null && event is RealtimeInboundEvent.CallEvent) {
-                val now = System.currentTimeMillis()
                 pendingCallEvents.removeAll { it.signal.expiresAt <= now }
                 if (event.signal.type == CallEventType.INVITE) {
                     pendingCallEvents.removeAll { it.signal.callId == event.signal.callId }
@@ -140,9 +235,51 @@ class JChatApplication : Application() {
             }
             registered
         }
-        if (callbacks == null) return false
+        if (resolvedCallId != null) {
+            CallNotificationPublisher.cancel(this, resolvedCallId)
+        }
+        if (callbacks == null) {
+            if (
+                callSignal != null &&
+                callSignal.type in setOf(CallEventType.END, CallEventType.CANCEL)
+            ) {
+                val sent = realtimePresenceClient.sendCallResponse(
+                    CallEventType.TERMINATION_ACK,
+                    callSignal
+                )
+                if (!sent) {
+                    NotificationDiagnosticStore.record(
+                        this,
+                        "CALL_TERMINATION_ACK",
+                        "ERROR",
+                        "No se pudo confirmar al otro dispositivo que se detuvo el timbrado."
+                    )
+                }
+            }
+            return false
+        }
         callbacks.onEvent(event)
         return true
+    }
+
+    internal fun wasIncomingCallResolved(callId: String): Boolean =
+        synchronized(realtimeCallbacksLock) {
+            val now = System.currentTimeMillis()
+            resolvedIncomingCalls.entries.removeAll {
+                now - it.value > CALL_RESOLUTION_RETENTION_MILLIS
+            }
+            pendingCallDeclines.entries.removeAll {
+                now - it.value > CALL_RESOLUTION_RETENTION_MILLIS
+            }
+            resolvedIncomingCalls.containsKey(callId) ||
+                pendingCallDeclines.containsKey(callId)
+        }
+
+    private fun rememberResolvedIncomingCall(callId: String) {
+        resolvedIncomingCalls[callId] = System.currentTimeMillis()
+        while (resolvedIncomingCalls.size > MAX_RESOLVED_CALLS) {
+            resolvedIncomingCalls.remove(resolvedIncomingCalls.keys.first())
+        }
     }
 
     fun notifyRealtimeConnected() {
@@ -155,6 +292,18 @@ class JChatApplication : Application() {
     private companion object {
         const val MAX_PENDING_CALLS = 8
         const val MAX_PENDING_CALL_EVENTS = 64
+        const val MAX_RESOLVED_CALLS = 128
+        const val CALL_RESOLUTION_RETENTION_MILLIS = 60_000L
+        val RESOLVED_CALL_EVENTS = setOf(
+            CallEventType.ACCEPT,
+            CallEventType.REJECT,
+            CallEventType.BUSY,
+            CallEventType.END,
+            CallEventType.CANCEL,
+            CallEventType.TERMINATION_ACK,
+            CallEventType.TIMEOUT,
+            CallEventType.INVITATION_CANCELLED
+        )
     }
 
     override fun onCreate() {

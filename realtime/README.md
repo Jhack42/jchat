@@ -367,9 +367,10 @@ para voz; vídeo conserva el comportamiento WebSocket existente.
 
 Android ya tiene señalización y una capa WebRTC para audio con heartbeat,
 detección de cambios de red y reinicio ICE. También procesa el FCM de voz,
-publica notificaciones CallStyle y usa un servicio foreground integrado con
-Core-Telecom cuando una llamada se acepta o se inicia; las señales recibidas
-en segundo plano no se descartan. Android puede aplazar o suprimir conexiones
+publica notificaciones CallStyle y activa un servicio foreground integrado con
+Core-Telecom desde que recibe una invitación autorizada, para conservar el timbrado
+al bloquear la pantalla. Las señales recibidas en segundo plano no se descartan.
+Android puede aplazar o suprimir conexiones
 y notificaciones, especialmente después de «Forzar detención», y la validación
 entre dispositivos físicos sigue pendiente. Sin TURN la conexión P2P no
 funciona en todas las combinaciones de NAT/firewall. Videollamadas y
