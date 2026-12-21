@@ -18,6 +18,7 @@ import {
   Video,
 } from "lucide-react";
 import type { AuthenticatedUser } from "@/types/auth";
+import { ImageViewer, type ImageViewerItem } from "@/components/chat/ImageViewer";
 import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
@@ -152,6 +153,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [conversations, setConversations] = useState<PersistedWebConversation[]>([]);
   const [allMessages, setAllMessages] = useState<PersistedWebMessage[]>([]);
   const [draft, setDraft] = useState("");
+  const [imageViewerOperationId, setImageViewerOperationId] = useState<string | null>(null);
   const [messageSearch, setMessageSearch] = useState("");
   const [messageSearchOpen, setMessageSearchOpen] = useState(false);
   const [conversationToolsOpen, setConversationToolsOpen] = useState(false);
@@ -235,6 +237,24 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const selectedConversation = conversations.find(
     (conversation) => conversation.conversationId === conversationId,
   );
+  const imageGallery = useMemo<ImageViewerItem[]>(() => {
+    if (!selectedConversation) return [];
+    return messages.flatMap((message) => {
+      const image = messageImages.get(message.operationId);
+      if (!image) return [];
+      return [{
+        operationId: message.operationId,
+        messageId: message.messageId,
+        src: image.dataUrl,
+        createdAt: message.clientCreatedAt,
+        senderName: message.isMine
+          ? "Tú"
+          : selectedConversation.title.trim()
+            || selectedConversation.peerIdentityId
+            || "Contacto",
+      }];
+    });
+  }, [messageImages, messages, selectedConversation]);
   const deviceRegistrationError = chatLoadError ?? realtimeError ?? "";
   const deviceWasRevoked = /dispositivo web está revocado/i.test(deviceRegistrationError);
   const lastMessages = useMemo(() => {
@@ -1267,14 +1287,21 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                           >
                             {message.messageType === "IMAGE" ? (
                               image ? (
-                                <Image
-                                  alt="Imagen adjunta"
-                                  className="block h-auto max-h-[360px] w-auto max-w-full object-contain"
-                                  height={540}
-                                  src={image.dataUrl}
-                                  unoptimized
-                                  width={720}
-                                />
+                                <button
+                                  aria-label="Ampliar imagen"
+                                  className="block cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                                  onClick={() => setImageViewerOperationId(message.operationId)}
+                                  type="button"
+                                >
+                                  <Image
+                                    alt="Imagen adjunta"
+                                    className="block h-auto max-h-[360px] w-auto max-w-full object-contain"
+                                    height={540}
+                                    src={image.dataUrl}
+                                    unoptimized
+                                    width={720}
+                                  />
+                                </button>
                               ) : (
                                 <p className="min-w-0 whitespace-pre-wrap break-words">
                                   No se pudo cargar la imagen.
@@ -1424,6 +1451,14 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           </div>
         </section>
       </div>
+      {imageViewerOperationId && imageGallery.length > 0 && (
+        <ImageViewer
+          images={imageGallery}
+          onClose={() => setImageViewerOperationId(null)}
+          onSelect={setImageViewerOperationId}
+          selectedOperationId={imageViewerOperationId}
+        />
+      )}
     </div>
   );
 }
