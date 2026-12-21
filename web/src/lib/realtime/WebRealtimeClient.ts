@@ -23,7 +23,10 @@ import {
   type PersistedWebMessage,
   type PendingWebOperation,
 } from "./WebOperationStore";
-import { decodeWebMessagePayload } from "./WebMessagePayload";
+import {
+  decodeWebMessagePayload,
+  WEB_DELETED_MESSAGE_PLACEHOLDER,
+} from "./WebMessagePayload";
 import { readApiJson } from "../apiResponse";
 import {
   ackSigningBytes,
@@ -1220,7 +1223,7 @@ export class WebRealtimeClient {
           messageType: message.deletedForEveryone ? "TEXT" : content.messageType,
           encryptedPayload: message.payloadBase64 ?? "",
           text: message.deletedForEveryone
-            ? ""
+            ? WEB_DELETED_MESSAGE_PLACEHOLDER
             : content.messageType === "IMAGE"
               ? content.text
               : message.plaintext ?? content.text,

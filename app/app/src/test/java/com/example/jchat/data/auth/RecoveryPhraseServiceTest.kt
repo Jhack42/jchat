@@ -3,8 +3,10 @@ package com.example.jchat.data.auth
 import cash.z.ecc.android.bip39.Mnemonics.ChecksumException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecoveryPhraseServiceTest {
@@ -46,6 +48,57 @@ class RecoveryPhraseServiceTest {
     }
 
     @Test
+    fun compactJcr1CodePreservesTheExisting256BitDerivation() {
+        val entropy = ByteArray(32)
+        val code = RecoveryCodeService.encodeEntropy(entropy)
+        val expected = hex("2ce0635315a7907573d65329369491129e4e20cea234f08c4ce300c82cf6cf95")
+
+        assertTrue(String(code).startsWith("JCR1-"))
+        assertArrayEquals(entropy, RecoveryCodeService.decodeEntropy(code))
+        assertArrayEquals(expected, RecoveryCodeService.derivePublicKey(code, IDENTITY_REF))
+        assertTrue(String(code).length < 80)
+    }
+
+    @Test
+    fun compactCodeDetectsAnIncorrectChecksum() {
+        val code = RecoveryCodeService.encodeEntropy(ByteArray(32))
+        code[code.lastIndex] = if (code.last() == 'A') 'B' else 'A'
+
+        assertThrows(IllegalArgumentException::class.java) {
+            RecoveryCodeService.decodeEntropy(code)
+        }
+    }
+
+    @Test
+    fun compactCodeRejectsUnsupportedVersionsAndNonCanonicalPayloads() {
+        val unsupportedVersion = RecoveryCodeService.encodeEntropy(ByteArray(32))
+        unsupportedVersion[3] = '2'
+        assertThrows(IllegalArgumentException::class.java) {
+            RecoveryCodeService.decodeEntropy(unsupportedVersion)
+        }
+
+        val nonCanonical = RecoveryCodeService.encodeEntropy(ByteArray(32))
+        val checksumSeparator = nonCanonical.indexOfLast { it == '.' }
+        nonCanonical[checksumSeparator - 1] = 'B'
+        assertThrows(IllegalArgumentException::class.java) {
+            RecoveryCodeService.decodeEntropy(nonCanonical)
+        }
+    }
+
+    @Test
+    fun completeCodeVerifiesAgainstTheExpectedPublicKeyLocally() {
+        val code = RecoveryCodeService.encodeEntropy(ByteArray(32))
+        val publicKey = RecoveryCodeService.derivePublicKey(code, IDENTITY_REF)
+        val differentKey = RecoveryCodeService.derivePublicKey(
+            RecoveryCodeService.encodeEntropy(ByteArray(32) { 1 }),
+            IDENTITY_REF
+        )
+
+        assertTrue(RecoveryCodeService.matchesPublicKey(code, IDENTITY_REF, publicKey))
+        assertFalse(RecoveryCodeService.matchesPublicKey(code, IDENTITY_REF, differentKey))
+    }
+
+    @Test
     fun signsTheSameRecoveryProofVectorExpectedByTheBackend() {
         val phrase = ("abandon ".repeat(23) + "art").toCharArray()
         val challenge = RecoveryRegistrationChallenge(
@@ -75,6 +128,11 @@ class RecoveryPhraseServiceTest {
         assertArrayEquals(
             expected,
             RecoveryPhraseService.signRecoveryProof(phrase, challenge.identityRef, message)
+        )
+        val compactCode = RecoveryCodeService.encodeEntropy(ByteArray(32))
+        assertArrayEquals(
+            expected,
+            RecoveryCodeService.signRecoveryProof(compactCode, challenge.identityRef, message)
         )
         assertEquals(challenge.recoveryKeyId, RecoveryPhraseService.recoveryKeyId(publicKey))
     }

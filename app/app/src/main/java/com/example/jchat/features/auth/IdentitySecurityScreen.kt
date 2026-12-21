@@ -1,15 +1,21 @@
 package com.example.jchat.features.auth
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,10 +36,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.core.ui.ScreenTitle
@@ -43,8 +52,8 @@ import com.example.jchat.data.auth.IdentityProtocol
 import com.example.jchat.data.auth.PendingDeviceAuthorization
 import com.example.jchat.data.auth.JChatApi
 import com.example.jchat.data.auth.JChatApiException
-import com.example.jchat.data.auth.RecoveryPhraseMaterial
-import com.example.jchat.data.auth.RecoveryPhraseService
+import com.example.jchat.data.auth.RecoveryCodeMaterial
+import com.example.jchat.data.auth.RecoveryCodeService
 import com.example.jchat.data.auth.RemoteIdentityStatus
 import com.example.jchat.data.auth.RemoteRecoveryKeyStatus
 import com.example.jchat.data.auth.SavedAccount
@@ -56,7 +65,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.security.SecureRandom
 import java.time.Instant
 
 @Composable
@@ -66,6 +74,7 @@ fun IdentitySecurityScreen(
     initialToken: String,
     store: SqlCipherChatStore,
     onSessionTokenUpdated: (String) -> Unit,
+    autoSetupOnEnter: Boolean = false,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -73,7 +82,20 @@ fun IdentitySecurityScreen(
     var identityStatus by remember { mutableStateOf<RemoteIdentityStatus?>(null) }
     var recoveryStatus by remember { mutableStateOf<RemoteRecoveryKeyStatus?>(null) }
     var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
-    var recoveryMaterial by remember { mutableStateOf<RecoveryPhraseMaterial?>(null) }
+    var recoveryMaterial by remember { mutableStateOf<RecoveryCodeMaterial?>(null) }
+    var recoveryVerificationCode by remember(recoveryMaterial) { mutableStateOf("") }
+    val recoveryCode = remember(recoveryMaterial) {
+        recoveryMaterial?.let { String(it.code) }.orEmpty()
+    }
+    var recoveryCodeCopied by remember { mutableStateOf(false) }
+    var recoveryFileNotice by remember { mutableStateOf<String?>(null) }
+    var pendingRecoveryCodeExport by remember { mutableStateOf<String?>(null) }
+    var automaticIdentityCreationStarted by remember(serverUrl, account.userId) {
+        mutableStateOf(false)
+    }
+    var automaticRecoveryGenerationStarted by remember(serverUrl, account.userId) {
+        mutableStateOf(false)
+    }
     var hasLocalIdentityKey by remember { mutableStateOf(false) }
     var hasActiveLocalDevice by remember { mutableStateOf(false) }
     var deviceAuthorizationNotice by remember { mutableStateOf<String?>(null) }
@@ -87,15 +109,81 @@ fun IdentitySecurityScreen(
     var errorDiagnostic by remember { mutableStateOf<String?>(null) }
     var diagnosticCopied by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
-    var confirmationWords by remember(recoveryMaterial) { mutableStateOf(List(3) { "" }) }
-    val confirmationError = "Las palabras de confirmación no coinciden con la frase mostrada."
+    val context = LocalContext.current
+    val recoveryCodeFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { destination ->
+        val codeToSave = pendingRecoveryCodeExport
+        pendingRecoveryCodeExport = null
+        if (destination != null && codeToSave != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = requireNotNull(
+                            context.contentResolver.openOutputStream(destination, "wt")
+                        ) {
+                            "No se pudo abrir el archivo seleccionado."
+                        }
+                        output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                            writer.appendLine(codeToSave)
+                        }
+                    }
+                    recoveryFileNotice = "Archivo guardado. Consérvalo en un lugar seguro."
+                    error = null
+                    errorDiagnostic = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "No se pudo guardar el archivo de recuperación."
+                    errorDiagnostic = buildIdentityErrorDiagnostic(
+                        serverUrl,
+                        "Guardar archivo Recovery Key",
+                        failure
+                    )
+                }
+            }
+        }
+    }
 
-    val confirmationPositions = remember(recoveryMaterial) {
-        if (recoveryMaterial == null) emptyList()
-        else buildSet {
-            val random = SecureRandom()
-            while (size < 3) add(random.nextInt(24))
-        }.sorted()
+    val recoveryCodeImportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { source ->
+        if (source != null) {
+            scope.launch {
+                try {
+                    recoveryVerificationCode = withContext(Dispatchers.IO) {
+                        val input = requireNotNull(context.contentResolver.openInputStream(source)) {
+                            "No se pudo abrir el archivo seleccionado."
+                        }
+                        input.use { stream ->
+                            val bytes = ByteArray(257)
+                            try {
+                                var size = 0
+                                while (size < bytes.size) {
+                                    val count = stream.read(bytes, size, bytes.size - size)
+                                    if (count < 0) break
+                                    size += count
+                                }
+                                require(size <= 256) {
+                                    "El archivo no contiene una clave de recuperación válida."
+                                }
+                                String(bytes, 0, size, Charsets.US_ASCII).trim()
+                            } finally {
+                                bytes.fill(0)
+                            }
+                        }
+                    }
+                    recoveryFileNotice = "Archivo cargado. La clave se comprobará en este dispositivo."
+                    error = null
+                    errorDiagnostic = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "No se pudo leer el archivo de recuperación."
+                    errorDiagnostic = null
+                }
+            }
+        }
     }
 
     DisposableEffect(recoveryMaterial) {
@@ -107,6 +195,13 @@ fun IdentitySecurityScreen(
         if (diagnosticCopied) {
             delay(1_500)
             diagnosticCopied = false
+        }
+    }
+
+    LaunchedEffect(recoveryCodeCopied) {
+        if (recoveryCodeCopied) {
+            delay(1_500)
+            recoveryCodeCopied = false
         }
     }
 
@@ -286,7 +381,7 @@ fun IdentitySecurityScreen(
         }
     }
 
-    fun prepareRecoveryPhrase() {
+    fun prepareRecoveryCode() {
         val identityRef = identityStatus?.identityRef ?: return
         if (working || recoveryMaterial != null) return
         working = true
@@ -295,8 +390,10 @@ fun IdentitySecurityScreen(
         scope.launch {
             try {
                 val material = withContext(Dispatchers.Default) {
-                    RecoveryPhraseService.generate(identityRef)
+                    RecoveryCodeService.generate(identityRef)
                 }
+                recoveryCodeCopied = false
+                recoveryFileNotice = null
                 recoveryMaterial = material
                 localRecoveryStatus = "PENDING"
                 store.saveRecoveryState(
@@ -305,13 +402,13 @@ fun IdentitySecurityScreen(
                     identityRef,
                     "PENDING",
                     material.keyId,
-                    RecoveryPhraseService.PROTOCOL_VERSION,
+                    RecoveryCodeService.PROTOCOL_VERSION,
                     null
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                reportFailure(failure, "Generar frase de recuperación")
+                reportFailure(failure, "Generar clave de recuperación")
             } finally {
                 working = false
             }
@@ -489,38 +586,43 @@ fun IdentitySecurityScreen(
                 }
             }
         }
-    fun registerRecoveryKey() {
+    fun registerRecoveryKey(verificationCode: String) {
         val material = recoveryMaterial ?: return
         val identityRef = identityStatus?.identityRef ?: return
         if (working) return
-        val mismatchedPositions = recoveryConfirmationMismatchPositions(
-            material.words,
-            confirmationPositions,
-            confirmationWords
-        )
-        if (mismatchedPositions.isNotEmpty()) {
-            error = confirmationError
-            errorDiagnostic = buildRecoveryConfirmationDiagnostic(
-                confirmationPositions,
-                confirmationWords,
-                mismatchedPositions
-            )
-            diagnosticCopied = false
-            return
-        }
-
+        val suppliedCode = verificationCode.trim().toCharArray()
         working = true
         error = null
         errorDiagnostic = null
         scope.launch {
             var identityKey: StoredIdentityKey? = null
             var deviceKey: StoredDeviceKey? = null
-            var lastCompletedStep = "confirmation_words_validated"
+            var lastCompletedStep = "recovery_code_validation_started"
             try {
+                val matchesRegisteredKey = try {
+                    withContext(Dispatchers.Default) {
+                        RecoveryCodeService.matchesPublicKey(
+                            suppliedCode,
+                            identityRef,
+                            material.publicKey
+                        )
+                    }
+                } catch (failure: IllegalArgumentException) {
+                    error = failure.message ?: "El formato de la clave de recuperación no es válido."
+                    errorDiagnostic = null
+                    return@launch
+                }
+                if (!matchesRegisteredKey) {
+                    error = "La clave no coincide con la clave pública de recuperación esperada."
+                    errorDiagnostic = null
+                    return@launch
+                }
+                recoveryVerificationCode = ""
+                lastCompletedStep = "recovery_code_validated"
                 identityKey = store.identityKey(identityRef)
                     ?: throw IllegalStateException(
                         "No se encontró la clave privada local de identidad. " +
-                            "La frase de recuperación no puede reconstruirla; restaura los datos " +
+                        "La clave de recuperación no puede reconstruirla; restaura los datos " +
                             "de esta aplicación desde el dispositivo que creó la identidad o usa " +
                             "otro dispositivo autorizado."
                     )
@@ -617,8 +719,8 @@ fun IdentitySecurityScreen(
                     IdentityProtocol.recoveryDeviceMessage(challenge)
                 )
                 val recoverySignature = withContext(Dispatchers.Default) {
-                    RecoveryPhraseService.signRecoveryProof(
-                        material.words,
+                    RecoveryCodeService.signRecoveryProof(
+                        suppliedCode,
                         identityRef,
                         IdentityProtocol.recoveryProofMessage(challenge)
                     )
@@ -651,6 +753,7 @@ fun IdentitySecurityScreen(
                 )
                 lastCompletedStep = "local_recovery_state_saved"
                 recoveryMaterial = null
+                recoveryVerificationCode = ""
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -659,6 +762,7 @@ fun IdentitySecurityScreen(
             } finally {
                 identityKey?.close()
                 deviceKey?.close()
+                suppliedCode.fill('\u0000')
                 working = false
             }
         }
@@ -761,9 +865,41 @@ fun IdentitySecurityScreen(
         }
     }
 
-    val phraseWords = remember(recoveryMaterial) {
-        recoveryMaterial?.let { String(it.words).split(' ') }.orEmpty()
+    LaunchedEffect(
+        autoSetupOnEnter,
+        loading,
+        statusUnavailable,
+        working,
+        identityStatus,
+        recoveryStatus,
+        hasLocalIdentityKey,
+        hasActiveLocalDevice,
+        recoveryMaterial
+    ) {
+        if (!autoSetupOnEnter || loading || statusUnavailable || working || recoveryMaterial != null) {
+            return@LaunchedEffect
+        }
+        if (identityStatus?.configured != true && !automaticIdentityCreationStarted) {
+            automaticIdentityCreationStarted = true
+            createIdentity()
+        } else if (
+            identityStatus?.configured == true &&
+            recoveryStatus?.status != "ACTIVE" &&
+            hasLocalIdentityKey &&
+            hasActiveLocalDevice &&
+            !automaticRecoveryGenerationStarted
+        ) {
+            automaticRecoveryGenerationStarted = true
+            prepareRecoveryCode()
+        }
     }
+
+    val automaticSetupBlocking = autoSetupOnEnter &&
+        !statusUnavailable &&
+        recoveryStatus?.status != "ACTIVE" &&
+        (loading || working || (hasLocalIdentityKey && hasActiveLocalDevice))
+    BackHandler(enabled = automaticSetupBlocking) {}
+
     val identity = identityStatus
     val localStatus = localRecoveryStatus
 
@@ -771,12 +907,12 @@ fun IdentitySecurityScreen(
         ScreenTitle(
             "Identidad y recuperación",
             "Claves criptográficas de esta cuenta",
-            trailing = {
+            trailing = if (automaticSetupBlocking) null else ({
                 TextButton(onClick = onBack) {
                     MaterialSymbol("arrow_back")
                     Text(" Volver")
                 }
-            }
+            })
         )
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
@@ -918,7 +1054,7 @@ fun IdentitySecurityScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                "La frase de recuperación no puede reconstruir esta clave. Restaura los " +
+                                "La Recovery Key no puede reconstruir esta clave. Restaura los " +
                                     "datos de la aplicación desde el dispositivo que creó la identidad " +
                                     "o autoriza este dispositivo desde otro dispositivo autorizado.",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -928,70 +1064,17 @@ fun IdentitySecurityScreen(
                 } else if (recoveryMaterial == null) {
                     if (localStatus == "PENDING") {
                         Text(
-                            "La frase nunca se guarda en el dispositivo. Para continuar después de cerrar esta pantalla, " +
-                                "vuelve a iniciar el registro con una frase nueva.",
+                            "La clave secreta no se guarda en la app. Si descartaste el diálogo, genera una clave de recuperación nueva.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Button(
-                        onClick = ::prepareRecoveryPhrase,
+                        onClick = ::prepareRecoveryCode,
                         enabled = !working,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         if (working) CircularProgressIndicator()
-                        else Text("Generar frase de recuperación")
-                    }
-                } else {
-                    Text(
-                        "Guarda estas 24 palabras fuera de este dispositivo. No se envían al servidor ni se guardan en la aplicación.",
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            phraseWords.forEachIndexed { index, word ->
-                                Text("${index + 1}. $word", style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                    }
-                    Text(
-                        "Confirma tres palabras para verificar que guardaste la frase.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    confirmationPositions.forEachIndexed { fieldIndex, wordIndex ->
-                        OutlinedTextField(
-                            value = confirmationWords[fieldIndex],
-                            onValueChange = { value ->
-                                confirmationWords = confirmationWords.toMutableList().also {
-                                    it[fieldIndex] = value.take(24)
-                                }
-                                if (error == confirmationError) {
-                                    error = null
-                                    errorDiagnostic = null
-                                    diagnosticCopied = false
-                                }
-                            },
-                            label = { Text("Palabra ${wordIndex + 1}") },
-                            singleLine = true,
-                            enabled = !working,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Button(
-                        onClick = ::registerRecoveryKey,
-                        enabled = !working,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (working) CircularProgressIndicator()
-                        else Text("Registrar Recovery Key")
-                    }
-                    TextButton(
-                        onClick = { recoveryMaterial = null },
-                        enabled = !working
-                    ) {
-                        Text("Descartar frase")
+                        else Text("Generar clave de recuperación")
                     }
                 }
             }
@@ -1048,66 +1131,160 @@ fun IdentitySecurityScreen(
             }
             Spacer(Modifier.height(20.dp))
         }
-    }
-}
-
-internal fun recoveryPhraseWord(words: CharArray, targetWordIndex: Int): String? {
-    if (targetWordIndex < 0) return null
-    var wordIndex = 0
-    var wordStart = 0
-    for (characterIndex in 0..words.size) {
-        if (characterIndex != words.size && words[characterIndex] != ' ') continue
-        if (wordIndex == targetWordIndex) {
-            return if (characterIndex > wordStart) {
-                String(words, wordStart, characterIndex - wordStart)
-            } else {
-                null
-            }
-
+        if (recoveryMaterial != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!autoSetupOnEnter) {
+                        recoveryVerificationCode = ""
+                        recoveryMaterial = null
+                    }
+                },
+                title = { Text("Guarda tu clave de recuperación") },
+                text = {
+                    Column(
+                        Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            "Copia o guarda el archivo con la clave completa. Respeta el prefijo JCR1 y el orden de los grupos. " +
+                                "Copiarla la deja en el portapapeles; el archivo no está cifrado. No se envía al servidor."
+                        )
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                            )
+                        ) {
+                            Text(
+                                recoveryCode,
+                                Modifier.fillMaxWidth().padding(12.dp),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(recoveryCode))
+                                    recoveryCodeCopied = true
+                                    recoveryFileNotice = null
+                                }
+                            ) {
+                                Text(if (recoveryCodeCopied) "Clave copiada" else "Copiar clave")
+                            }
+                            TextButton(
+                                onClick = {
+                                    pendingRecoveryCodeExport = recoveryCode
+                                    recoveryCodeFilePicker.launch("jchat-recovery-key.jchat")
+                                }
+                            ) {
+                                Text("Guardar archivo")
+                            }
+                        }
+                        recoveryFileNotice?.let { notice ->
+                            Text(notice, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Text(
+                            "Guarda la clave completa fuera de este dispositivo. Para verificarla, pega la clave que guardaste o importa el archivo .jchat.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Verifica tu clave",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        OutlinedTextField(
+                            value = recoveryVerificationCode,
+                            onValueChange = { value ->
+                                recoveryVerificationCode = value.take(256)
+                                recoveryFileNotice = null
+                                error = null
+                                errorDiagnostic = null
+                            },
+                            label = { Text("Pegar clave completa") },
+                            minLines = 2,
+                            maxLines = 3,
+                            enabled = !working,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                onClick = {
+                                    val pastedCode = clipboardManager.getText()?.text
+                                    if (pastedCode.isNullOrBlank()) {
+                                        recoveryFileNotice =
+                                            "El portapapeles no contiene una clave de recuperación."
+                                    } else {
+                                        recoveryVerificationCode = pastedCode.take(256)
+                                        recoveryFileNotice = null
+                                        error = null
+                                        errorDiagnostic = null
+                                    }
+                                },
+                                enabled = !working
+                            ) {
+                                Text("Pegar clave")
+                            }
+                            TextButton(
+                                onClick = { recoveryCodeImportPicker.launch(arrayOf("*/*")) },
+                                enabled = !working
+                            ) {
+                                Text("Importar archivo")
+                            }
+                        }
+                        Text(
+                            "El archivo contiene únicamente la clave JCR1 y su versión de formato. La validación y la derivación de la clave pública se realizan en este dispositivo; la clave secreta no se envía al servidor.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        error?.let { message ->
+                            Text(message, color = MaterialTheme.colorScheme.error)
+                            errorDiagnostic?.let { diagnostic ->
+                                TextButton(
+                                    onClick = {
+                                        clipboardManager.setText(AnnotatedString(diagnostic))
+                                        diagnosticCopied = true
+                                    }
+                                ) {
+                                    Text(if (diagnosticCopied) "Diagnóstico copiado" else "Copiar diagnóstico")
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { registerRecoveryKey(recoveryVerificationCode) },
+                        enabled = !working && recoveryVerificationCode.isNotBlank()
+                    ) {
+                        if (working) CircularProgressIndicator()
+                        else Text("Verificar clave")
+                    }
+                },
+                dismissButton = if (autoSetupOnEnter) {
+                    null
+                } else {
+                    {
+                        TextButton(
+                            onClick = {
+                                recoveryVerificationCode = ""
+                                recoveryMaterial = null
+                            },
+                            enabled = !working
+                        ) {
+                            Text("Descartar clave")
+                        }
+                    }
+                }
+            )
         }
-        wordIndex++
-        wordStart = characterIndex + 1
     }
-    return null
-}
-
-internal fun normalizeRecoveryConfirmation(value: String): String =
-    value.trim()
-        .replace(Regex("^\\s*[0-9]+\\s*[.:)]\\s*"), "")
-        .trim()
-
-internal fun recoveryConfirmationMismatchPositions(
-    words: CharArray,
-    positions: List<Int>,
-    confirmations: List<String>
-): List<Int> {
-    if (positions.size != 3 || confirmations.size != positions.size) {
-        return listOf(0)
-    }
-
-    return positions.mapIndexedNotNull { fieldIndex, wordIndex ->
-        val expectedWord = recoveryPhraseWord(words, wordIndex)
-        val enteredWord = normalizeRecoveryConfirmation(confirmations[fieldIndex])
-        if (expectedWord == null ||
-            enteredWord.isEmpty() ||
-            !enteredWord.equals(expectedWord, ignoreCase = true)
-        ) {
-            wordIndex + 1
-        } else {
-            null
-        }
-    }
-}
-
-internal fun buildRecoveryConfirmationDiagnostic(
-    positions: List<Int>,
-    confirmations: List<String>,
-    mismatchedPositions: List<Int>
-): String = buildString {
-    appendLine("reason=confirmation_words_mismatch")
-    appendLine("requested_positions=${positions.joinToString(",") { (it + 1).toString() }}")
-    appendLine("mismatched_positions=${mismatchedPositions.joinToString(",")}")
-    append("empty_fields=${confirmations.count(String::isBlank)}")
 }
 
 internal fun buildIdentityErrorDiagnostic(

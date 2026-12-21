@@ -339,16 +339,24 @@ su autorización y aprobarla desde otro dispositivo que conserve sus claves.
 La aprobación crea una ruta segura para vincular la nueva sesión sin crear una
 segunda identidad ni recuperar la clave privada perdida.
 
-En Ajustes → Identidad y recuperación se puede crear y vincular una identidad
-Ed25519, registrar una Recovery Key y revocarla. La frase de 24 palabras se
-muestra solo durante el registro y no se persiste; Quarkus conserva únicamente
-la clave pública, desafíos de un solo uso y eventos firmados. La derivación usa
-el protocolo Argon2id versionado, con un vector de 24 palabras que Android y la
-prueba JVM derivan a la misma clave pública. La clave privada local de
+Al iniciar sesión, la app crea automáticamente la identidad Ed25519 si falta y,
+cuando este dispositivo tiene las claves necesarias, inicia el registro de una
+Recovery Key compacta `JCR1`, derivada de 256 bits aleatorios y protegida por
+checksum. El usuario puede copiarla o guardarla como archivo `.jchat` sin cifrar;
+antes de registrarla, pega la clave completa o importa ese archivo. La app valida
+el formato y deriva localmente la clave pública para comprobar que coincide con
+la clave generada; solo la clave pública, desafíos de un solo uso y eventos
+firmados llegan a Quarkus. El archivo contiene únicamente la clave JCR1, cuyo
+prefijo identifica la versión del formato. El formato
+JCR1 codifica la misma entropía que la frase BIP39 anterior y conserva la
+derivación Argon2id v1 y el protocolo de servidor v1. Las pruebas JVM verifican
+que ambos formatos derivan la misma clave pública. La Recovery Key no es una
+credencial de inicio de sesión y la app aún no ofrece restaurar una identidad
+perdida con ella. En Ajustes → Identidad y recuperación también se puede
+gestionar o revocar la Recovery Key. La clave privada local de
 identidad/dispositivo se guarda en SQLCipher, cuya clave está envuelta con
-Android Keystore. Esta fase
-no implementa recuperación de una identidad perdida, rotación de claves ni la
-incorporación de una identidad ya existente a otro servidor. El cambio
+Android Keystore. Esta fase no implementa rotación de claves ni la incorporación
+de una identidad ya existente a otro servidor. El cambio
 PostgreSQL es manual y está documentado en
 `../backend/doc/migracion_identity_recovery_key.sql`; no se aplica al arrancar.
 Si una operación falla, esa pantalla permite copiar su diagnóstico HTTP y la

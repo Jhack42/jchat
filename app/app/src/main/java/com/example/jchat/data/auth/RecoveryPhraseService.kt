@@ -80,21 +80,45 @@ object RecoveryPhraseService {
                 mnemonic.validate()
                 val entropy = mnemonic.toEntropy()
                 try {
-                    val seed = deriveSeed(entropy, identityRef)
-                    try {
-                        val signer = Ed25519Signer()
-                        signer.init(true, Ed25519PrivateKeyParameters(seed, 0))
-                        signer.update(message, 0, message.size)
-                        signer.generateSignature()
-                    } finally {
-                        seed.fill(0)
-                    }
+                    signRecoveryProofFromEntropy(entropy, identityRef, message)
                 } finally {
                     entropy.fill(0)
                 }
             }
         } finally {
             phraseCopy.fill('\u0000')
+        }
+    }
+
+    internal fun derivePublicKeyFromEntropy(entropy: ByteArray, identityRef: String): ByteArray {
+        IdentityRef.validate(identityRef)
+        require(entropy.size == ED25519_SEED_BYTES) {
+            "La clave de recuperación debe contener exactamente 256 bits."
+        }
+        return derivePublicKey(entropy, identityRef)
+    }
+
+    internal fun signRecoveryProofFromEntropy(
+        entropy: ByteArray,
+        identityRef: String,
+        message: ByteArray
+    ): ByteArray {
+        IdentityRef.validate(identityRef)
+        val domain = RECOVERY_PROOF_DOMAIN.toByteArray(StandardCharsets.US_ASCII)
+        require(message.size > domain.size && message.startsWith(domain)) {
+            "El mensaje no pertenece al propósito de prueba de recuperación."
+        }
+        require(entropy.size == ED25519_SEED_BYTES) {
+            "La clave de recuperación debe contener exactamente 256 bits."
+        }
+        val seed = deriveSeed(entropy, identityRef)
+        try {
+            val signer = Ed25519Signer()
+            signer.init(true, Ed25519PrivateKeyParameters(seed, 0))
+            signer.update(message, 0, message.size)
+            return signer.generateSignature()
+        } finally {
+            seed.fill(0)
         }
     }
 

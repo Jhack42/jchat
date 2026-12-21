@@ -23,7 +23,10 @@ import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
-import { decodeWebMessagePayload } from "@/lib/realtime/WebMessagePayload";
+import {
+  decodeWebMessagePayload,
+  WEB_DELETED_MESSAGE_PLACEHOLDER,
+} from "@/lib/realtime/WebMessagePayload";
 import { groupAdjacentImageCaptions } from "@/lib/realtime/WebMessageGrouping";
 import {
   activeHistoryTransfers,
@@ -187,8 +190,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     ]);
     const orderedMessages = storedMessages
       .map((message) => {
+        if (message.deletedForEveryone) {
+          return {
+            ...message,
+            messageType: "TEXT" as const,
+            text: WEB_DELETED_MESSAGE_PLACEHOLDER,
+          };
+        }
         const content = decodeWebMessagePayload(message.encryptedPayload);
-        return content.messageType === "IMAGE" && !message.deletedForEveryone
+        return content.messageType === "IMAGE"
           ? { ...message, messageType: content.messageType, text: content.text }
           : message;
       })

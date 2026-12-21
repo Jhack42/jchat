@@ -694,6 +694,7 @@ private fun AuthenticatedJChatApp(
         }
     }
     val navController = rememberNavController()
+    var automaticSecuritySetupAccountId by remember { mutableStateOf<String?>(null) }
     var mediaPickerTab by rememberSaveable { mutableIntStateOf(0) }
     val activity = LocalActivity.current as? MainActivity
     val pendingCallAction = activity?.pendingCallAction
@@ -719,6 +720,31 @@ private fun AuthenticatedJChatApp(
     val route = entry?.destination?.route.orEmpty()
     val callRouteName = entry?.arguments?.getString("name")
     val showNavigation = route in destinations.map { it.route }
+    LaunchedEffect(navController, serverUrl, token, activeAccountId) {
+        val accountId = activeAccountId ?: return@LaunchedEffect
+        val shouldOpenSecuritySetup = try {
+            val identity = JChatApi.currentIdentity(serverUrl, token)
+            if (!identity.configured || identity.identityRef == null) {
+                true
+            } else {
+                JChatApi.recoveryKeyStatus(serverUrl, token).status != "ACTIVE"
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            true
+        }
+        if (shouldOpenSecuritySetup) {
+            automaticSecuritySetupAccountId = accountId
+        } else if (automaticSecuritySetupAccountId == accountId) {
+            automaticSecuritySetupAccountId = null
+        }
+        if (shouldOpenSecuritySetup && route != "identity-security") {
+            navController.navigate("identity-security") {
+                launchSingleTop = true
+            }
+        }
+    }
     LaunchedEffect(
         callState?.callId,
         callState?.status,
@@ -872,6 +898,7 @@ private fun AuthenticatedJChatApp(
                         initialToken = token,
                         store = localChatStore,
                         onSessionTokenUpdated = onSessionTokenUpdated,
+                        autoSetupOnEnter = automaticSecuritySetupAccountId == activeAccountId,
                         onBack = { navController.popBackStack() }
                     )
                 }

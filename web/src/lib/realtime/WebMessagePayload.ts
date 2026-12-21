@@ -6,6 +6,7 @@ export type WebMessagePayload = {
 };
 
 export const WEB_IMAGE_PLACEHOLDER = "[Imagen]";
+export const WEB_DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado";
 
 const imageHeader = new TextEncoder().encode("JCHAT_IMAGE_V1\n");
 const maxImageBytes = 190 * 1024;
