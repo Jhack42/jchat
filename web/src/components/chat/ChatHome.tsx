@@ -7,11 +7,14 @@ import { useTransitionRouter } from "next-view-transitions";
 import {
   ArrowLeft,
   CheckCheck,
+  Mic,
   MessageCircleMore,
   MoreVertical,
   Paperclip,
+  Phone,
   Search,
   Smile,
+  Video,
 } from "lucide-react";
 import type { AuthenticatedUser } from "@/types/auth";
 import { LogoutButton } from "@/components/layout/LogoutButton";
@@ -106,6 +109,20 @@ function formatConversationTime(timestamp: number) {
   return new Intl.DateTimeFormat("es", {
     day: "numeric",
     month: "short",
+  }).format(date);
+}
+
+function formatMessageDay(timestamp: number) {
+  const date = new Date(timestamp);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return "Hoy";
+  if (date.toDateString() === yesterday.toDateString()) return "Ayer";
+  return new Intl.DateTimeFormat("es", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
   }).format(date);
 }
 
@@ -1061,7 +1078,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           className={`${mobileChatOpen ? "flex" : "hidden"} relative min-w-0 flex-1 flex-col overflow-hidden bg-[#f0f2f5] sm:flex dark:bg-[#0b141a]`}
         >
           <div className="chat-wallpaper pointer-events-none absolute inset-0" />
-          <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 dark:border-[#26343b] dark:bg-[#202c33] sm:px-5">
+          <header className="relative z-10 flex h-[54px] shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 dark:border-[#26343b] dark:bg-[#202c33] sm:px-3">
             <div className="flex min-w-0 items-center gap-2 sm:gap-3">
               <button
                 aria-label="Volver a conversaciones"
@@ -1071,28 +1088,46 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               >
                 <ArrowLeft aria-hidden="true" className="size-5" />
               </button>
-              <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
                 {selectedConversation
                   ? getInitials(selectedConversation.title.trim() || selectedConversation.peerIdentityId || "Chat")
                   : <MessageCircleMore aria-hidden="true" className="size-5" />}
               </span>
               <div className="min-w-0">
-                <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
+                <h2 className="truncate text-sm font-semibold leading-4 text-slate-900 dark:text-[#e9edef]">
                   {selectedConversation?.title.trim()
                     || selectedConversation?.peerIdentityId
                     || "Selecciona un chat"}
                 </h2>
-                <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                <p className="mt-0.5 truncate text-[11px] leading-3 text-slate-500 dark:text-[#8696a0]">
                   {selectedConversation?.kind === "GROUP"
                     ? `${selectedConversation.members?.length ?? 0} participantes`
-                    : selectedConversation?.peerIdentityId ?? "Tus conversaciones"}
+                    : selectedConversation ? "Chat individual" : "Tus conversaciones"}
                 </p>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1 sm:gap-2">
               <button
+                aria-label="Videollamada no disponible"
+                className="hidden size-9 items-center justify-center rounded-full text-slate-700 dark:text-[#e9edef] sm:flex"
+                disabled
+                title="Videollamadas no disponibles en Web"
+                type="button"
+              >
+                <Video aria-hidden="true" className="size-[18px]" />
+              </button>
+              <button
+                aria-label="Llamada no disponible"
+                className="hidden size-9 items-center justify-center rounded-full text-slate-700 dark:text-[#e9edef] sm:flex"
+                disabled
+                title="Llamadas no disponibles en Web"
+                type="button"
+              >
+                <Phone aria-hidden="true" className="size-[18px]" />
+              </button>
+              <button
                 aria-label={messageSearchOpen ? "Cerrar búsqueda de mensajes" : "Buscar mensajes"}
-                className={`flex size-9 items-center justify-center rounded-full transition hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#374248] ${messageSearchOpen ? "text-emerald-700 dark:text-[#00a884]" : "text-slate-600"}`}
+                className={`flex size-9 items-center justify-center rounded-full transition hover:bg-slate-100 dark:hover:bg-[#374248] ${messageSearchOpen ? "text-emerald-700 dark:text-[#00a884]" : "text-slate-700 dark:text-[#e9edef]"}`}
                 onClick={() => {
                   setMessageSearchOpen((open) => !open);
                   setMessageSearch("");
@@ -1105,7 +1140,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               <button
                 aria-label="Más opciones de conversación"
                 aria-expanded={conversationToolsOpen}
-                className="flex size-9 items-center justify-center rounded-full text-slate-600 transition hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#374248]"
+                className="flex size-9 items-center justify-center rounded-full text-slate-700 transition hover:bg-slate-100 dark:text-[#e9edef] dark:hover:bg-[#374248]"
                 onClick={() => setConversationToolsOpen((open) => !open)}
                 title="Más opciones"
                 type="button"
@@ -1173,34 +1208,46 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 />
               </label>
             )}
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+            <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-8 sm:py-4">
               {selectedConversation && (
-                <div className="mx-auto flex max-w-3xl flex-col gap-2">
-                  {visibleMessages.map((message) => (
-                    <div
-                      key={message.operationId}
-                      className={`flex ${message.isMine ? "justify-end" : "justify-start"}`}
-                    >
-                      <div
-                        className={`max-w-[88%] rounded-2xl px-3.5 py-2 text-sm shadow-sm sm:max-w-[75%] ${
-                          message.isMine
-                            ? "rounded-tr-md bg-[#d9fdd3] text-[#111b21] dark:bg-[#005c4b] dark:text-[#e9edef]"
-                            : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
-                        }`}
-                      >
-                        <p className="whitespace-pre-wrap break-words">{message.text}</p>
-                        <span className={`mt-1 flex items-center justify-end gap-1 text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
-                          {formatMessageTime(message.clientCreatedAt)}
-                          {message.isMine && (
-                            <CheckCheck
-                              aria-label={message.readAt ? "Leído" : "Enviado"}
-                              className={`size-3.5 ${message.readAt ? "text-sky-500" : ""}`}
-                            />
-                          )}
-                        </span>
+                <div className="mx-auto flex w-full max-w-[1300px] flex-col gap-1.5">
+                  {visibleMessages.map((message, index) => {
+                    const previousMessage = visibleMessages[index - 1];
+                    const startsNewDay = !previousMessage
+                      || new Date(previousMessage.clientCreatedAt).toDateString()
+                        !== new Date(message.clientCreatedAt).toDateString();
+                    return (
+                      <div className="flex flex-col" key={message.operationId}>
+                        {startsNewDay && (
+                          <div className="my-3 flex justify-center">
+                            <span className="rounded-lg bg-white/80 px-3 py-1 text-[11px] capitalize text-slate-600 shadow-sm dark:bg-[#182229]/90 dark:text-[#c5cdd1]">
+                              {formatMessageDay(message.clientCreatedAt)}
+                            </span>
+                          </div>
+                        )}
+                        <div className={`flex ${message.isMine ? "justify-end" : "justify-start"}`}>
+                          <div
+                            className={`flex max-w-[88%] items-end gap-3 rounded-2xl px-3.5 py-1.5 text-sm shadow-sm sm:max-w-[75%] ${
+                              message.isMine
+                                ? "rounded-tr-md bg-[#d9fdd3] text-[#111b21] dark:bg-[#005c4b] dark:text-[#e9edef]"
+                                : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
+                            }`}
+                          >
+                            <p className="min-w-0 whitespace-pre-wrap break-words">{message.text}</p>
+                            <span className={`flex shrink-0 items-center gap-1 self-end whitespace-nowrap text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
+                              {formatMessageTime(message.clientCreatedAt)}
+                              {message.isMine && (
+                                <CheckCheck
+                                  aria-label={message.readAt ? "Leído" : "Enviado"}
+                                  className={`size-3.5 ${message.readAt ? "text-sky-500" : ""}`}
+                                />
+                              )}
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                   <div ref={messagesEndRef} />
                 </div>
               )}
@@ -1225,52 +1272,68 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             </div>
             {selectedConversation && (
               <form
-                className="relative z-10 flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33] sm:gap-3 sm:px-5 sm:py-3"
+                className="relative z-10 flex shrink-0 items-center gap-2 bg-transparent px-2 py-2 sm:px-2"
                 onSubmit={(event) => {
                   event.preventDefault();
                   sendDraft();
                 }}
               >
-                <button
-                  aria-label="Adjuntar archivo (no disponible)"
-                  className="mb-1 hidden size-9 shrink-0 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1] sm:flex"
-                  disabled
-                  type="button"
-                >
-                  <Paperclip aria-hidden="true" className="size-5" />
-                </button>
-                <button
-                  aria-label="Emojis (no disponible)"
-                  className="mb-1 hidden size-9 shrink-0 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1] sm:flex"
-                  disabled
-                  type="button"
-                >
-                  <Smile aria-hidden="true" className="size-5" />
-                </button>
-                <textarea
-                  aria-label="Mensaje"
-                  className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
-                  placeholder="Escribe un mensaje"
-                  rows={1}
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  disabled={!selectedConversation.peerIdentityId || !selectedConversation.peerDeviceId}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.shiftKey) {
-                      event.preventDefault();
-                      sendDraft();
-                    }
-                  }}
-                />
-                <button
-                  aria-label="Enviar mensaje"
-                  className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] transition hover:bg-[#06cf9c] disabled:cursor-not-allowed disabled:opacity-50"
-                  disabled={!identityId || !selectedConversation.peerIdentityId
-                    || !selectedConversation.peerDeviceId || !draft.trim()}
-                  type="submit"
-                >
-                  <Icon name="send" className="size-5" />
-                </button>
+                <div className="flex min-h-11 min-w-0 flex-1 items-center gap-1 rounded-full bg-white px-2 dark:bg-[#202c33] sm:gap-2 sm:px-3">
+                  <button
+                    aria-label="Adjuntar archivo no disponible"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-full text-slate-600 dark:text-[#aebac1]"
+                    disabled
+                    title="Adjuntar archivos no disponible en Web"
+                    type="button"
+                  >
+                    <Paperclip aria-hidden="true" className="size-[18px]" />
+                  </button>
+                  <button
+                    aria-label="Emojis no disponibles"
+                    className="hidden size-8 shrink-0 items-center justify-center rounded-full text-slate-600 dark:text-[#aebac1] sm:flex"
+                    disabled
+                    title="Emojis no disponibles todavía"
+                    type="button"
+                  >
+                    <Smile aria-hidden="true" className="size-[18px]" />
+                  </button>
+                  <textarea
+                    aria-label="Mensaje"
+                    className="max-h-32 min-h-10 min-w-0 flex-1 resize-none bg-transparent px-1 py-2.5 text-sm outline-none placeholder:text-slate-500 disabled:cursor-not-allowed disabled:opacity-60 dark:text-[#e9edef] dark:placeholder:text-[#8696a0]"
+                    placeholder="Escribe un mensaje"
+                    rows={1}
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    disabled={!selectedConversation.peerIdentityId || !selectedConversation.peerDeviceId}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        sendDraft();
+                      }
+                    }}
+                  />
+                  {draft.trim() ? (
+                    <button
+                      aria-label="Enviar mensaje"
+                      className="flex size-9 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] transition hover:bg-[#06cf9c] disabled:cursor-not-allowed disabled:opacity-50"
+                      disabled={!identityId || !selectedConversation.peerIdentityId
+                        || !selectedConversation.peerDeviceId}
+                      type="submit"
+                    >
+                      <Icon name="send" className="size-4" />
+                    </button>
+                  ) : (
+                    <button
+                      aria-label="Grabar nota de voz no disponible"
+                      className="flex size-8 shrink-0 items-center justify-center rounded-full text-slate-600 dark:text-[#aebac1]"
+                      disabled
+                      title="Notas de voz no disponibles en Web"
+                      type="button"
+                    >
+                      <Mic aria-hidden="true" className="size-[18px]" />
+                    </button>
+                  )}
+                </div>
               </form>
             )}
             {sendError && (
