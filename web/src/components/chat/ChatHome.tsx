@@ -241,7 +241,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     if (!selectedConversation) return [];
     return messages.flatMap((message) => {
       const image = messageImages.get(message.operationId);
-      if (!image) return [];
+      if (!image || message.deletedForEveryone) return [];
       return [{
         operationId: message.operationId,
         messageId: message.messageId,
@@ -253,7 +253,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             || selectedConversation.peerIdentityId
             || "Contacto",
       }];
-    });
+    }).sort((left, right) => left.createdAt - right.createdAt);
   }, [messageImages, messages, selectedConversation]);
   const deviceRegistrationError = chatLoadError ?? realtimeError ?? "";
   const deviceWasRevoked = /dispositivo web está revocado/i.test(deviceRegistrationError);

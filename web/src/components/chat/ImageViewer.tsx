@@ -60,6 +60,8 @@ export function ImageViewer({
   });
   const zoom = zoomState.operationId === selectedOperationId ? zoomState.zoom : 1;
   const canNavigate = images.length > 1;
+  const canGoPrevious = selectedIndex > 0;
+  const canGoNext = selectedIndex >= 0 && selectedIndex < images.length - 1;
 
   const changeZoom = useCallback((update: (current: number) => number) => {
     setZoomState((current) => ({
@@ -70,24 +72,20 @@ export function ImageViewer({
     }));
   }, [selectedOperationId]);
 
-  const moveSelection = (direction: -1 | 1) => {
-    if (!canNavigate) return;
-    const nextIndex = (selectedIndex + direction + images.length) % images.length;
+  const moveSelection = useCallback((direction: -1 | 1) => {
+    const nextIndex = selectedIndex + direction;
+    if (nextIndex < 0 || nextIndex >= images.length) return;
     onSelect(images[nextIndex].operationId);
-  };
+  }, [images, onSelect, selectedIndex]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onClose();
       } else if (event.key === "ArrowLeft") {
-        if (images.length > 1) {
-          onSelect(images[(selectedIndex - 1 + images.length) % images.length].operationId);
-        }
+        moveSelection(-1);
       } else if (event.key === "ArrowRight") {
-        if (images.length > 1) {
-          onSelect(images[(selectedIndex + 1) % images.length].operationId);
-        }
+        moveSelection(1);
       } else if (event.key === "+" || event.key === "=") {
         changeZoom((current) => Math.min(3, current + 0.25));
       } else if (event.key === "-") {
@@ -96,7 +94,7 @@ export function ImageViewer({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [changeZoom, images, onClose, onSelect, selectedIndex]);
+  }, [changeZoom, moveSelection, onClose]);
 
   const zoomLabel = `${Math.round(zoom * 100)}%`;
 
@@ -187,7 +185,8 @@ export function ImageViewer({
           <>
             <button
               aria-label="Imagen anterior"
-              className="absolute left-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 sm:left-6"
+              className="absolute left-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 disabled:cursor-not-allowed disabled:opacity-30 sm:left-6"
+              disabled={!canGoPrevious}
               onClick={() => moveSelection(-1)}
               type="button"
             >
@@ -195,7 +194,8 @@ export function ImageViewer({
             </button>
             <button
               aria-label="Imagen siguiente"
-              className="absolute right-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 sm:right-6"
+              className="absolute right-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 disabled:cursor-not-allowed disabled:opacity-30 sm:right-6"
+              disabled={!canGoNext}
               onClick={() => moveSelection(1)}
               type="button"
             >
@@ -214,37 +214,35 @@ export function ImageViewer({
         />
       </main>
 
-      {canNavigate && (
-        <nav
-          aria-label="Imágenes de la conversación"
-          className="flex h-[78px] shrink-0 items-center justify-center gap-2 overflow-x-auto border-t border-white/10 bg-[#181818] px-3"
-          onClick={(event) => event.stopPropagation()}
-        >
-          {images.map((image, index) => (
-            <button
-              aria-current={image.operationId === selectedOperationId ? "true" : undefined}
-              aria-label={`Ver imagen ${index + 1} de ${images.length}`}
-              className={`relative size-14 shrink-0 overflow-hidden rounded border-2 transition sm:size-16 ${
-                image.operationId === selectedOperationId
-                  ? "border-[#00a884]"
-                  : "border-transparent opacity-70 hover:opacity-100"
-              }`}
-              key={image.operationId}
-              onClick={() => onSelect(image.operationId)}
-              type="button"
-            >
-              <Image
-                alt=""
-                className="h-full w-full object-cover"
-                height={64}
-                src={image.src}
-                unoptimized
-                width={64}
-              />
-            </button>
-          ))}
-        </nav>
-      )}
+      <nav
+        aria-label="Imágenes de la conversación"
+        className="flex h-[78px] w-full shrink-0 items-center justify-start gap-2 overflow-x-auto border-t border-white/10 bg-[#181818] px-3"
+        onClick={(event) => event.stopPropagation()}
+      >
+        {images.map((image, index) => (
+          <button
+            aria-current={image.operationId === selectedOperationId ? "true" : undefined}
+            aria-label={`Ver imagen ${index + 1} de ${images.length}`}
+            className={`relative size-14 shrink-0 overflow-hidden rounded border-2 transition sm:size-16 ${
+              image.operationId === selectedOperationId
+                ? "border-[#00a884]"
+                : "border-transparent opacity-70 hover:opacity-100"
+            }`}
+            key={image.operationId}
+            onClick={() => onSelect(image.operationId)}
+            type="button"
+          >
+            <Image
+              alt=""
+              className="h-full w-full object-cover"
+              height={64}
+              src={image.src}
+              unoptimized
+              width={64}
+            />
+          </button>
+        ))}
+      </nav>
     </div>
   );
 }
