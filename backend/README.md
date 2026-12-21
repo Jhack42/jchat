@@ -34,7 +34,7 @@ connection.
 
 If a web frontend on another device calls the API directly, add that
 frontend's exact origin (including scheme and port) to `AUTH_CORS_ORIGINS` and
-`AUTH_FRONTEND_ORIGIN`. `https://youtube.jakdev.com`,
+`AUTH_FRONTEND_ORIGIN`. `https://youtube.jakdev.com`, `https://jchat.jakdev.com`,
 `http://192.168.1.43:3000`, `http://192.168.1.51:3000`, and
 `http://localhost:3000` are allowed by default. If either environment variable
 is set, its value replaces the defaults and must include every origin that
@@ -44,6 +44,18 @@ Password-reset links use the requesting frontend's `Origin` (or `Referer` if
 `Origin` is absent) only when that origin is in `AUTH_FRONTEND_ORIGIN`. Other
 origins fall back to the first configured frontend origin; configure every
 frontend domain that should receive its own password-reset link.
+
+Verification emails use the public origin of the instance that received the
+registration. Android sends that origin with its mobile registration request;
+it must be included in `AUTH_FRONTEND_ORIGIN`, otherwise registration is
+rejected instead of sending a link to a different instance. The email opens
+`/verify-email?token=...` on that origin. The web and Android clients require an
+explicit confirmation action and then submit the token by `POST`; the existing
+`GET /api/auth/verify-email` endpoint remains available for compatibility.
+The mobile app uses `POST /api/mobile/auth/register` and
+`POST /api/mobile/auth/verify-email`; its verification request is sent directly
+to the origin carried by the email link, without changing the app's saved
+server selection.
 
 The PostgreSQL schema is managed manually with pgModeler. Quarkus does not run
 Flyway migrations or change the schema at startup; Hibernate schema management
@@ -253,9 +265,12 @@ The migrated endpoints are:
 - `GET /api/mobile/contacts/search?email=...` searches for a single exact email
   match. It requires an active mobile session and returns only verified,
   enabled, non-blocked accounts other than the requesting user.
-- `POST /api/auth/register`, `GET /api/auth/verify-email`,
+- `POST /api/auth/register`, `GET/POST /api/auth/verify-email`,
   `POST /api/auth/resend-verification`, and
   `POST /api/mobile/auth/resend-verification`
+- `POST /api/mobile/auth/register` and
+  `POST /api/mobile/auth/verify-email` for Android registration and explicit
+  verification against the instance URL in the email
 - `POST /api/auth/forgot-password`, `GET /api/auth/validate-reset-token`,
   `POST /api/auth/reset-password`, and authenticated `POST /api/auth/set-password`
 - Admin-only `GET/PUT /api/admin/smtp` and `POST /api/admin/smtp/test`

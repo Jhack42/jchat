@@ -5,6 +5,7 @@ import org.benchmark.auth.AuthService;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.RegisterRequest;
+import org.benchmark.controller.login.AuthRequests.EmailVerificationRequest;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -14,6 +15,26 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RegisterControllerTest {
+    @Test
+    void verifiesEmailByPostAfterExplicitConfirmation() {
+        RegisterController controller = new RegisterController();
+        controller.auth = new AuthService() {
+            @Override
+            public boolean verifyEmail(String token) {
+                assertEquals("one-time-token", token);
+                return true;
+            }
+        };
+        controller.support = new AuthControllerSupport();
+
+        Response response = controller.verifyEmail(new EmailVerificationRequest("one-time-token"));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) response.getEntity();
+        assertEquals(200, response.getStatus());
+        assertTrue((Boolean) body.get("success"));
+    }
+
     @Test
     void marksNewAccountPendingWhenVerificationTokenIsCreated() {
         RegisterController controller = new RegisterController();

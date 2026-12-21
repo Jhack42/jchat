@@ -28,6 +28,15 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val appLinkHost = providers.gradleProperty("jchatAppLinkHost")
+            .getOrElse("youtube.jakdev.com")
+        require(
+            Regex("^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$")
+                .matches(appLinkHost)
+        ) {
+            "jchatAppLinkHost debe ser un nombre de dominio sin esquema, ruta ni puerto."
+        }
+        manifestPlaceholders["jchatAppLinkHost"] = appLinkHost
         val backendUrl = providers.gradleProperty("jchatBackendUrl")
             .getOrElse("http://10.0.2.2:8080")
         buildConfigField("String", "JCHAT_BACKEND_URL", "\"$backendUrl\"")

@@ -4,6 +4,7 @@ import io.smallrye.common.annotation.Blocking;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
+import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
@@ -27,9 +28,22 @@ public class MobileRegisterController {
     @POST
     @Path("/register")
     @Blocking
-    public Response register(RegisterRequest request, @Context HttpHeaders headers) {
+    public Response register(
+            RegisterRequest request,
+            @HeaderParam("X-Frontend-Origin") String requestFrontendOrigin,
+            @Context HttpHeaders headers) {
         if (request == null) {
             return support.error(400, "Datos de registro inválidos");
+        }
+
+        String frontendOrigin = requestFrontendOrigin == null
+                ? support.verificationFrontendOrigin(headers)
+                : support.trustedFrontendOrigin(requestFrontendOrigin);
+        if (frontendOrigin == null) {
+            return support.error(
+                    400,
+                    "El dominio de esta instancia no está autorizado para enviar enlaces de verificación. "
+                            + "Configura AUTH_FRONTEND_ORIGIN con el origen público de este servidor.");
         }
 
         AuthService.RegistrationResult result = auth.register(
@@ -59,7 +73,7 @@ public class MobileRegisterController {
                         user.username,
                         result.verificationToken(),
                         auth.isAdministrator(user.id),
-                        support.verificationFrontendOrigin(headers));
+                        frontendOrigin);
             }
 
             Map<String, Object> body = new LinkedHashMap<>();

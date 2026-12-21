@@ -54,6 +54,23 @@ prefijo `/bak/`; las llamadas directas del navegador usan `/bak/api/...` y no
 dependen de esta variable. Si Next.js y NGINX están en máquinas distintas,
 reemplaza `127.0.0.1` por la dirección alcanzable de NGINX.
 
+Para Android App Links, configura
+`ANDROID_APP_LINK_SHA256_CERT_FINGERPRINTS` con una o más huellas SHA-256
+separadas por comas. Next.js publica esas asociaciones en
+`/.well-known/assetlinks.json` para el paquete `com.example.jchat`. La huella
+debe corresponder al certificado que firma la versión instalada de la app; el
+endpoint devuelve un error explícito si falta o tiene un formato inválido.
+`jchat.jakdev.com` y `youtube.jakdev.com` ya están declarados en la app; para
+otro host, compílala con `-PjchatAppLinkHost=dominio.example`. Cada dominio debe
+publicar este archivo y también estar incluido en el APK. Los hosts no incluidos
+en el APK usan la página web de verificación.
+
+La verificación del correo usa `GET /verify-email?token=...` para mostrar la
+página de confirmación, pero no consume el token hasta que la persona pulsa el
+botón. Ese botón envía `POST /api/auth/verify-email`; Android hace el mismo
+POST a `/api/mobile/auth/verify-email` en el origen del servidor indicado por
+el enlace.
+
 Para desarrollo local:
 
 ```bash
@@ -86,6 +103,8 @@ El App Router convierte cada carpeta que contiene `page.tsx` en una página:
 - `src/app/login/page.tsx` → `/login`.
 - `src/app/register/page.tsx` → `/register`.
 - `src/app/email-redirect/page.tsx` → `/email-redirect`.
+- `src/app/verify-email/page.tsx` → `/verify-email` (confirmación explícita de
+  correo; abrir la página no consume el token).
 - `src/app/dashboard/page.tsx` → `/dashboard` (redirige a `/`).
 - `src/app/admin/page.tsx` → `/admin`.
 - `src/app/admin/user/page.tsx` → `/admin/user`.

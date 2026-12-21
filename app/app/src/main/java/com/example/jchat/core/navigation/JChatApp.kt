@@ -68,6 +68,7 @@ import com.example.jchat.features.CallsScreen
 import com.example.jchat.features.ChatsScreen
 import com.example.jchat.features.CallScreen
 import com.example.jchat.MainActivity
+import com.example.jchat.PendingEmailVerificationLink
 import com.example.jchat.features.ContactsScreen
 import com.example.jchat.features.DetailScreen
 import com.example.jchat.features.DevelopmentModeScreen
@@ -77,6 +78,7 @@ import com.example.jchat.features.auth.LinkedDevicesScreen
 import com.example.jchat.features.auth.AccountsScreen
 import com.example.jchat.features.auth.IdentitySecurityScreen
 import com.example.jchat.features.auth.MobileAccountScreen
+import com.example.jchat.features.auth.EmailVerificationScreen
 import com.example.jchat.features.auth.ServerConnectionState
 import com.example.jchat.features.auth.ServerIdentifiers
 import com.example.jchat.features.auth.ServerSettingsScreen
@@ -109,7 +111,20 @@ private val destinations = listOf(
 )
 
 @Composable
-fun JChatApp(appViewModel: AppViewModel = viewModel()) {
+fun JChatApp(
+    appViewModel: AppViewModel = viewModel(),
+    pendingEmailVerification: PendingEmailVerificationLink? = null,
+    onEmailVerificationConsumed: () -> Unit = {}
+) {
+    if (pendingEmailVerification != null) {
+        EmailVerificationScreen(
+            serverUrl = pendingEmailVerification.serverUrl,
+            token = pendingEmailVerification.token,
+            onDone = onEmailVerificationConsumed
+        )
+        return
+    }
+
     val context = LocalContext.current
     val application = remember(context) {
         context.applicationContext as JChatApplication

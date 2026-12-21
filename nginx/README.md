@@ -11,6 +11,8 @@ Android con esos servicios.
 NGINX es solo la puerta de entrada y mantiene estos cuatro destinos:
 
 - `/` envía la web y sus rutas al proceso Next.js en `127.0.0.1:3016`.
+- `/.well-known/assetlinks.json` también lo sirve Next.js desde `/`; NGINX no
+  necesita una regla especial para la asociación de Android App Links.
 - `/bak/` envía al backend Quarkus en `127.0.0.1:9016`. NGINX quita únicamente
   el prefijo `/bak/` y reenvía el resto sin interpretarlo.
 - `/nginx/` muestra el panel de diagnóstico; sus comprobaciones están bajo

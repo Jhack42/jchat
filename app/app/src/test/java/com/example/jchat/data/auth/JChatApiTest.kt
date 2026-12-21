@@ -37,6 +37,7 @@ class JChatApiTest {
     fun registrationUsesTheWebRegistrationEndpointAndPayload() = runBlocking {
         val requestPath = AtomicReference<String>()
         val requestBody = AtomicReference<String>()
+        val frontendOrigin = AtomicReference<String>()
         val server = testServer(
             "/api/mobile/auth/register",
             201,
@@ -45,9 +46,12 @@ class JChatApiTest {
                 .put("message", "Registro exitoso")
                 .put("accountStatus", "verification_pending")
                 .put("notificationTitle", "Correo de verificación enviado")
+                .put("emailSent", true)
+                .put("emailStatus", "sent")
         ) {
             requestPath.set(it.requestURI.path)
             requestBody.set(it.requestBody.bufferedReader(Charsets.UTF_8).use { body -> body.readText() })
+            frontendOrigin.set(it.requestHeaders.getFirst("X-Frontend-Origin"))
         }
 
         try {
@@ -61,13 +65,44 @@ class JChatApiTest {
 
             val body = JSONObject(requestBody.get())
             assertEquals("/bak/api/mobile/auth/register", requestPath.get())
+            assertEquals(serverOrigin(server), frontendOrigin.get())
             assertEquals("jchat_user", body.getString("username"))
             assertEquals("user@example.com", body.getString("email"))
             assertEquals("password123", body.getString("password"))
             assertTrue(body.getBoolean("terms"))
             assertEquals("verification_pending", result.accountStatus)
             assertEquals("Correo de verificación enviado", result.notificationTitle)
+            assertEquals(true, result.emailSent)
+            assertEquals("sent", result.emailStatus)
             assertEquals("Registro exitoso", result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun emailVerificationPostsTheTokenToTheSelectedServer() = runBlocking {
+        val requestPath = AtomicReference<String>()
+        val requestBody = AtomicReference<String>()
+        val requestMethod = AtomicReference<String>()
+        val server = testServer(
+            "/api/mobile/auth/verify-email",
+            200,
+            JSONObject()
+                .put("success", true)
+                .put("message", "Correo verificado correctamente.")
+        ) {
+            requestPath.set(it.requestURI.path)
+            requestMethod.set(it.requestMethod)
+            requestBody.set(it.requestBody.bufferedReader(Charsets.UTF_8).use { body -> body.readText() })
+        }
+
+        try {
+            val message = JChatApi.verifyEmail(serverOrigin(server), "verification-token")
+            assertEquals("/bak/api/mobile/auth/verify-email", requestPath.get())
+            assertEquals("POST", requestMethod.get())
+            assertEquals("verification-token", JSONObject(requestBody.get()).getString("token"))
+            assertEquals("Correo verificado correctamente.", message)
         } finally {
             server.stop(0)
         }

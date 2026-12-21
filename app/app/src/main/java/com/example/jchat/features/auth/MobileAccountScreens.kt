@@ -57,6 +57,7 @@ import com.example.jchat.data.auth.JChatApiException
 import com.example.jchat.data.auth.GoogleMobileSignIn
 import com.example.jchat.data.auth.LinkedDevice
 import com.example.jchat.data.auth.MobileAccountSession
+import com.example.jchat.data.auth.MobileRegistrationResult
 import com.example.jchat.data.auth.QrDeviceDetails
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.launch
@@ -84,6 +85,7 @@ fun MobileAccountScreen(
     var submitting by remember { mutableStateOf(false) }
     var diagnosticCopied by remember(loginDiagnostic) { mutableStateOf(false) }
     var accountNotice by remember(loginNotice) { mutableStateOf(loginNotice) }
+    var registrationResult by remember { mutableStateOf<MobileRegistrationResult?>(null) }
     var googleEnabled by remember(serverUrl) { mutableStateOf(false) }
     var googleConfigMessage by remember(serverUrl) { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -160,12 +162,70 @@ fun MobileAccountScreen(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
-                accountNotice?.let {
+                if (registrationResult == null) accountNotice?.let {
                     Text(
                         it,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+                registrationResult?.let { result ->
+                    val needsVerification = result.accountStatus == "verification_pending"
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                MaterialSymbol(
+                                    if (result.emailSent == true) "mark_email_read" else "mail",
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    result.notificationTitle ?: when {
+                                        result.emailSent == true ->
+                                            "Se envió el correo de verificación"
+                                        needsVerification -> "Revisa tu correo para verificar la cuenta"
+                                        else -> "Cuenta creada"
+                                    },
+                                    modifier = Modifier.padding(start = 8.dp),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            if (needsVerification) {
+                                Text(
+                                    when (result.emailStatus) {
+                                        "sent" ->
+                                            "Se envió a $email. Revisa la bandeja de entrada y el spam."
+                                        "failed" ->
+                                            "La cuenta queda pendiente, pero el servidor no pudo enviar el correo."
+                                        "unknown" ->
+                                            "El servidor no pudo confirmar el envío a $email. Revisa el correo y el spam."
+                                        else -> "La cuenta se registró con $email y requiere verificación."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            Text(
+                                result.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            TextButton(
+                                onClick = { registrationResult = null },
+                                modifier = Modifier.align(Alignment.End)
+                            ) {
+                                Text("Volver al inicio de sesión")
+                            }
+                        }
+                    }
                 }
                 loginDiagnostic?.let { diagnostic ->
                     Card(
@@ -316,15 +376,8 @@ fun MobileAccountScreen(
                                     confirmPassword = ""
                                     isRegistering = false
                                     error = null
-                                    val registrationMessage = when (result.accountStatus) {
-                                        "created" -> "Cuenta creada. Ya puedes iniciar sesión. ${result.message}"
-                                        "verification_pending" ->
-                                            "Cuenta creada. Revisa tu correo para verificarla. ${result.message}"
-                                        else -> result.message
-                                    }
-                                    accountNotice = result.notificationTitle?.let { title ->
-                                        "$title. ${result.message}"
-                                    } ?: registrationMessage
+                                    accountNotice = null
+                                    registrationResult = result
                                 } catch (registrationError: Exception) {
                                     error = registrationError.message ?: "No se pudo crear la cuenta."
                                 } finally {
@@ -405,6 +458,7 @@ fun MobileAccountScreen(
                         isRegistering = !isRegistering
                         error = null
                         accountNotice = null
+                        registrationResult = null
                     },
                     enabled = !submitting
                 ) {

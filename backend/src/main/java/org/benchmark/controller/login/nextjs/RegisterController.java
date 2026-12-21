@@ -16,6 +16,7 @@ import org.benchmark.auth.QrLoginService;
 import org.benchmark.auth.UserAccount;
 import org.benchmark.controller.login.AuthControllerSupport;
 import org.benchmark.controller.login.AuthRequests.RegisterRequest;
+import org.benchmark.controller.login.AuthRequests.EmailVerificationRequest;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -123,5 +124,22 @@ public class RegisterController {
         }
         return Response.ok(Map.of("success", true,
                 "message", "Email verificado exitosamente. Ya puedes iniciar sesión.")).build();
+    }
+
+    @POST
+    @Path("/verify-email")
+    @Blocking
+    public Response verifyEmail(EmailVerificationRequest request) {
+        String token = request == null ? null : request.token();
+        if (token == null || token.isBlank()) {
+            return support.error(400, "Falta el token de verificación.");
+        }
+        if (!auth.verifyEmail(token)) {
+            return support.error(400, "Token de verificación inválido o expirado");
+        }
+        return Response.ok(Map.of(
+                "success", true,
+                "message", "Email verificado exitosamente. Ya puedes iniciar sesión."))
+                .build();
     }
 }

@@ -196,6 +196,13 @@ public class AuthControllerSupport {
         return frontendOrigin();
     }
 
+    public String trustedFrontendOrigin(String requestedOrigin) {
+        String origin = normalizeOrigin(requestedOrigin);
+        return origin != null && isTrustedFrontendOrigin(origin, frontendOrigins)
+                ? origin
+                : null;
+    }
+
     public String frontendOrigin(HttpHeaders headers) {
         return selectFrontendOrigin(headers.getHeaderString("Origin"),
                 headers.getHeaderString("Referer"), frontendOrigins);

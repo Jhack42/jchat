@@ -33,7 +33,9 @@ data class MobileAccountSession(val profile: AccountProfile, val token: String)
 data class MobileRegistrationResult(
     val message: String,
     val accountStatus: String?,
-    val notificationTitle: String?
+    val notificationTitle: String?,
+    val emailSent: Boolean?,
+    val emailStatus: String?
 )
 
 data class SavedAccount(
@@ -248,16 +250,29 @@ object JChatApi {
                 .put("email", email)
                 .put("password", password)
                 .put("terms", terms),
-            timeoutMillis = 130_000
+            timeoutMillis = 130_000,
+            frontendOrigin = serverUrl
         )
         return MobileRegistrationResult(
             message = response.optString("message").ifBlank {
                 "Registro procesado. Revisa el estado del correo de verificación."
             },
             accountStatus = response.optString("accountStatus").takeIf(String::isNotBlank),
-            notificationTitle = response.optString("notificationTitle").takeIf(String::isNotBlank)
+            notificationTitle = response.optString("notificationTitle").takeIf(String::isNotBlank),
+            emailSent = response.opt("emailSent") as? Boolean,
+            emailStatus = response.optString("emailStatus").takeIf(String::isNotBlank)
         )
     }
+
+    suspend fun verifyEmail(serverUrl: String, token: String): String =
+        request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/verify-email",
+            method = "POST",
+            body = JSONObject().put("token", token)
+        ).optString("message").ifBlank {
+            "El correo electrónico fue verificado."
+        }
 
     suspend fun currentAccount(serverUrl: String, token: String): AccountProfile? {
         val response = request(serverUrl, "/api/mobile/auth/check", "GET", token = token)
@@ -846,7 +861,8 @@ object JChatApi {
         token: String? = null,
         body: JSONObject? = null,
         timeoutMillis: Int = 10_000,
-        allowEmptyResponse: Boolean = false
+        allowEmptyResponse: Boolean = false,
+        frontendOrigin: String? = null
     ): JSONObject = withContext(Dispatchers.IO) {
         val normalizedServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
         val requestPath = if (path.startsWith(API_PREFIX)) {
@@ -861,6 +877,7 @@ object JChatApi {
                 readTimeout = timeoutMillis
                 setRequestProperty("Accept", "application/json")
                 token?.let { setRequestProperty("Authorization", "Bearer $it") }
+                frontendOrigin?.let { setRequestProperty("X-Frontend-Origin", it) }
                 if (body != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")

@@ -55,7 +55,7 @@ public class EmailService {
 
     public void sendVerification(
             String email, String username, String token, boolean administrator, String requestFrontendOrigin) {
-        String link = normalizeFrontendOrigin(requestFrontendOrigin) + "/email-redirect?type=verify-email&token="
+        String link = normalizeFrontendOrigin(requestFrontendOrigin) + "/verify-email?token="
                 + URLEncoder.encode(token, StandardCharsets.UTF_8);
         String name = escapeHtml(username);
         String greeting = administrator ? "Hola, Admin " : "Hola, ";
@@ -71,7 +71,10 @@ public class EmailService {
                 + "Gracias por unirte a JChat. Confirma tu dirección de correo para activar tu cuenta "
                 + "y empezar a conversar de forma segura.</p>"
                 + administratorNote
-                + button(link, "Verificar mi correo")
+                + button(link, "Verificar mi correo electrónico")
+                + "<p style=\"margin:0;font-size:13px;line-height:21px;color:#64748b\">"
+                + "Si abres este enlace en un dispositivo con JChat instalado y el dominio asociado, "
+                + "se abrirá la aplicación. En caso contrario, podrás confirmar tu correo desde el navegador.</p>"
                 + "<p style=\"margin:20px 0 0;font-size:13px;line-height:21px;color:#64748b\">"
                 + "Este enlace es válido durante 24 horas. Si no solicitaste esta cuenta, puedes ignorar este mensaje.</p>";
         send(email, "Verifica tu correo · JChat", htmlEmail("Verificación de cuenta", body));

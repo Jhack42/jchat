@@ -9,6 +9,20 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
 - Pantallas Compose para chats, contactos, llamadas, ajustes, perfil y
   administración de servidores.
 - Inicio de sesión con correo y contraseña contra la API móvil de Quarkus.
+- Registro móvil con correo y contraseña, aviso explícito del estado del correo
+  de verificación y confirmación de cuenta en la instancia que generó el enlace.
+- Enlaces Android verificados para `/verify-email` en `youtube.jakdev.com` y
+  `jchat.jakdev.com`. Se puede declarar un host adicional al compilar con
+  `-PjchatAppLinkHost=dominio.example`; cada instancia debe servir
+  `/.well-known/assetlinks.json` con la huella SHA-256 del certificado de
+  producción. Los dominios no incluidos en el APK continúan en la página web;
+  Android no permite asociar automáticamente una app con cualquier dominio
+  introducido después de instalarla.
+
+El módulo no define una firma de release ni incluye un certificado de
+producción. La huella que se publica en `assetlinks.json` debe obtenerse del
+certificado real con el que se firme el APK/AAB; no uses la huella de depuración
+para una versión de producción.
 - Inicio de sesión con Google mediante Credential Manager: la app obtiene un
   Google ID token y lo entrega al endpoint móvil de JChat; las credenciales del
   servidor no se incluyen en el APK.
