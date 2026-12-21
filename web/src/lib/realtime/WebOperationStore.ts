@@ -53,7 +53,7 @@ export type PersistedWebMessage = {
   senderDeviceId?: string;
   recipientIdentityId?: string;
   recipientDeviceId?: string;
-  messageType: "TEXT";
+  messageType: "TEXT" | "IMAGE";
   encryptedPayload: string;
   text: string;
   clientCreatedAt: number;

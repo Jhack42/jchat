@@ -21,6 +21,7 @@ import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { readApiJson } from "@/lib/apiResponse";
 import { getWebRealtimeClient } from "@/lib/realtime/WebRealtimeClient";
+import { decodeWebMessagePayload } from "@/lib/realtime/WebMessagePayload";
 import {
   activeHistoryTransfers,
   hasCompletedHistoryTransfer,
@@ -174,9 +175,14 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       persistedConversations(scopeKey),
       persistedMessages(scopeKey),
     ]);
-    const orderedMessages = storedMessages.sort(
-      (left, right) => left.clientCreatedAt - right.clientCreatedAt,
-    );
+    const orderedMessages = storedMessages
+      .map((message) => {
+        const content = decodeWebMessagePayload(message.encryptedPayload);
+        return content.messageType === "IMAGE" && !message.deletedForEveryone
+          ? { ...message, messageType: content.messageType, text: content.text }
+          : message;
+      })
+      .sort((left, right) => left.clientCreatedAt - right.clientCreatedAt);
     const lastActivity = new Map<string, number>();
     for (const message of orderedMessages) {
       lastActivity.set(message.conversationId, message.clientCreatedAt);
@@ -201,6 +207,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const messages = useMemo(
     () => allMessages.filter((message) => message.conversationId === conversationId),
     [allMessages, conversationId],
+  );
+  const messageImages = useMemo(
+    () => new Map(messages
+      .filter((message) => message.messageType === "IMAGE")
+      .map((message) => [
+        message.operationId,
+        decodeWebMessagePayload(message.encryptedPayload).imageDataUrl,
+      ])),
+    [messages],
   );
   const selectedConversation = conversations.find(
     (conversation) => conversation.conversationId === conversationId,
@@ -443,10 +458,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       }>).detail;
       if (!delivery?.conversation_id || !delivery.sender_identity_id) return;
       try {
-        const encoded = delivery.encrypted_payload.replace(/-/g, "+").replace(/_/g, "/");
-        const binary = atob(encoded);
-        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-        const text = new TextDecoder().decode(bytes);
+        const content = decodeWebMessagePayload(delivery.encrypted_payload);
         const operationId = delivery.operation_id || delivery.message_id;
         const isMine = delivery.sender_identity_id === identityId;
         setAllMessages((current) => {
@@ -458,9 +470,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             conversationId: delivery.conversation_id!,
             senderIdentityId: delivery.sender_identity_id!,
             senderDeviceId: delivery.sender_device_id,
-            messageType: "TEXT",
+            messageType: content.messageType,
             encryptedPayload: delivery.encrypted_payload,
-            text,
+            text: content.text,
             clientCreatedAt: delivery.client_created_at ?? Date.now(),
             deliveryState: "DELIVERED",
             isMine,
@@ -1212,6 +1224,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               {selectedConversation && (
                 <div className="mx-auto flex w-full max-w-[1300px] flex-col gap-1.5">
                   {visibleMessages.map((message, index) => {
+                    const imageDataUrl = messageImages.get(message.operationId);
                     const previousMessage = visibleMessages[index - 1];
                     const startsNewDay = !previousMessage
                       || new Date(previousMessage.clientCreatedAt).toDateString()
@@ -1233,7 +1246,24 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                                 : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
                             }`}
                           >
-                            <p className="min-w-0 whitespace-pre-wrap break-words">{message.text}</p>
+                            {message.messageType === "IMAGE" ? (
+                              imageDataUrl ? (
+                                <Image
+                                  alt="Imagen adjunta"
+                                  className="block h-auto max-h-[320px] w-auto max-w-full rounded-lg object-contain"
+                                  height={540}
+                                  src={imageDataUrl}
+                                  unoptimized
+                                  width={720}
+                                />
+                              ) : (
+                                <p className="min-w-0 whitespace-pre-wrap break-words">
+                                  No se pudo cargar la imagen.
+                                </p>
+                              )
+                            ) : (
+                              <p className="min-w-0 whitespace-pre-wrap break-words">{message.text}</p>
+                            )}
                             <span className={`flex shrink-0 items-center gap-1 self-end whitespace-nowrap text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
                               {formatMessageTime(message.clientCreatedAt)}
                               {message.isMine && (

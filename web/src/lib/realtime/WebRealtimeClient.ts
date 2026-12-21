@@ -23,6 +23,7 @@ import {
   type PersistedWebMessage,
   type PendingWebOperation,
 } from "./WebOperationStore";
+import { decodeWebMessagePayload } from "./WebMessagePayload";
 import { readApiJson } from "../apiResponse";
 import {
   ackSigningBytes,
@@ -1204,6 +1205,7 @@ export class WebRealtimeClient {
             : message.deliveryState === "FAILED"
               ? "FAILED"
               : "PENDING";
+        const content = decodeWebMessagePayload(message.payloadBase64 ?? "");
         return {
           scopeKey,
           messageId: message.messageId,
@@ -1215,9 +1217,13 @@ export class WebRealtimeClient {
           recipientDeviceId: message.isMine
             ? conversation.peerDeviceId ?? undefined
             : this.deviceId ?? undefined,
-          messageType: "TEXT",
+          messageType: message.deletedForEveryone ? "TEXT" : content.messageType,
           encryptedPayload: message.payloadBase64 ?? "",
-          text: message.deletedForEveryone ? "" : message.plaintext ?? "",
+          text: message.deletedForEveryone
+            ? ""
+            : content.messageType === "IMAGE"
+              ? content.text
+              : message.plaintext ?? content.text,
           clientCreatedAt: message.clientCreatedAt as number,
           createdAt: message.createdAt,
           senderSequence: message.senderSequence ?? undefined,
@@ -1368,10 +1374,7 @@ export class WebRealtimeClient {
         );
         const targetConversationId =
           matchedConversation?.conversationId ?? operation.conversationId;
-        const encoded = operation.encryptedPayload.replace(/-/g, "+").replace(/_/g, "/");
-        const binary = atob(encoded);
-        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-        const text = new TextDecoder().decode(bytes);
+        const content = decodeWebMessagePayload(operation.encryptedPayload);
         await putPersistedConversation({
           ...matchedConversation,
           scopeKey,
@@ -1399,9 +1402,9 @@ export class WebRealtimeClient {
           conversationId: targetConversationId,
           senderIdentityId: operation.senderIdentityId,
           senderDeviceId: operation.senderDeviceId,
-          messageType: "TEXT",
+          messageType: content.messageType,
           encryptedPayload: operation.encryptedPayload,
-          text,
+          text: content.text,
           clientCreatedAt: operation.clientCreatedAt ?? Date.now(),
           deliveryState: "DELIVERED",
           readAt: undefined,
