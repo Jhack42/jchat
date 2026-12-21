@@ -179,7 +179,6 @@ export function ImageViewer({
 
       <main
         className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto px-12 py-3 sm:px-20"
-        onClick={(event) => event.stopPropagation()}
       >
         {canNavigate && (
           <>
@@ -187,7 +186,10 @@ export function ImageViewer({
               aria-label="Imagen anterior"
               className="absolute left-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 disabled:cursor-not-allowed disabled:opacity-30 sm:left-6"
               disabled={!canGoPrevious}
-              onClick={() => moveSelection(-1)}
+              onClick={(event) => {
+                event.stopPropagation();
+                moveSelection(-1);
+              }}
               type="button"
             >
               <ArrowLeft aria-hidden="true" className="size-5" />
@@ -196,7 +198,10 @@ export function ImageViewer({
               aria-label="Imagen siguiente"
               className="absolute right-3 top-1/2 z-10 flex size-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white transition hover:bg-black/75 disabled:cursor-not-allowed disabled:opacity-30 sm:right-6"
               disabled={!canGoNext}
-              onClick={() => moveSelection(1)}
+              onClick={(event) => {
+                event.stopPropagation();
+                moveSelection(1);
+              }}
               type="button"
             >
               <ArrowRight aria-hidden="true" className="size-5" />
@@ -209,6 +214,7 @@ export function ImageViewer({
           height={1200}
           src={selectedImage.src}
           style={{ transform: `scale(${zoom})` }}
+          onClick={(event) => event.stopPropagation()}
           unoptimized
           width={1600}
         />
@@ -216,32 +222,38 @@ export function ImageViewer({
 
       <nav
         aria-label="Imágenes de la conversación"
-        className="flex h-[78px] w-full shrink-0 items-center justify-start gap-2 overflow-x-auto border-t border-white/10 bg-[#181818] px-3"
+        className="flex h-[78px] w-full shrink-0 items-center overflow-x-auto border-t border-white/10 bg-[#181818] px-3"
         onClick={(event) => event.stopPropagation()}
       >
-        {images.map((image, index) => (
-          <button
-            aria-current={image.operationId === selectedOperationId ? "true" : undefined}
-            aria-label={`Ver imagen ${index + 1} de ${images.length}`}
-            className={`relative size-14 shrink-0 overflow-hidden rounded border-2 transition sm:size-16 ${
-              image.operationId === selectedOperationId
-                ? "border-[#00a884]"
-                : "border-transparent opacity-70 hover:opacity-100"
-            }`}
-            key={image.operationId}
-            onClick={() => onSelect(image.operationId)}
-            type="button"
-          >
-            <Image
-              alt=""
-              className="h-full w-full object-cover"
-              height={64}
-              src={image.src}
-              unoptimized
-              width={64}
-            />
-          </button>
-        ))}
+        <div className="mx-auto flex w-max min-w-max items-center gap-2 py-1">
+          {images.map((image, index) => (
+            <button
+              aria-current={image.operationId === selectedOperationId ? "true" : undefined}
+              aria-label={`Ver imagen ${index + 1} de ${images.length}, enviada por ${image.senderName}`}
+              className={`group relative size-14 shrink-0 overflow-visible rounded border-2 transition sm:size-16 ${
+                image.operationId === selectedOperationId
+                  ? "border-[#00a884] opacity-100 ring-2 ring-[#00a884]/35"
+                  : "border-transparent opacity-70 hover:border-[#00a884] hover:opacity-100 hover:ring-2 hover:ring-[#00a884]/35 focus-visible:border-[#00a884] focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[#00a884]/35"
+              }`}
+              key={image.operationId}
+              onClick={() => onSelect(image.operationId)}
+              title={image.senderName}
+              type="button"
+            >
+              <Image
+                alt=""
+                className="h-full w-full rounded-sm object-cover"
+                height={64}
+                src={image.src}
+                unoptimized
+                width={64}
+              />
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate rounded-b-sm bg-black/80 px-1 py-0.5 text-[9px] font-medium text-white opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
+                {image.senderName}
+              </span>
+            </button>
+          ))}
+        </div>
       </nav>
     </div>
   );
