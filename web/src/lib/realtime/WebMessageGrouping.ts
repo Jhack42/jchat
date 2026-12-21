@@ -10,6 +10,7 @@ const imageCaptionWindowMs = 2 * 60 * 1000;
 export function groupAdjacentImageCaptions(messages: CaptionCandidate[]) {
   const captionByImage = new Map<string, CaptionCandidate>();
   const captionOperationIds = new Set<string>();
+  const imageByCaption = new Map<string, CaptionCandidate>();
 
   for (let index = 0; index < messages.length - 1; index += 1) {
     const image = messages[index];
@@ -27,9 +28,10 @@ export function groupAdjacentImageCaptions(messages: CaptionCandidate[]) {
     ) {
       captionByImage.set(image.operationId, caption);
       captionOperationIds.add(caption.operationId);
+      imageByCaption.set(caption.operationId, image);
       index += 1;
     }
   }
 
-  return { captionByImage, captionOperationIds };
+  return { captionByImage, captionOperationIds, imageByCaption };
 }

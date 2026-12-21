@@ -26,6 +26,7 @@ describe("groupAdjacentImageCaptions", () => {
 
     expect(result.captionByImage.get("image-1")).toBe(caption);
     expect(result.captionOperationIds.has("caption-1")).toBe(true);
+    expect(result.imageByCaption.get("caption-1")).toBe(image);
   });
 
   it("does not group text from another sender or outside the caption time window", () => {

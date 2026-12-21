@@ -264,15 +264,36 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }, [messageImages, messages, selectedConversation]);
   const deviceRegistrationError = chatLoadError ?? realtimeError ?? "";
   const deviceWasRevoked = /dispositivo web está revocado/i.test(deviceRegistrationError);
-  const lastMessages = useMemo(() => {
-    const latest = new Map<string, PersistedWebMessage>();
+  const conversationPreviews = useMemo(() => {
+    const messagesByConversation = new Map<string, PersistedWebMessage[]>();
     for (const message of allMessages) {
-      const current = latest.get(message.conversationId);
-      if (!current || current.clientCreatedAt <= message.clientCreatedAt) {
-        latest.set(message.conversationId, message);
-      }
+      const conversationMessages = messagesByConversation.get(message.conversationId) ?? [];
+      conversationMessages.push(message);
+      messagesByConversation.set(message.conversationId, conversationMessages);
     }
-    return latest;
+    const previews = new Map<string, {
+      latest: PersistedWebMessage;
+      imageDataUrl?: string;
+    }>();
+    for (const [conversation, conversationMessages] of messagesByConversation) {
+      const orderedMessages = conversationMessages.sort(
+        (left, right) => left.clientCreatedAt - right.clientCreatedAt,
+      );
+      const latest = orderedMessages[orderedMessages.length - 1];
+      if (!latest) continue;
+      const { imageByCaption } = groupAdjacentImageCaptions(orderedMessages);
+      const pairedImageId = imageByCaption.get(latest.operationId)?.operationId;
+      const previewImage = pairedImageId
+        ? orderedMessages.find((message) => message.operationId === pairedImageId)
+        : latest.messageType === "IMAGE" && !latest.deletedForEveryone
+          ? latest
+          : undefined;
+      const imageDataUrl = previewImage
+        ? decodeWebMessagePayload(previewImage.encryptedPayload).imageDataUrl
+        : undefined;
+      previews.set(conversation, { latest, imageDataUrl });
+    }
+    return previews;
   }, [allMessages]);
   const visibleConversations = useMemo(() => {
     const query = conversationSearch.trim().toLocaleLowerCase();
@@ -281,12 +302,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       if (conversationFilter === "group" && conversation.kind !== "GROUP") return false;
       if (!query) return true;
       const title = conversation.title.trim() || conversation.peerIdentityId || "Chat";
-      const preview = lastMessages.get(conversation.conversationId)?.text ?? "";
+      const preview = conversationPreviews.get(conversation.conversationId)?.latest.text ?? "";
       return `${title} ${conversation.peerIdentityId ?? ""} ${preview}`
         .toLocaleLowerCase()
         .includes(query);
     });
-  }, [conversationFilter, conversationSearch, conversations, lastMessages]);
+  }, [conversationFilter, conversationSearch, conversationPreviews, conversations]);
   const visibleMessages = useMemo(() => {
     const query = messageSearch.trim().toLocaleLowerCase();
     return messages.filter((message) => {
@@ -1051,7 +1072,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-slate-200 dark:border-[#26343b]">
             {visibleConversations.map((conversation) => {
-              const latest = lastMessages.get(conversation.conversationId);
+              const latestPreview = conversationPreviews.get(conversation.conversationId);
+              const latest = latestPreview?.latest;
               const title = conversation.title.trim() || conversation.peerIdentityId || "Chat";
               const activityAt = latest?.clientCreatedAt ?? conversation.lastActivityAt;
               return (
@@ -1081,7 +1103,17 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                         {formatConversationTime(activityAt)}
                       </span>
                     </span>
-                    <span className="mt-1 flex min-w-0 items-center gap-1">
+                    <span className="mt-1 flex h-6 min-w-0 items-center gap-1">
+                      {latestPreview?.imageDataUrl && (
+                        <Image
+                          alt=""
+                          className="size-6 shrink-0 rounded-sm object-cover"
+                          height={24}
+                          src={latestPreview.imageDataUrl}
+                          unoptimized
+                          width={24}
+                        />
+                      )}
                       {latest?.isMine && (
                         <CheckCheck aria-label="Enviado" className="size-3.5 shrink-0 text-sky-500" />
                       )}
