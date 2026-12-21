@@ -18,6 +18,7 @@ describe("decodeWebMessagePayload", () => {
       messageType: "IMAGE",
       text: WEB_IMAGE_PLACEHOLDER,
       imageDataUrl: `data:image/jpeg;base64,${btoa(String.fromCharCode(...jpeg))}`,
+      imageSizeBytes: jpeg.length,
     });
   });
 
@@ -28,6 +29,7 @@ describe("decodeWebMessagePayload", () => {
       messageType: "IMAGE",
       text: WEB_IMAGE_PLACEHOLDER,
       imageDataUrl: undefined,
+      imageSizeBytes: undefined,
     });
   });
 

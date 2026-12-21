@@ -7,6 +7,7 @@ import { useTransitionRouter } from "next-view-transitions";
 import {
   ArrowLeft,
   CheckCheck,
+  Download,
   Mic,
   MessageCircleMore,
   MoreVertical,
@@ -127,6 +128,12 @@ function formatMessageDay(timestamp: number) {
   }).format(date);
 }
 
+function formatImageSize(bytes: number) {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const router = useTransitionRouter();
   const [androidDevices, setAndroidDevices] = useState<Array<{
@@ -211,10 +218,18 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const messageImages = useMemo(
     () => new Map(messages
       .filter((message) => message.messageType === "IMAGE")
-      .map((message) => [
-        message.operationId,
-        decodeWebMessagePayload(message.encryptedPayload).imageDataUrl,
-      ])),
+      .map((message) => {
+        const content = decodeWebMessagePayload(message.encryptedPayload);
+        return [
+          message.operationId,
+          content.imageDataUrl && content.imageSizeBytes !== undefined
+            ? {
+              dataUrl: content.imageDataUrl,
+              sizeBytes: content.imageSizeBytes,
+            }
+            : undefined,
+        ] as const;
+      })),
     [messages],
   );
   const selectedConversation = conversations.find(
@@ -1224,7 +1239,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               {selectedConversation && (
                 <div className="mx-auto flex w-full max-w-[1300px] flex-col gap-1.5">
                   {visibleMessages.map((message, index) => {
-                    const imageDataUrl = messageImages.get(message.operationId);
+                    const image = message.messageType === "IMAGE"
+                      ? messageImages.get(message.operationId)
+                      : undefined;
                     const previousMessage = visibleMessages[index - 1];
                     const startsNewDay = !previousMessage
                       || new Date(previousMessage.clientCreatedAt).toDateString()
@@ -1240,19 +1257,21 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                         )}
                         <div className={`flex ${message.isMine ? "justify-end" : "justify-start"}`}>
                           <div
-                            className={`flex max-w-[88%] items-end gap-3 rounded-2xl px-3.5 py-1.5 text-sm shadow-sm sm:max-w-[75%] ${
-                              message.isMine
-                                ? "rounded-tr-md bg-[#d9fdd3] text-[#111b21] dark:bg-[#005c4b] dark:text-[#e9edef]"
-                                : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
-                            }`}
+                            className={image
+                              ? "relative max-w-[88%] overflow-hidden rounded-xl border-2 border-[#00a884]/70 bg-[#202c33] shadow-md sm:max-w-[75%]"
+                              : `flex max-w-[88%] items-end gap-3 rounded-2xl px-3.5 py-1.5 text-sm shadow-sm sm:max-w-[75%] ${
+                                message.isMine
+                                  ? "rounded-tr-md bg-[#d9fdd3] text-[#111b21] dark:bg-[#005c4b] dark:text-[#e9edef]"
+                                  : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
+                              }`}
                           >
                             {message.messageType === "IMAGE" ? (
-                              imageDataUrl ? (
+                              image ? (
                                 <Image
                                   alt="Imagen adjunta"
-                                  className="block h-auto max-h-[320px] w-auto max-w-full rounded-lg object-contain"
+                                  className="block h-auto max-h-[360px] w-auto max-w-full object-contain"
                                   height={540}
-                                  src={imageDataUrl}
+                                  src={image.dataUrl}
                                   unoptimized
                                   width={720}
                                 />
@@ -1264,15 +1283,38 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                             ) : (
                               <p className="min-w-0 whitespace-pre-wrap break-words">{message.text}</p>
                             )}
-                            <span className={`flex shrink-0 items-center gap-1 self-end whitespace-nowrap text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
-                              {formatMessageTime(message.clientCreatedAt)}
-                              {message.isMine && (
-                                <CheckCheck
-                                  aria-label={message.readAt ? "Leído" : "Enviado"}
-                                  className={`size-3.5 ${message.readAt ? "text-sky-500" : ""}`}
-                                />
-                              )}
-                            </span>
+                            {image ? (
+                              <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-3 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2.5 pb-2 pt-8 text-[11px] text-white">
+                                <a
+                                  aria-label={`Descargar imagen, ${formatImageSize(image.sizeBytes)}`}
+                                  className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 font-medium transition hover:bg-black/25"
+                                  download={`jchat-${message.messageId}.jpg`}
+                                  href={image.dataUrl}
+                                >
+                                  <Download aria-hidden="true" className="size-3.5" />
+                                  <span>HD ({formatImageSize(image.sizeBytes)})</span>
+                                </a>
+                                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap drop-shadow">
+                                  {formatMessageTime(message.clientCreatedAt)}
+                                  {message.isMine && (
+                                    <CheckCheck
+                                      aria-label={message.readAt ? "Leído" : "Enviado"}
+                                      className={`size-3.5 ${message.readAt ? "text-sky-300" : ""}`}
+                                    />
+                                  )}
+                                </span>
+                              </div>
+                            ) : (
+                              <span className={`flex shrink-0 items-center gap-1 self-end whitespace-nowrap text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
+                                {formatMessageTime(message.clientCreatedAt)}
+                                {message.isMine && (
+                                  <CheckCheck
+                                    aria-label={message.readAt ? "Leído" : "Enviado"}
+                                    className={`size-3.5 ${message.readAt ? "text-sky-500" : ""}`}
+                                  />
+                                )}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>

@@ -2,6 +2,7 @@ export type WebMessagePayload = {
   messageType: "TEXT" | "IMAGE";
   text: string;
   imageDataUrl?: string;
+  imageSizeBytes?: number;
 };
 
 export const WEB_IMAGE_PLACEHOLDER = "[Imagen]";
@@ -30,12 +31,14 @@ export function decodeWebMessagePayload(payloadBase64: string): WebMessagePayloa
     && jpegBytes[1] === 0xd8
     && jpegBytes[jpegBytes.length - 2] === 0xff
     && jpegBytes[jpegBytes.length - 1] === 0xd9;
+  const isValidImage = isJpeg && jpegBytes.length <= maxImageBytes;
 
   return {
     messageType: "IMAGE",
     text: WEB_IMAGE_PLACEHOLDER,
-    imageDataUrl: isJpeg && jpegBytes.length <= maxImageBytes
+    imageDataUrl: isValidImage
       ? `data:image/jpeg;base64,${btoa(imageBinary)}`
       : undefined,
+    imageSizeBytes: isValidImage ? jpegBytes.length : undefined,
   };
 }
