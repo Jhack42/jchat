@@ -646,14 +646,19 @@ private fun AuthenticatedJChatApp(
     val application = context.applicationContext as JChatApplication
     val callManager = remember(application, activeAccountId) {
         application.callManagerForAccount(activeAccountId)
-            ?: CallManager(application, appViewModel) { manager ->
-                JChatCallForegroundService.start(
-                    application,
-                    manager,
-                    appViewModel,
-                    activeAccountId
-                )
-            }
+            ?: CallManager(
+                context = application,
+                signaling = appViewModel,
+                onCallSessionStarting = { manager ->
+                    JChatCallForegroundService.start(
+                        application,
+                        manager,
+                        appViewModel,
+                        activeAccountId
+                    )
+                },
+                onIncomingCallMissed = appViewModel::recordMissedCall
+            )
     }
     val callState by callManager.state.collectAsState()
     val activeCallSignal by appViewModel.activeCallSignal.collectAsState()

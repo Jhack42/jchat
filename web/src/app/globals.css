@@ -188,3 +188,20 @@
 	-ms-overflow-style: none;
 	scrollbar-width: none;
 }
+
+.chat-wallpaper {
+	background-color: #efeae2;
+	background-image:
+		radial-gradient(circle at 16px 16px, transparent 0 9px, rgb(82 92 86 / 8%) 9.5px 10px, transparent 10.5px),
+		radial-gradient(circle at 48px 48px, transparent 0 17px, rgb(82 92 86 / 7%) 17.5px 18px, transparent 18.5px),
+		repeating-linear-gradient(45deg, transparent 0 31px, rgb(82 92 86 / 4%) 32px 33px, transparent 34px 65px);
+	background-size: 64px 64px, 96px 96px, 88px 88px;
+}
+
+.dark .chat-wallpaper {
+	background-color: #0b141a;
+	background-image:
+		radial-gradient(circle at 16px 16px, transparent 0 9px, rgb(174 186 193 / 9%) 9.5px 10px, transparent 10.5px),
+		radial-gradient(circle at 48px 48px, transparent 0 17px, rgb(174 186 193 / 8%) 17.5px 18px, transparent 18.5px),
+		repeating-linear-gradient(45deg, transparent 0 31px, rgb(174 186 193 / 5%) 32px 33px, transparent 34px 65px);
+}

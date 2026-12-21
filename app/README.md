@@ -221,7 +221,10 @@ la pantalla conserva un diagnóstico copiable en vez de cerrar como si el otro
 dispositivo hubiera dejado de sonar. No se garantiza después de «Forzar detención»;
 el acceso a pantalla
 completa puede estar restringido y, en ese caso, Android muestra la notificación
-normal. JChat todavía no soporta poner una llamada en espera: si Telecom solicita
+normal. Si una llamada entrante termina sin responder, el chat del destinatario
+registra localmente una tarjeta «Llamada perdida» con una acción para copiar el
+diagnóstico de ese dispositivo; el diagnóstico no se envía al otro participante.
+JChat todavía no soporta poner una llamada en espera: si Telecom solicita
 esa transición, la llamada se finaliza para evitar transmitir audio mientras
 Android la considera inactiva.
 

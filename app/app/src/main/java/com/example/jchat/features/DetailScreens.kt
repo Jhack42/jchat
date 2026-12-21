@@ -1274,27 +1274,32 @@ internal fun CallScreen(
                 Button(onClick = onBack) { Text("Cerrar") }
             }
             incoming && callState?.status == CallUiStatus.INCOMING_RINGING -> {
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Button(
-                        onClick = callManager::rejectIncoming,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F)
-                        ),
-                        modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
-                    ) {
-                        Text("Rechazar")
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Button(
+                            onClick = callManager::rejectIncoming,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F)
+                            ),
+                            modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
+                        ) {
+                            Text("Rechazar")
+                        }
+                        Button(
+                            onClick = {
+                                if (microphonePermission) callManager.acceptIncoming()
+                                else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = androidx.compose.ui.graphics.Color(0xFF2E7D32)
+                            ),
+                            modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
+                        ) {
+                            Text("Responder")
+                        }
                     }
-                    Button(
-                        onClick = {
-                            if (microphonePermission) callManager.acceptIncoming()
-                            else microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = androidx.compose.ui.graphics.Color(0xFF2E7D32)
-                        ),
-                        modifier = Modifier.height(56.dp).widthIn(min = 140.dp)
-                    ) {
-                        Text("Responder")
+                    TextButton(onClick = copyCallDiagnostic) {
+                        Text("Copiar diagnóstico del dispositivo")
                     }
                 }
             }

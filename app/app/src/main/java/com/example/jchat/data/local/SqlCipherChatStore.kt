@@ -2605,9 +2605,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun conversations(localAccountId: String? = null): List<LocalConversation> {
         val query = """
             SELECT c.conversation_id, c.title, c.kind, c.last_activity_at,
-                   (SELECT m.plaintext FROM messages m
-                    WHERE m.conversation_id = c.conversation_id
-                    ORDER BY m.client_created_at DESC LIMIT 1) AS last_message,
+                   COALESCE(
+                       (
+                           SELECT CASE WHEN call_log.created_at >= COALESCE(
+                               (SELECT MAX(m.client_created_at) FROM messages m
+                                WHERE m.conversation_id = c.conversation_id),
+                               0
+                           ) THEN 'Llamada perdida' END
+                           FROM call_logs call_log
+                           WHERE call_log.conversation_id = c.conversation_id
+                           ORDER BY call_log.created_at DESC
+                           LIMIT 1
+                       ),
+                       (SELECT m.plaintext FROM messages m
+                        WHERE m.conversation_id = c.conversation_id
+                        ORDER BY m.client_created_at DESC LIMIT 1)
+                   ) AS last_message,
                    c.peer_remote_user_id, c.peer_identity_id, c.peer_device_id,
                    c.persistence_mode,
                    c.e2ee_enabled, c.notifications_enabled,
@@ -3248,6 +3261,95 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         return messages.sortedByMessageOrder()
     }
 
+    fun saveMissedCall(
+        callId: String,
+        conversationId: String,
+        peerIdentityId: String,
+        createdAt: Long,
+        diagnostic: String
+    ): Boolean {
+        require(UUID.fromString(callId).toString() == callId) {
+            "El identificador de llamada no es válido."
+        }
+        require(UUID.fromString(peerIdentityId).toString() == peerIdentityId) {
+            "La identidad remota no es válida."
+        }
+        require(createdAt > 0) { "La fecha de la llamada no es válida." }
+        require(diagnostic.isNotBlank()) { "El diagnóstico de llamada está vacío." }
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val inserted = database.insertWithOnConflict(
+                "call_logs",
+                null,
+                ContentValues().apply {
+                    put("call_id", callId)
+                    put("conversation_id", conversationId)
+                    put("peer_identity_id", peerIdentityId)
+                    put("created_at", createdAt)
+                    put("diagnostic", diagnostic)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE
+            ) != -1L
+            if (inserted) {
+                database.execSQL(
+                    """
+                    UPDATE conversations
+                    SET last_activity_at = MAX(last_activity_at, ?)
+                    WHERE conversation_id = ?
+                    """.trimIndent(),
+                    arrayOf<Any>(createdAt, conversationId)
+                )
+            }
+            database.setTransactionSuccessful()
+            return inserted
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    fun callLogs(
+        conversationId: String,
+        localAccountId: String? = null
+    ): List<LocalCallLog> {
+        val accountFilter = if (localAccountId == null) "" else """
+            AND EXISTS (
+                SELECT 1 FROM conversations c
+                WHERE c.conversation_id = call_logs.conversation_id
+                  AND c.local_account_id = ?
+            )
+        """.trimIndent()
+        val arguments = if (localAccountId == null) {
+            arrayOf(conversationId)
+        } else {
+            arrayOf(conversationId, localAccountId)
+        }
+        return requireDatabase().rawQuery(
+            """
+            SELECT call_id, conversation_id, peer_identity_id, created_at, diagnostic
+            FROM call_logs
+            WHERE conversation_id = ?
+            $accountFilter
+            ORDER BY created_at, call_id
+            """.trimIndent(),
+            arguments
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        LocalCallLog(
+                            callId = cursor.getString(0),
+                            conversationId = cursor.getString(1),
+                            peerIdentityId = cursor.getString(2),
+                            createdAt = cursor.getLong(3),
+                            diagnostic = cursor.getString(4)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun imageAttachment(messageId: String): ByteArray? {
         val payload = requireDatabase().rawQuery(
             "SELECT encrypted_envelope FROM messages WHERE message_id = ?",
@@ -3604,6 +3706,16 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            22 -> {
+                database.beginTransaction()
+                try {
+                    createCallLogs(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -3617,6 +3729,29 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createCallAccessRules(database)
         createHistoryMessageChangeLog(database)
         createHistoryTransferTables(database)
+        createCallLogs(database)
+    }
+
+    private fun createCallLogs(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS call_logs (
+                call_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL
+                    REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                peer_identity_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                diagnostic TEXT NOT NULL,
+                PRIMARY KEY (conversation_id, call_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS call_logs_conversation_time
+            ON call_logs(conversation_id, created_at)
+            """.trimIndent()
+        )
     }
 
     private fun createHistoryMessageChangeLog(database: SQLiteDatabase) {
@@ -4281,7 +4416,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 22
+        const val DATABASE_VERSION = 23
         const val HISTORY_CHANGE_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1000
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"
@@ -4379,6 +4514,21 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     delivery_state IN ('PENDING', 'SENDING', 'QUEUED', 'SENT', 'DELIVERED', 'FAILED')
                 )
             )
+            """.trimIndent(),
+            """
+            CREATE TABLE call_logs (
+                call_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL
+                    REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                peer_identity_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                diagnostic TEXT NOT NULL,
+                PRIMARY KEY (conversation_id, call_id)
+            )
+            """.trimIndent(),
+            """
+            CREATE INDEX call_logs_conversation_time
+            ON call_logs(conversation_id, created_at)
             """.trimIndent(),
             """
             CREATE UNIQUE INDEX messages_operation_id ON messages(operation_id)

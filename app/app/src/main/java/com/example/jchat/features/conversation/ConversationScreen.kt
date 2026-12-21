@@ -84,6 +84,7 @@ import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.LocalFileTransfer
+import com.example.jchat.data.local.LocalCallLog
 import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.LocalSticker
 import com.example.jchat.data.local.LocalGif
@@ -121,13 +122,15 @@ fun ConversationScreen(
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val messages by viewModel.messages.collectAsState()
+    val callLogs by viewModel.callLogs.collectAsState()
     val conversations by viewModel.conversations.collectAsState()
     val fileTransfers by viewModel.fileTransfers.collectAsState()
     val fileTransferProgress by viewModel.fileTransferProgress.collectAsState()
-    val conversationTimeline = remember(messages, fileTransfers) {
+    val conversationTimeline = remember(messages, fileTransfers, callLogs) {
         buildList<ConversationTimelineEntry> {
             fileTransfers.forEach { add(ConversationTimelineEntry.Transfer(it)) }
             messages.forEach { add(ConversationTimelineEntry.Message(it)) }
+            callLogs.forEach { add(ConversationTimelineEntry.CallLog(it)) }
         }.sortedWith(
             compareBy<ConversationTimelineEntry> { it.timestamp }
                 .thenBy { it.priority }
@@ -330,6 +333,7 @@ fun ConversationScreen(
     }
     LaunchedEffect(id) {
         viewModel.loadMessages(id)
+        viewModel.loadCallLogs(id)
         viewModel.loadFileTransfers(id)
         viewModel.loadStickers(id)
         viewModel.loadGifs(id)
@@ -635,6 +639,12 @@ fun ConversationScreen(
                                     selectedMessageIds = selectedMessageIds + message.id
                                 }
                             }
+                        )
+                    }
+                    is ConversationTimelineEntry.CallLog -> {
+                        CallLogRow(
+                            callLog = entry.callLog,
+                            onCallBack = { onStartCall(false) }
                         )
                     }
                 }
@@ -944,6 +954,78 @@ private fun DeleteSelectedMessagesDialog(
 }
 
 @Composable
+private fun CallLogRow(
+    callLog: LocalCallLog,
+    onCallBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Column(Modifier.widthIn(max = 340.dp)) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onCallBack),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.errorContainer
+                    ) {
+                        MaterialSymbol(
+                            "call_missed",
+                            Modifier.padding(9.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                    Column(
+                        Modifier.weight(1f).padding(start = 11.dp)
+                    ) {
+                        Text(
+                            "Llamada perdida",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "Toca para volver a llamar.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        DateFormat.getTimeInstance(DateFormat.SHORT)
+                            .format(Date(callLog.createdAt)),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            TextButton(
+                onClick = {
+                    clipboardManager.setText(AnnotatedString(callLog.diagnostic))
+                    Toast.makeText(
+                        context,
+                        "Diagnóstico del dispositivo B copiado",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                MaterialSymbol("content_copy", color = MaterialTheme.colorScheme.primary)
+                Text("Copiar diagnóstico")
+            }
+        }
+    }
+}
+
+@Composable
 @OptIn(ExperimentalFoundationApi::class)
 private fun MessageRow(
     message: LocalMessage,
@@ -1166,6 +1248,12 @@ private sealed interface ConversationTimelineEntry {
     data class Message(val message: LocalMessage) : ConversationTimelineEntry {
         override val timestamp = message.clientCreatedAt.takeIf { it > 0 } ?: message.createdAt
         override val key = "message-${message.id}"
+        override val priority = 1
+    }
+
+    data class CallLog(val callLog: LocalCallLog) : ConversationTimelineEntry {
+        override val timestamp = callLog.createdAt
+        override val key = "call-${callLog.callId}"
         override val priority = 1
     }
 }

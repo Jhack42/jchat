@@ -83,6 +83,14 @@ data class LocalMessage(
     val isDeletedForEveryone: Boolean = false
 )
 
+data class LocalCallLog(
+    val callId: String,
+    val conversationId: String,
+    val peerIdentityId: String,
+    val createdAt: Long,
+    val diagnostic: String
+)
+
 data class StoredImageAttachment(
     val message: LocalMessage,
     val sizeBytes: Long

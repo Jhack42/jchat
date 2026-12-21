@@ -4,6 +4,15 @@ import Link from "next/link";
 import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTransitionRouter } from "next-view-transitions";
+import {
+  ArrowLeft,
+  CheckCheck,
+  MessageCircleMore,
+  MoreVertical,
+  Paperclip,
+  Search,
+  Smile,
+} from "lucide-react";
 import type { AuthenticatedUser } from "@/types/auth";
 import { LogoutButton } from "@/components/layout/LogoutButton";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
@@ -80,6 +89,26 @@ function getInitials(name: string) {
     .toUpperCase();
 }
 
+function formatMessageTime(timestamp: number) {
+  return new Intl.DateTimeFormat("es", {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(timestamp));
+}
+
+function formatConversationTime(timestamp: number) {
+  const date = new Date(timestamp);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return formatMessageTime(timestamp);
+  if (date.toDateString() === yesterday.toDateString()) return "Ayer";
+  return new Intl.DateTimeFormat("es", {
+    day: "numeric",
+    month: "short",
+  }).format(date);
+}
+
 export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const router = useTransitionRouter();
   const [androidDevices, setAndroidDevices] = useState<Array<{
@@ -93,9 +122,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [realtimeError, setRealtimeError] = useState<string | null>(null);
   const [chatLoadError, setChatLoadError] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState("");
+  const [conversationSearch, setConversationSearch] = useState("");
+  const [conversationFilter, setConversationFilter] = useState<"all" | "direct" | "group">("all");
   const [conversations, setConversations] = useState<PersistedWebConversation[]>([]);
   const [allMessages, setAllMessages] = useState<PersistedWebMessage[]>([]);
   const [draft, setDraft] = useState("");
+  const [messageSearch, setMessageSearch] = useState("");
+  const [messageSearchOpen, setMessageSearchOpen] = useState(false);
+  const [conversationToolsOpen, setConversationToolsOpen] = useState(false);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [historyTransferStatus, setHistoryTransferStatus] = useState<string | null>(null);
   const [historyTransferBusy, setHistoryTransferBusy] = useState(false);
@@ -165,6 +200,25 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     }
     return latest;
   }, [allMessages]);
+  const visibleConversations = useMemo(() => {
+    const query = conversationSearch.trim().toLocaleLowerCase();
+    return conversations.filter((conversation) => {
+      if (conversationFilter === "direct" && conversation.kind !== "DIRECT") return false;
+      if (conversationFilter === "group" && conversation.kind !== "GROUP") return false;
+      if (!query) return true;
+      const title = conversation.title.trim() || conversation.peerIdentityId || "Chat";
+      const preview = lastMessages.get(conversation.conversationId)?.text ?? "";
+      return `${title} ${conversation.peerIdentityId ?? ""} ${preview}`
+        .toLocaleLowerCase()
+        .includes(query);
+    });
+  }, [conversationFilter, conversationSearch, conversations, lastMessages]);
+  const visibleMessages = useMemo(() => {
+    const query = messageSearch.trim().toLocaleLowerCase();
+    return query
+      ? messages.filter((message) => message.text.toLocaleLowerCase().includes(query))
+      : messages;
+  }, [messageSearch, messages]);
 
   useEffect(() => {
     const realtime = getWebRealtimeClient();
@@ -741,7 +795,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
   return (
     <div className="flex h-[100dvh] min-h-[480px] overflow-hidden bg-[#f0f2f5] text-slate-900 dark:bg-[#0b141a] dark:text-[#e9edef]">
-      <aside className="hidden w-[62px] shrink-0 flex-col items-center border-r border-slate-200 bg-white py-3 dark:border-[#26343b] dark:bg-[#202c33] sm:flex">
+      <aside className="hidden w-[62px] shrink-0 flex-col items-center border-r border-slate-200 bg-white py-3 dark:border-[#26343b] dark:bg-[#1f2c33] sm:flex">
         <Link
           aria-label="Ir a chats"
           className="mb-5 flex size-10 items-center justify-center rounded-full shadow-lg shadow-black/20"
@@ -809,12 +863,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       <div className="flex min-w-0 flex-1">
         <section
           aria-label="Conversaciones"
-          className="flex w-full min-w-0 flex-col border-r border-slate-200 bg-white sm:w-[360px] sm:shrink-0 lg:w-[420px] dark:border-[#26343b] dark:bg-[#111b21]"
+          className={`${mobileChatOpen ? "hidden" : "flex"} w-full min-w-0 flex-col border-r border-slate-200 bg-white sm:flex sm:w-[360px] sm:shrink-0 lg:w-[420px] dark:border-[#26343b] dark:bg-[#111b21]`}
         >
-          <header className="flex h-16 shrink-0 items-center justify-between px-5">
+          <header className="flex h-[68px] shrink-0 items-center justify-between px-5">
             <Link
               aria-label="JChat, chats"
-              className="flex items-center"
+              className="flex items-center gap-3"
               href="/"
             >
               <Image
@@ -824,6 +878,9 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 src="/img/logo.png"
                 width={36}
               />
+              <span className="text-xl font-semibold tracking-tight text-slate-900 dark:text-[#e9edef]">
+                JChat
+              </span>
             </Link>
             <div className="flex items-center gap-2">
               {isAdmin && (
@@ -844,14 +901,50 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               >
                 <Icon name="plus" className="size-5" />
               </Link>
-              <span
-                aria-hidden="true"
-                className="flex size-9 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1]"
+              <button
+                aria-label="Más opciones"
+                className="flex size-9 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#202c33]"
+                type="button"
               >
                 <Icon name="more" className="size-5" />
-              </span>
+              </button>
             </div>
           </header>
+
+          <div className="space-y-3 px-4 pb-3">
+            <label className="flex h-10 items-center gap-3 rounded-lg bg-slate-100 px-3 text-slate-500 focus-within:ring-1 focus-within:ring-emerald-500 dark:bg-[#202c33] dark:text-[#8696a0]">
+              <Search aria-hidden="true" className="size-[18px] shrink-0" />
+              <input
+                aria-label="Buscar conversaciones"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-slate-800 outline-none placeholder:text-slate-500 dark:text-[#e9edef] dark:placeholder:text-[#8696a0]"
+                onChange={(event) => setConversationSearch(event.target.value)}
+                placeholder="Buscar o iniciar un chat"
+                type="search"
+                value={conversationSearch}
+              />
+            </label>
+            <div aria-label="Filtrar conversaciones" className="hide-scrollbar flex gap-2 overflow-x-auto">
+              {([
+                ["all", "Todos"],
+                ["direct", "Personas"],
+                ["group", "Grupos"],
+              ] as const).map(([filter, label]) => (
+                <button
+                  aria-pressed={conversationFilter === filter}
+                  className={`shrink-0 rounded-full border px-3 py-1.5 text-xs transition ${
+                    conversationFilter === filter
+                      ? "border-emerald-200 bg-emerald-50 font-medium text-emerald-800 dark:border-[#005c4b] dark:bg-[#005c4b] dark:text-[#d9fdd3]"
+                      : "border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-[#374248] dark:text-[#aebac1] dark:hover:bg-[#202c33]"
+                  }`}
+                  key={filter}
+                  onClick={() => setConversationFilter(filter)}
+                  type="button"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
 
           {(chatLoadError || identityLoadError || realtimeError) && (
             <div
@@ -883,35 +976,54 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           )}
 
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-slate-200 dark:border-[#26343b]">
-            {conversations.map((conversation) => {
+            {visibleConversations.map((conversation) => {
               const latest = lastMessages.get(conversation.conversationId);
               const title = conversation.title.trim() || conversation.peerIdentityId || "Chat";
+              const activityAt = latest?.clientCreatedAt ?? conversation.lastActivityAt;
               return (
                 <button
                   aria-current={conversationId === conversation.conversationId ? "true" : undefined}
                   className={`flex w-full items-center gap-3 border-b border-slate-100 px-4 py-3 text-left transition dark:border-[#26343b] ${
                     conversationId === conversation.conversationId
                       ? "bg-slate-100 dark:bg-[#2a3942]"
-                      : "hover:bg-slate-50 dark:hover:bg-[#202c33]"
+                      : "hover:bg-slate-50 dark:hover:bg-[#20252a]"
                   }`}
                   key={conversation.conversationId}
-                  onClick={() => setConversationId(conversation.conversationId)}
+                  onClick={() => {
+                    setConversationId(conversation.conversationId);
+                    setMobileChatOpen(true);
+                  }}
                   type="button"
                 >
-                  <span className="flex size-11 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#005c4b] dark:text-[#d9fdd3]">
+                  <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
                     {getInitials(title)}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-slate-900 dark:text-[#e9edef]">
-                      {title}
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="block truncate text-sm font-medium text-slate-900 dark:text-[#e9edef]">
+                        {title}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-slate-500 dark:text-[#8696a0]">
+                        {formatConversationTime(activityAt)}
+                      </span>
                     </span>
-                    <span className="mt-1 block truncate text-xs text-slate-500 dark:text-[#8696a0]">
-                      {latest?.text ?? ""}
+                    <span className="mt-1 flex min-w-0 items-center gap-1">
+                      {latest?.isMine && (
+                        <CheckCheck aria-label="Enviado" className="size-3.5 shrink-0 text-sky-500" />
+                      )}
+                      <span className="block truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                        {latest?.text ?? (conversation.kind === "GROUP" ? "Grupo" : "Inicia una conversación")}
+                      </span>
                     </span>
                   </span>
                 </button>
               );
             })}
+            {visibleConversations.length === 0 && (
+              <p className="px-5 py-10 text-center text-sm text-slate-500 dark:text-[#8696a0]">
+                {conversationSearch ? "No se encontraron conversaciones." : "Aún no hay conversaciones."}
+              </p>
+            )}
           </div>
 
           <div className="hidden items-center justify-center gap-2 border-t border-slate-200 px-3 py-3 text-[11px] text-slate-500 dark:border-[#26343b] dark:text-[#8696a0] lg:flex">
@@ -946,98 +1058,195 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
 
         <section
           aria-label="Área de conversación"
-          className="relative hidden min-w-0 flex-1 flex-col overflow-hidden bg-[#f0f2f5] sm:flex dark:bg-[#0b141a]"
+          className={`${mobileChatOpen ? "flex" : "hidden"} relative min-w-0 flex-1 flex-col overflow-hidden bg-[#f0f2f5] sm:flex dark:bg-[#0b141a]`}
         >
-          <div className="pointer-events-none absolute inset-0 opacity-[0.08] [background-image:radial-gradient(#64748b_0.7px,transparent_0.7px)] [background-size:22px_22px] dark:opacity-[0.12] dark:[background-image:radial-gradient(#91a4ad_0.7px,transparent_0.7px)]" />
-          <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-5 dark:border-[#26343b] dark:bg-[#202c33]">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
-                {selectedConversation?.title.trim()
-                  || selectedConversation?.peerIdentityId
-                  || "Chats"}
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-[#8696a0]">
-                {selectedConversation?.kind === "GROUP"
-                  ? "Grupo"
-                  : selectedConversation?.peerIdentityId ?? ""}
-              </p>
+          <div className="chat-wallpaper pointer-events-none absolute inset-0" />
+          <header className="relative z-10 flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 dark:border-[#26343b] dark:bg-[#202c33] sm:px-5">
+            <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+              <button
+                aria-label="Volver a conversaciones"
+                className="flex size-9 shrink-0 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#374248] sm:hidden"
+                onClick={() => setMobileChatOpen(false)}
+                type="button"
+              >
+                <ArrowLeft aria-hidden="true" className="size-5" />
+              </button>
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
+                {selectedConversation
+                  ? getInitials(selectedConversation.title.trim() || selectedConversation.peerIdentityId || "Chat")
+                  : <MessageCircleMore aria-hidden="true" className="size-5" />}
+              </span>
+              <div className="min-w-0">
+                <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-[#e9edef]">
+                  {selectedConversation?.title.trim()
+                    || selectedConversation?.peerIdentityId
+                    || "Selecciona un chat"}
+                </h2>
+                <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-[#8696a0]">
+                  {selectedConversation?.kind === "GROUP"
+                    ? `${selectedConversation.members?.length ?? 0} participantes`
+                    : selectedConversation?.peerIdentityId ?? "Tus conversaciones"}
+                </p>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              {androidDevices.length > 1 && (
-                <select
-                  aria-label="Dispositivo Android"
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
-                  value={targetDeviceId}
-                  onChange={(event) => setTargetDeviceId(event.target.value)}
-                >
-                  {androidDevices.map((device) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.name}
-                    </option>
-                  ))}
-                </select>
-              )}
+            <div className="flex shrink-0 items-center gap-1 sm:gap-2">
               <button
-                aria-label="Copiar diagnóstico del proceso de transferencia"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium dark:border-[#374248]"
-                onClick={() => void copyTransferDiagnostics()}
-                title="Copiar proceso de transferencia"
+                aria-label={messageSearchOpen ? "Cerrar búsqueda de mensajes" : "Buscar mensajes"}
+                className={`flex size-9 items-center justify-center rounded-full transition hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#374248] ${messageSearchOpen ? "text-emerald-700 dark:text-[#00a884]" : "text-slate-600"}`}
+                onClick={() => {
+                  setMessageSearchOpen((open) => !open);
+                  setMessageSearch("");
+                }}
+                title="Buscar mensajes"
                 type="button"
               >
-                <Icon name="copy" className="size-4" />
-                <span>{diagnosticCopied ? "Copiado" : "Copiar proceso"}</span>
+                <Search aria-hidden="true" className="size-[18px]" />
               </button>
               <button
-                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium disabled:opacity-50 dark:border-[#374248]"
-                disabled={!identityId || !targetDeviceId || historyTransferBusy}
-                onClick={requestHistoryTransfer}
+                aria-label="Más opciones de conversación"
+                aria-expanded={conversationToolsOpen}
+                className="flex size-9 items-center justify-center rounded-full text-slate-600 transition hover:bg-slate-100 dark:text-[#aebac1] dark:hover:bg-[#374248]"
+                onClick={() => setConversationToolsOpen((open) => !open)}
+                title="Más opciones"
                 type="button"
               >
-                Importar historial
+                <MoreVertical aria-hidden="true" className="size-[18px]" />
               </button>
-              {historyTransferBusy && historyTransferId && (
+              {conversationToolsOpen && (
+                <div className="absolute right-3 top-14 z-30 w-64 space-y-2 rounded-xl border border-slate-200 bg-white p-3 shadow-xl dark:border-[#374248] dark:bg-[#233138]">
+                  {androidDevices.length > 1 && (
+                    <select
+                      aria-label="Dispositivo Android"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
+                      value={targetDeviceId}
+                      onChange={(event) => setTargetDeviceId(event.target.value)}
+                    >
+                      {androidDevices.map((device) => (
+                        <option key={device.deviceId} value={device.deviceId}>
+                          {device.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    className="w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-[#d1d7db] dark:hover:bg-[#2a3942]"
+                    onClick={() => void copyTransferDiagnostics()}
+                    type="button"
+                  >
+                    {diagnosticCopied ? "Proceso copiado" : "Copiar proceso de transferencia"}
+                  </button>
+                  <button
+                    className="w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:text-[#d1d7db] dark:hover:bg-[#2a3942]"
+                    disabled={!identityId || !targetDeviceId || historyTransferBusy}
+                    onClick={() => {
+                      setConversationToolsOpen(false);
+                      void requestHistoryTransfer();
+                    }}
+                    type="button"
+                  >
+                    Importar historial
+                  </button>
+                  {historyTransferBusy && historyTransferId && (
                 <button
-                  className="rounded-lg border border-red-300 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900 dark:text-red-300"
+                  className="w-full rounded-lg px-3 py-2 text-left text-xs font-medium text-red-700 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950/30"
                   onClick={cancelHistoryTransfer}
                   type="button"
                 >
                   Cancelar
                 </button>
               )}
+                </div>
+              )}
             </div>
           </header>
           <div className="relative z-10 flex min-h-0 flex-1 flex-col">
-            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+            {messageSearchOpen && (
+              <label className="relative z-10 flex shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-5 py-2 dark:border-[#26343b] dark:bg-[#202c33]">
+                <Search aria-hidden="true" className="size-4 text-slate-500 dark:text-[#8696a0]" />
+                <input
+                  aria-label="Buscar en esta conversación"
+                  className="min-w-0 flex-1 bg-transparent py-1 text-sm outline-none placeholder:text-slate-500 dark:text-[#e9edef] dark:placeholder:text-[#8696a0]"
+                  onChange={(event) => setMessageSearch(event.target.value)}
+                  placeholder="Buscar en esta conversación"
+                  type="search"
+                  value={messageSearch}
+                />
+              </label>
+            )}
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
               {selectedConversation && (
                 <div className="mx-auto flex max-w-3xl flex-col gap-2">
-                  {messages.map((message) => (
+                  {visibleMessages.map((message) => (
                     <div
                       key={message.operationId}
                       className={`flex ${message.isMine ? "justify-end" : "justify-start"}`}
                     >
                       <div
-                        className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm ${
+                        className={`max-w-[88%] rounded-2xl px-3.5 py-2 text-sm shadow-sm sm:max-w-[75%] ${
                           message.isMine
-                            ? "bg-[#00a884] text-[#062e25]"
-                            : "bg-white text-slate-900 shadow-sm dark:bg-[#202c33] dark:text-[#e9edef]"
+                            ? "rounded-tr-md bg-[#d9fdd3] text-[#111b21] dark:bg-[#005c4b] dark:text-[#e9edef]"
+                            : "rounded-tl-md bg-white text-slate-900 dark:bg-[#202c33] dark:text-[#e9edef]"
                         }`}
                       >
-                        {message.text}
+                        <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                        <span className={`mt-1 flex items-center justify-end gap-1 text-[10px] ${message.isMine ? "text-slate-500 dark:text-[#aebac1]" : "text-slate-500 dark:text-[#8696a0]"}`}>
+                          {formatMessageTime(message.clientCreatedAt)}
+                          {message.isMine && (
+                            <CheckCheck
+                              aria-label={message.readAt ? "Leído" : "Enviado"}
+                              className={`size-3.5 ${message.readAt ? "text-sky-500" : ""}`}
+                            />
+                          )}
+                        </span>
                       </div>
                     </div>
                   ))}
                   <div ref={messagesEndRef} />
                 </div>
               )}
+              {selectedConversation && messageSearch && visibleMessages.length === 0 && (
+                <p className="mx-auto mt-8 max-w-sm rounded-lg bg-white/80 px-4 py-3 text-center text-sm text-slate-600 dark:bg-[#202c33]/90 dark:text-[#aebac1]">
+                  No se encontraron mensajes con ese texto.
+                </p>
+              )}
+              {!selectedConversation && (
+                <div className="mx-auto mt-12 max-w-sm rounded-xl bg-white/90 p-6 text-center shadow-sm dark:bg-[#202c33]/90">
+                  <span className="mx-auto flex size-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-800 dark:bg-[#005c4b] dark:text-[#d9fdd3]">
+                    <MessageCircleMore aria-hidden="true" className="size-6" />
+                  </span>
+                  <p className="mt-4 text-base font-medium text-slate-800 dark:text-[#e9edef]">
+                    Tus conversaciones, en un solo lugar
+                  </p>
+                  <p className="mt-1 text-sm text-slate-500 dark:text-[#8696a0]">
+                    Selecciona un chat para empezar a conversar.
+                  </p>
+                </div>
+              )}
             </div>
             {selectedConversation && (
               <form
-                className="flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33]"
+                className="relative z-10 flex shrink-0 items-end gap-2 border-t border-slate-200 bg-slate-50 p-3 dark:border-[#26343b] dark:bg-[#202c33] sm:gap-3 sm:px-5 sm:py-3"
                 onSubmit={(event) => {
                   event.preventDefault();
                   sendDraft();
                 }}
               >
+                <button
+                  aria-label="Adjuntar archivo (no disponible)"
+                  className="mb-1 hidden size-9 shrink-0 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1] sm:flex"
+                  disabled
+                  type="button"
+                >
+                  <Paperclip aria-hidden="true" className="size-5" />
+                </button>
+                <button
+                  aria-label="Emojis (no disponible)"
+                  className="mb-1 hidden size-9 shrink-0 items-center justify-center rounded-full text-slate-500 dark:text-[#aebac1] sm:flex"
+                  disabled
+                  type="button"
+                >
+                  <Smile aria-hidden="true" className="size-5" />
+                </button>
                 <textarea
                   aria-label="Mensaje"
                   className="max-h-32 min-h-11 flex-1 resize-none rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#374248] dark:bg-[#111b21] dark:text-[#e9edef]"
@@ -1055,7 +1264,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                 />
                 <button
                   aria-label="Enviar mensaje"
-                  className="flex size-11 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#00a884] text-[#062e25] transition hover:bg-[#06cf9c] disabled:cursor-not-allowed disabled:opacity-50"
                   disabled={!identityId || !selectedConversation.peerIdentityId
                     || !selectedConversation.peerDeviceId || !draft.trim()}
                   type="submit"

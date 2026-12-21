@@ -62,7 +62,8 @@ internal data class CallUiState(
 internal class CallManager(
     context: Context,
     private val signaling: CallSignalingClient,
-    private val onCallSessionStarting: (CallManager) -> Unit = {}
+    private val onCallSessionStarting: (CallManager) -> Unit = {},
+    private val onIncomingCallMissed: (CallSignal, String) -> Unit = { _, _ -> }
 ) : AutoCloseable, WebRtcClient.Listener {
     companion object {
         private const val HEARTBEAT_INTERVAL_MILLIS = 25_000L
@@ -552,7 +553,11 @@ internal class CallManager(
                 acknowledgeRemoteTermination(signal, "La llamada finalizó.")
             }
             CallEventType.CANCEL -> {
+                val missedIncomingCall = incoming && !accepted
                 acknowledgeRemoteTermination(signal, "La llamada fue cancelada.")
+                if (missedIncomingCall) {
+                    onIncomingCallMissed(signal, diagnosticReport())
+                }
             }
             CallEventType.TERMINATION_ACK -> {
                 if (current.status !in setOf(
@@ -574,7 +579,11 @@ internal class CallManager(
             }
             CallEventType.TIMEOUT -> {
                 recordDiagnostic("call_timeout", "invitationExpired=true")
+                val missedIncomingCall = incoming && !accepted
                 finish(CallUiStatus.ENDED, "La invitación expiró.")
+                if (missedIncomingCall) {
+                    onIncomingCallMissed(signal, diagnosticReport())
+                }
             }
             CallEventType.INVITATION_CANCELLED ->
                 finish(CallUiStatus.ENDED, "La llamada se respondió desde otro dispositivo.")

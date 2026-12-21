@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import android.util.Log
 import com.example.jchat.JChatApplication
 import com.example.jchat.data.local.LocalConversation
+import com.example.jchat.data.local.LocalCallLog
 import com.example.jchat.data.local.LocalFileTransfer
 import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.VideoCompressionMode
@@ -183,6 +184,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     val conversations: StateFlow<List<LocalConversation>> = _conversations.asStateFlow()
     private val _messages = MutableStateFlow<List<LocalMessage>>(emptyList())
     val messages: StateFlow<List<LocalMessage>> = _messages.asStateFlow()
+    private val _callLogs = MutableStateFlow<List<LocalCallLog>>(emptyList())
+    val callLogs: StateFlow<List<LocalCallLog>> = _callLogs.asStateFlow()
     private val _fileTransfers = MutableStateFlow<List<LocalFileTransfer>>(emptyList())
     val fileTransfers: StateFlow<List<LocalFileTransfer>> = _fileTransfers.asStateFlow()
     private val _fileTransferProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -269,6 +272,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         if (activeAccountId != accountId) {
             _activeCallSignal.value = null
             _messages.value = emptyList()
+            _callLogs.value = emptyList()
             _fileTransfers.value = emptyList()
             _fileTransferProgress.value = emptyMap()
             _fileTransferDiagnostics.value = emptyList()
@@ -294,6 +298,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         activeAccountId = accountId
         _activeCallSignal.value = null
         _messages.value = emptyList()
+        _callLogs.value = emptyList()
         _fileTransfers.value = emptyList()
         _fileTransferProgress.value = emptyMap()
         onlineRecipients.clear()
@@ -594,6 +599,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     fun loadMessages(conversationId: String) {
         activeConversationId = conversationId
         _messages.value = emptyList()
+        _callLogs.value = emptyList()
         _messageDeletionError.value = null
         messagesJob?.cancel()
         val revision = messagesRevision
@@ -601,6 +607,47 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             val loaded = requireNotNull(chatStore).messages(conversationId)
             if (activeConversationId == conversationId && messagesRevision == revision) {
                 _messages.value = loaded
+            }
+        }
+    }
+
+    fun loadCallLogs(conversationId: String) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val logs = requireNotNull(chatStore).callLogs(conversationId, accountId)
+            if (activeConversationId == conversationId && activeAccountId == accountId) {
+                _callLogs.value = logs
+            }
+        }
+    }
+
+    fun recordMissedCall(signal: CallSignal, diagnostic: String) {
+        val accountId = activeAccountId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val store = requireNotNull(chatStore)
+            val conversation = store.conversations(accountId).firstOrNull {
+                !it.group && it.peerIdentityId == signal.senderIdentityId
+            }
+            if (conversation == null) {
+                Log.w(
+                    TAG,
+                    "No se encontró el chat del contacto de la llamada perdida " +
+                        "callId=${signal.callId}."
+                )
+                return@launch
+            }
+            store.saveMissedCall(
+                callId = signal.callId,
+                conversationId = conversation.id,
+                peerIdentityId = signal.senderIdentityId,
+                createdAt = signal.createdAt,
+                diagnostic = diagnostic
+            )
+            if (activeAccountId == accountId) {
+                if (activeConversationId == conversation.id) {
+                    _callLogs.value = store.callLogs(conversation.id, accountId)
+                }
+                _conversations.value = visibleConversations(store, accountId)
             }
         }
     }
