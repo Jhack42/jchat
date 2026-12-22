@@ -46,6 +46,7 @@ import com.example.jchat.data.realtime.RealtimeInboundEvent
 import com.example.jchat.data.realtime.RealtimeConnectionState
 import com.example.jchat.data.realtime.RealtimePresenceClient
 import com.example.jchat.data.realtime.RealtimeSendResult
+import com.example.jchat.data.realtime.ContactNameEntry
 import com.example.jchat.data.realtime.CallEventType
 import com.example.jchat.data.realtime.CallKind
 import com.example.jchat.data.realtime.CallSignal
@@ -617,6 +618,11 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         serverOrigin: String,
         localName: String?
     ) {
+        val normalizedLocalName = localName?.trim()?.takeIf(String::isNotBlank)
+        require(
+            normalizedLocalName == null ||
+                (normalizedLocalName.length <= 120 && normalizedLocalName.none(Char::isISOControl))
+        ) { "El nombre guardado debe tener hasta 120 caracteres y no incluir controles." }
         val accountId = activeAccountId
             ?: error("No hay una cuenta activa para guardar el contacto.")
         val store = requireNotNull(chatStore) { "El almacenamiento local no está listo." }
@@ -631,11 +637,14 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 localAccountId = accountId,
                 serverOrigin = serverOrigin,
                 remoteUserId = remoteUserId,
-                localName = localName
+                localName = normalizedLocalName
             )
             visibleConversations(store, accountId)
         }
         if (activeAccountId == accountId) _conversations.value = updatedConversations
+        if (!publishLocalContactNamesSnapshot(UUID.randomUUID().toString())) {
+            Log.w(TAG, "El nombre local del contacto se guardó, pero no se sincronizó por Realtime.")
+        }
     }
 
     fun loadMessages(conversationId: String) {
@@ -3432,6 +3441,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     purgeSelfConversations(requireNotNull(chatStore), accountId)
                 }
                 publishCurrentProfileMetadata()
+                if (!publishLocalContactNamesSnapshot(UUID.randomUUID().toString())) {
+                    Log.w(TAG, "No se pudo republicar la lista de nombres guardados de contactos.")
+                }
                 requestKnownContactProfileMetadata()
                 resumeLocalHistoryTransfers()
                 resumeWebHistorySyncs()
@@ -3606,6 +3618,72 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             Log.w(TAG, "No se pudo publicar la actualización del nombre de usuario.", exception)
             false
         }
+    }
+
+    suspend fun syncProfileAfterDeviceLink(username: String): Boolean {
+        ensureLocalRealtimeIdentity()
+        val avatarMetadataSent = publishCurrentProfileMetadata()
+        val usernameSent = publishProfileUsername(username)
+        val contactNamesSent = publishLocalContactNamesSnapshot(UUID.randomUUID().toString())
+        return avatarMetadataSent && usernameSent && contactNamesSent
+    }
+
+    private suspend fun publishLocalContactNamesSnapshot(requestId: String): Boolean {
+        val accountId = activeAccountId ?: return false
+        val store = chatStore ?: return false
+        val contacts = withContext(Dispatchers.IO) {
+            store.conversations(accountId)
+                .asSequence()
+                .filterNot { it.group }
+                .mapNotNull { conversation ->
+                    val identityId = conversation.peerIdentityId
+                        ?.takeIf(String::isNotBlank)
+                        ?: return@mapNotNull null
+                    val localName = conversation.localContactName
+                        ?.trim()
+                        ?.takeIf(String::isNotBlank)
+                        ?: return@mapNotNull null
+                    ContactNameEntry(identityId, localName)
+                }
+                .distinctBy(ContactNameEntry::contactIdentityId)
+                .toList()
+        }
+        if (contacts.size > 1_000) {
+            Log.w(TAG, "No se sincronizaron los nombres locales: se excedió el límite de contactos.")
+            return false
+        }
+        return realtimeClient?.publishContactNamesSnapshot(requestId, contacts) == true
+    }
+
+    private suspend fun applyContactNamesSnapshot(
+        event: RealtimeInboundEvent.ContactNamesSyncState
+    ) {
+        val accountId = activeAccountId ?: return
+        if (event.ownerIdentityId != localIdentityId) return
+        val store = chatStore ?: return
+        val namesByIdentity = event.contacts.associate {
+            it.contactIdentityId.lowercase() to it.localName
+        }
+        val updatedConversations = withContext(Dispatchers.IO) {
+            store.conversations(accountId)
+                .filterNot { it.group }
+                .forEach { conversation ->
+                    val identityId = conversation.peerIdentityId ?: return@forEach
+                    val remoteUserId = conversation.remoteUserId ?: return@forEach
+                    val serverOrigin = conversation.routeServerOrigin ?: return@forEach
+                    val localName = namesByIdentity[identityId.lowercase()]
+                    if (conversation.localContactName != localName) {
+                        store.saveLocalContactName(
+                            localAccountId = accountId,
+                            serverOrigin = serverOrigin,
+                            remoteUserId = remoteUserId,
+                            localName = localName
+                        )
+                    }
+                }
+            visibleConversations(store, accountId)
+        }
+        if (activeAccountId == accountId) _conversations.value = updatedConversations
     }
 
     fun profileAvatarDiagnosticReport(
@@ -4807,6 +4885,17 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     is RealtimeInboundEvent.ProfileNameUpdated -> {
                         receiveProfileNameUpdate(event)
                     }
+                    is RealtimeInboundEvent.ContactNamesSyncRequest -> {
+                        if (event.requesterIdentityId == localIdentityId) {
+                            val sent = publishLocalContactNamesSnapshot(event.requestId)
+                            if (!sent) {
+                                Log.w(TAG, "No se pudo responder a la sincronización de nombres de contactos.")
+                            }
+                        }
+                    }
+                    is RealtimeInboundEvent.ContactNamesSyncState -> {
+                        applyContactNamesSnapshot(event)
+                    }
                     is RealtimeInboundEvent.ProfileAvatarPolicyResult -> {
                         recordProfileAvatarDiagnostic(
                             "respuesta_politica",
@@ -5202,17 +5291,17 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         }
     }
 
-    private suspend fun publishCurrentProfileMetadata() {
-        val signer = localProfileSigner() ?: return
+    private suspend fun publishCurrentProfileMetadata(): Boolean {
+        val signer = localProfileSigner() ?: return false
         val (identityRef, deviceKey) = signer
         try {
-            publishLocalProfilePolicy(identityRef, deviceKey)
+            val policySent = publishLocalProfilePolicy(identityRef, deviceKey)
             val store = requireNotNull(chatStore)
             var storedManifest = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
             if (storedManifest == null) {
-                val accountId = activeAccountId ?: return
-                val serverUrl = realtimeServerUrl ?: return
-                val remoteUserId = realtimeRemoteUserId ?: return
+                val accountId = activeAccountId ?: return false
+                val serverUrl = realtimeServerUrl ?: return false
+                val remoteUserId = realtimeRemoteUserId ?: return false
                 val localImage = localProfilePhotoStore?.metadata(serverUrl, remoteUserId)
                 updateLocalProfileManifest(
                     localImage,
@@ -5220,17 +5309,20 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 )
                 storedManifest = store.profileAvatarMetadata(identityRef, PROFILE_MANIFEST)
             }
-            storedManifest?.let { publishManifestWithCurrentSigner(it, identityRef, deviceKey) }
+            val manifestSent = storedManifest?.let {
+                publishManifestWithCurrentSigner(it, identityRef, deviceKey)
+            } ?: true
+            return policySent && manifestSent
         } finally {
             deviceKey.close()
         }
     }
 
-    private suspend fun publishLocalProfilePolicy() {
-        val signer = localProfileSigner() ?: return
+    private suspend fun publishLocalProfilePolicy(): Boolean {
+        val signer = localProfileSigner() ?: return false
         val (identityRef, deviceKey) = signer
         try {
-            publishLocalProfilePolicy(identityRef, deviceKey)
+            return publishLocalProfilePolicy(identityRef, deviceKey)
         } finally {
             deviceKey.close()
         }
@@ -5239,9 +5331,9 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private suspend fun publishLocalProfilePolicy(
         identityRef: String,
         deviceKey: StoredDeviceKey
-    ) {
-        val store = requireNotNull(chatStore)
-        val accountId = activeAccountId ?: return
+    ): Boolean {
+        val store = chatStore ?: return false
+        val accountId = activeAccountId ?: return false
         val previous = store.profileAvatarMetadata(identityRef, PROFILE_POLICY)
         val previousPolicy = previous?.let {
             ProfileAvatarProtocol.parsePolicy(JSONObject(it.payloadJson))
@@ -5295,6 +5387,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         if (!policySent) {
             Log.d(TAG, "La política de perfil quedó guardada para el próximo WebSocket.")
         }
+        return policySent
     }
 
     private suspend fun updateLocalProfileManifest(
@@ -5366,7 +5459,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         stored: StoredProfileAvatarMetadata,
         ownerIdentityRef: String,
         deviceKey: StoredDeviceKey
-    ) {
+    ): Boolean {
         val manifest = ProfileAvatarProtocol.parseManifest(JSONObject(stored.payloadJson)).copy(
             signingDeviceId = requireNotNull(deviceKey.deviceId),
             signingKeyId = deviceKey.keyId
@@ -5392,6 +5485,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         if (!manifestSent) {
             Log.d(TAG, "El manifiesto de perfil quedó guardado para el próximo WebSocket.")
         }
+        return manifestSent
     }
 
     private suspend fun requestKnownContactProfileMetadata() {

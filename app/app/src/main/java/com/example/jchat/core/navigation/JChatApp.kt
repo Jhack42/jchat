@@ -1018,6 +1018,7 @@ private fun AuthenticatedJChatApp(
                     serverUrl = serverUrl,
                     token = token,
                     historyTransferDiagnostics = historyTransferDiagnostics,
+                    onLinkedProfileSync = appViewModel::syncProfileAfterDeviceLink,
                     onBack = { navController.popBackStack() }
                 )
             }

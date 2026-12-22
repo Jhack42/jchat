@@ -12,6 +12,7 @@ import {
   pendingWebOperations,
   persistedHistoryBlocks,
   persistedConversations,
+  replacePersistedContactNames,
   persistedProfile,
   putPendingWebOperation,
   removePendingWebOperation,
@@ -23,6 +24,7 @@ import {
   type PersistedHistoryTransfer,
   type PersistedWebConversation,
   type PersistedWebMessage,
+  type PersistedWebContactName,
   type PersistedWebProfile,
   type PendingWebOperation,
 } from "./WebOperationStore";
@@ -82,6 +84,7 @@ const WEB_DEVICE_REGISTER_REQUEST = "/api/identities/web-device/register/request
 const WEB_DEVICE_REGISTER_CONFIRM = "/api/identities/web-device/register/confirm";
 const WEB_DEVICE_REALTIME_TOKEN = "/api/identities/web-device/realtime-token";
 const PUBLIC_USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,50}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 type ProfileSyncRequest = {
   ownerIdentityRef: string;
@@ -270,6 +273,19 @@ export class WebRealtimeClient {
       known_manifest_hash: knownManifestHash,
     }));
     return requestId;
+  }
+
+  requestContactNamesSync(): boolean {
+    if (
+      !this.identityId
+      || !this.deviceId
+      || this.socket?.readyState !== WebSocket.OPEN
+    ) return false;
+    this.socket.send(JSON.stringify({
+      type: "contact_names_sync_request",
+      request_id: crypto.randomUUID(),
+    }));
+    return true;
   }
 
   async rebindRevokedDevice(): Promise<void> {
@@ -678,6 +694,9 @@ export class WebRealtimeClient {
       }
       this.reconnectAttempt = 0;
       this.scheduleTokenRenewal(token.expiresAt);
+      if (!this.requestContactNamesSync()) {
+        console.error("[JChat realtime] No se pudo solicitar la sincronización de contactos.");
+      }
       void this.retryPendingOperations().catch((error: unknown) => {
         console.error("[JChat realtime] No se pudieron reintentar operaciones pendientes.", error);
       });
@@ -700,6 +719,11 @@ export class WebRealtimeClient {
           };
           if (parsed.type === "profile_name_updated") {
             this.receiveProfileNameUpdate(parsed);
+            return;
+          }
+          if (parsed.type === "contact_names_sync_request") return;
+          if (parsed.type === "contact_names_sync_state") {
+            await this.receiveContactNamesSyncState(parsed);
             return;
           }
           if (parsed.type === "profile_avatar_updated") {
@@ -916,6 +940,61 @@ export class WebRealtimeClient {
     if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
       window.dispatchEvent(new CustomEvent("jchat:profile-name-updated", {
         detail: event,
+      }));
+    }
+  }
+
+  private async receiveContactNamesSyncState(
+    event: Record<string, unknown>,
+  ): Promise<void> {
+    const identityId = this.identityId;
+    const deviceId = this.deviceId;
+    if (
+      !identityId
+      || !deviceId
+      || event.owner_identity_id !== identityId
+      || typeof event.request_id !== "string"
+      || !UUID_PATTERN.test(event.request_id)
+      || !Array.isArray(event.contacts)
+      || event.contacts.length > 1_000
+    ) {
+      throw new Error("La sincronización recibida de nombres guardados no es válida.");
+    }
+
+    const seenIdentityIds = new Set<string>();
+    const contacts: Array<Omit<PersistedWebContactName, "scopeKey">> =
+      event.contacts.map((entry: unknown) => {
+        if (!entry || typeof entry !== "object") {
+          throw new Error("Un nombre de contacto sincronizado no es válido.");
+        }
+        const contact = entry as Record<string, unknown>;
+        if (
+          typeof contact.contact_identity_id !== "string"
+          || !UUID_PATTERN.test(contact.contact_identity_id)
+          || typeof contact.local_name !== "string"
+          || contact.local_name.trim().length === 0
+          || contact.local_name.trim().length > 120
+          || /[\u0000-\u001f\u007f-\u009f]/u.test(contact.local_name)
+        ) {
+          throw new Error("Un nombre de contacto sincronizado no es válido.");
+        }
+        const contactIdentityId = contact.contact_identity_id.toLowerCase();
+        if (contactIdentityId === identityId.toLowerCase()
+          || seenIdentityIds.has(contactIdentityId)) {
+          throw new Error("La sincronización contiene un contacto duplicado o propio.");
+        }
+        seenIdentityIds.add(contactIdentityId);
+        return {
+          contactIdentityId,
+          localName: contact.local_name.trim(),
+        };
+      });
+
+    const scopeKey = `${identityId}:${deviceId}`;
+    await replacePersistedContactNames(scopeKey, contacts);
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent("jchat:contact-names-updated", {
+        detail: { ownerIdentityId: identityId, contacts },
       }));
     }
   }

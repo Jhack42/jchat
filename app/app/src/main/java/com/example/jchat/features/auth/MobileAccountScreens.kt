@@ -60,6 +60,7 @@ import com.example.jchat.data.auth.MobileAccountSession
 import com.example.jchat.data.auth.MobileRegistrationResult
 import com.example.jchat.data.auth.QrDeviceDetails
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 
@@ -495,6 +496,7 @@ fun LinkedDevicesScreen(
     serverUrl: String,
     token: String,
     historyTransferDiagnostics: List<String> = emptyList(),
+    onLinkedProfileSync: suspend (String) -> Boolean = { false },
     onBack: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -924,11 +926,10 @@ fun LinkedDevicesScreen(
                         } finally {
                             scanning = false
                         }
-
                         if (!approvalSucceeded) return@launch
                         scanning = true
                         var linkedDeviceAdded = false
-                        repeat(30) { attempt ->
+                        for (attempt in 0 until 30) {
                             if (attempt > 0) delay(500)
                             try {
                                 val refreshedDevices = JChatApi.linkedDevices(serverUrl, token)
@@ -937,9 +938,10 @@ fun LinkedDevicesScreen(
                                 }
                                 if (linkedDeviceAdded) {
                                     devices = refreshedDevices
-                                    feedback = "Dispositivo vinculado correctamente"
-                                    return@repeat
+                                    break
                                 }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
                             } catch (_: Exception) {
                                 // La sesión puede tardar unos momentos en aparecer.
                             }
@@ -947,6 +949,27 @@ fun LinkedDevicesScreen(
                         scanning = false
                         if (!linkedDeviceAdded) {
                             refresh += 1
+                            feedback = "El dispositivo fue aprobado, pero aún no aparece en la lista."
+                            return@launch
+                        }
+
+                        try {
+                            val profile = JChatApi.currentAccount(serverUrl, token)
+                                ?: throw IllegalStateException(
+                                    "No se pudieron cargar los datos de perfil de la cuenta."
+                                )
+                            feedback = if (onLinkedProfileSync(profile.username)) {
+                                "Dispositivo vinculado. Se enviaron el nombre, la foto y los nombres " +
+                                    "guardados de tus contactos."
+                            } else {
+                                "Dispositivo vinculado, pero no se pudo enviar el perfil ahora. " +
+                                    "Deja ambos dispositivos conectados e inténtalo de nuevo."
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (syncError: Exception) {
+                            feedback = "Dispositivo vinculado, pero falló la sincronización del perfil: " +
+                                (syncError.message ?: "error desconocido")
                         }
                     }
                 }) { Text("Vincular dispositivo") }

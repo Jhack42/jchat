@@ -6,6 +6,7 @@ import {
   openRealtimeDatabase,
   pendingWebOperations,
   persistedConversations,
+  persistedContactNames,
   persistedProfile,
   persistedMessages,
   putPersistedConversation,
@@ -399,6 +400,63 @@ describe("WebRealtimeClient lifecycle", () => {
       expect.objectContaining({
         type: "jchat:profile-name-updated",
         detail: expect.objectContaining({ username: "nombre_nuevo" }),
+      }),
+    );
+  });
+
+  it("solicita y persiste los nombres guardados solo para la identidad vinculada", async () => {
+    const identityId = "00000000-0000-4000-8000-000000000001";
+    const deviceId = "00000000-0000-4000-8000-000000000002";
+    const contactIdentityId = "00000000-0000-4000-8000-000000000003";
+    const requestId = "00000000-0000-4000-8000-000000000004";
+    const client = new WebRealtimeClient();
+    Object.assign(client, {
+      deviceId,
+      registerDevice: vi.fn(async () => {}),
+      getRealtimeToken: vi.fn(async () => ({
+        accessToken: "test-token",
+        expiresAt: Date.now() + 60_000,
+        identityId,
+        deviceId,
+      })),
+    });
+    await client.start();
+    const socket = MockWebSocket.instances.at(-1);
+    if (!socket) throw new Error("No se creó el WebSocket de prueba.");
+    socket.readyState = MockWebSocket.OPEN;
+
+    expect(client.requestContactNamesSync()).toBe(true);
+    expect(JSON.parse(socket.send.mock.calls[0][0])).toEqual({
+      type: "contact_names_sync_request",
+      request_id: expect.any(String),
+    });
+
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: "contact_names_sync_state",
+        request_id: requestId,
+        owner_identity_id: identityId,
+        contacts: [{
+          contact_identity_id: contactIdentityId,
+          local_name: "Mi contacto",
+        }],
+      }),
+    });
+
+    await vi.waitFor(async () => {
+      expect(await persistedContactNames(`${identityId}:${deviceId}`)).toEqual([{
+        scopeKey: `${identityId}:${deviceId}`,
+        contactIdentityId,
+        localName: "Mi contacto",
+      }]);
+    });
+    expect(window.dispatchEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "jchat:contact-names-updated",
+        detail: expect.objectContaining({
+          ownerIdentityId: identityId,
+          contacts: [{ contactIdentityId, localName: "Mi contacto" }],
+        }),
       }),
     );
   });

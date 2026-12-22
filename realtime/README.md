@@ -235,6 +235,8 @@ formato y no representan una firma ni una imagen verificables.
 {"type":"profile_avatar_publish","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 {"type":"profile_avatar_sync_request","request_id":"33333333-3333-4333-8333-333333333333","owner_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","known_version":0,"known_manifest_hash":""}
 {"type":"profile_avatar_state","request_id":"33333333-3333-4333-8333-333333333333","manifest":{"identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","avatar_version":1,"update_id":"22222222-2222-4222-8222-222222222222","previous_manifest_hash":"","status":"AVAILABLE","image_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","image_size_bytes":1200,"mime_type":"image/jpeg","updated_at":1700000000000,"signing_device_id":"11111111-1111-4111-8111-111111111111","signing_key_id":"dk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","image_bytes":"<JPEG optimizado en Base64URL>"}
+{"type":"contact_names_sync_request","request_id":"44444444-4444-4444-8444-444444444444"}
+{"type":"contact_names_sync_state","request_id":"44444444-4444-4444-8444-444444444444","contacts":[{"contact_identity_id":"55555555-5555-4555-8555-555555555555","local_name":"Mi contacto"}]}
 ```
 
 `encrypted_payload` es opaco para el servidor. Un evento `send` requiere el
@@ -257,7 +259,11 @@ codificado Base64URL, limitado a 512 KiB antes de codificar. Rust verifica el
 tamaño declarado, los marcadores JPEG y el SHA-256 firmado antes de retransmitir
 al dispositivo solicitante. El tamaño máximo de trama para este evento es
 768 KiB; los límites habituales de mensajes permanecen vigentes para los demás
-eventos.
+eventos. `contact_names_sync_request` y `contact_names_sync_state` sincronizan
+los nombres personales guardados para contactos: el gateway solo los envía a
+dispositivos de la misma identidad autenticada, no los envía a los contactos
+nombrados ni los persiste. Cada lista admite hasta 1.000 nombres de hasta 120
+caracteres.
 
 Para archivos, los eventos de control JSON son `file_transfer_start`,
 `file_transfer_resume`, `file_transfer_accept`, `file_chunk_ack`,

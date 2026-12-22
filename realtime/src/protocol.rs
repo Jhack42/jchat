@@ -2,6 +2,12 @@ use crate::profile::{ProfileAvatarManifest, ProfileAvatarPolicy};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ContactNameEntry {
+    pub contact_identity_id: Uuid,
+    pub local_name: String,
+}
+
 pub const CALL_PROTOCOL_VERSION: u16 = 1;
 pub const CALL_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -95,6 +101,13 @@ pub enum ClientEvent {
     ProfileNamePublish {
         username: String,
         recipient_identity_refs: Vec<String>,
+    },
+    ContactNamesSyncRequest {
+        request_id: Uuid,
+    },
+    ContactNamesSyncState {
+        request_id: Uuid,
+        contacts: Vec<ContactNameEntry>,
     },
     ProfileAvatarPublish {
         manifest: ProfileAvatarManifest,
@@ -386,6 +399,16 @@ pub enum ServerEvent {
         status: &'static str,
         queued_recipients: usize,
     },
+    ContactNamesSyncRequest {
+        request_id: Uuid,
+        requester_identity_id: Uuid,
+        requester_device_id: Uuid,
+    },
+    ContactNamesSyncState {
+        request_id: Uuid,
+        owner_identity_id: Uuid,
+        contacts: Vec<ContactNameEntry>,
+    },
     ProfileAvatarPolicyResult {
         status: &'static str,
     },
@@ -648,7 +671,10 @@ impl ServerEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{CallKind, CallServerEnvelope, ClientEvent, ServerEvent, CALL_PROTOCOL_VERSION};
+    use super::{
+        CALL_PROTOCOL_VERSION, CallKind, CallServerEnvelope, ClientEvent, ContactNameEntry,
+        ServerEvent,
+    };
     use crate::profile::ProfileAvatarManifest;
     use serde_json::Value;
     use uuid::Uuid;
@@ -676,6 +702,63 @@ mod tests {
         assert_eq!(decoded["client_created_at"], 1_700_000_000_000_u64);
         assert_eq!(decoded["sender_sequence"], 7_u64);
         assert!(!payload.contains("plaintext"));
+    }
+
+    #[test]
+    fn contact_name_sync_frames_are_scoped_to_the_owner_identity() {
+        let owner_identity_id = Uuid::from_u128(1);
+        let contact_identity_id = Uuid::from_u128(2);
+        let device_id = Uuid::from_u128(3);
+        let request_id = Uuid::from_u128(4);
+        let request: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "contact_names_sync_request",
+            "request_id": request_id,
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            ClientEvent::ContactNamesSyncRequest { .. }
+        ));
+
+        let state: ClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "contact_names_sync_state",
+            "request_id": request_id,
+            "contacts": [{
+                "contact_identity_id": contact_identity_id,
+                "local_name": "Mi contacto",
+            }],
+        }))
+        .unwrap();
+        assert!(matches!(state, ClientEvent::ContactNamesSyncState { .. }));
+
+        let frame = ServerEvent::ContactNamesSyncState {
+            request_id,
+            owner_identity_id,
+            contacts: vec![ContactNameEntry {
+                contact_identity_id,
+                local_name: "Mi contacto".to_owned(),
+            }],
+        }
+        .json();
+        let decoded: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(decoded["owner_identity_id"], owner_identity_id.to_string());
+        assert_eq!(
+            decoded["contacts"][0]["contact_identity_id"],
+            contact_identity_id.to_string()
+        );
+        assert_eq!(decoded["contacts"][0]["local_name"], "Mi contacto");
+
+        let request_frame = ServerEvent::ContactNamesSyncRequest {
+            request_id,
+            requester_identity_id: owner_identity_id,
+            requester_device_id: device_id,
+        }
+        .json();
+        let decoded_request: Value = serde_json::from_str(&request_frame).unwrap();
+        assert_eq!(
+            decoded_request["requester_identity_id"],
+            owner_identity_id.to_string()
+        );
     }
 
     #[test]

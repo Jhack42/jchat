@@ -11,11 +11,13 @@ import {
   openRealtimeDatabase,
   pendingInboundOperations,
   pendingWebOperations,
+  persistedContactNames,
   persistedHistoryBlocks,
   persistedMessages,
   persistHistoryBlock,
   putPersistedConversation,
   putPendingWebOperation,
+  replacePersistedContactNames,
   saveInboundOperation,
   savePersistedMessage,
 } from "./WebOperationStore";
@@ -71,6 +73,37 @@ describe("Web operation persistence", () => {
     });
     expect(retainedValue).toBe("existing-key");
     database.close();
+  });
+
+  it("replaces a contact-name snapshot without affecting another linked identity", async () => {
+    const firstScope = "identity-1:device-1";
+    const secondScope = "identity-2:device-2";
+    const firstContact = "00000000-0000-4000-8000-000000000001";
+    const secondContact = "00000000-0000-4000-8000-000000000002";
+    await replacePersistedContactNames(firstScope, [{
+      contactIdentityId: firstContact,
+      localName: "Nombre anterior",
+    }]);
+    await replacePersistedContactNames(secondScope, [{
+      contactIdentityId: secondContact,
+      localName: "Otra cuenta",
+    }]);
+
+    await replacePersistedContactNames(firstScope, [{
+      contactIdentityId: firstContact,
+      localName: "Nombre actualizado",
+    }]);
+
+    expect(await persistedContactNames(firstScope)).toEqual([{
+      scopeKey: firstScope,
+      contactIdentityId: firstContact,
+      localName: "Nombre actualizado",
+    }]);
+    expect(await persistedContactNames(secondScope)).toEqual([{
+      scopeKey: secondScope,
+      contactIdentityId: secondContact,
+      localName: "Otra cuenta",
+    }]);
   });
 
   it("rejects duplicate operation IDs persistently and replays interrupted receipts", async () => {

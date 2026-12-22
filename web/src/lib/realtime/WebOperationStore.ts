@@ -21,7 +21,7 @@ export type PendingWebOperation = {
 };
 
 const DATABASE_NAME = "jchat-web-realtime";
-const DATABASE_VERSION = 5;
+const DATABASE_VERSION = 6;
 const DEVICE_KEY_STORE = "device-keys";
 const INBOUND_OPERATION_STORE = "inbound-operations";
 const OUTBOUND_OPERATION_STORE = "outbound-operations";
@@ -30,6 +30,7 @@ const MESSAGE_STORE = "messages";
 const HISTORY_TRANSFER_STORE = "history-transfers";
 const HISTORY_BLOCK_STORE = "history-transfer-blocks";
 const PROFILE_STORE = "profiles";
+const CONTACT_NAME_STORE = "contact-names";
 
 export type PersistedWebConversation = {
   scopeKey: string;
@@ -55,6 +56,12 @@ export type PersistedWebProfile = {
   avatarVersion?: number;
   avatarManifestHash?: string;
   avatarDataUrl?: string | null;
+};
+
+export type PersistedWebContactName = {
+  scopeKey: string;
+  contactIdentityId: string;
+  localName: string;
 };
 
 export type PersistedWebMessage = {
@@ -216,6 +223,12 @@ export async function openRealtimeDatabase(): Promise<IDBDatabase> {
           keyPath: ["scopeKey", "identityId"],
         });
         profiles.createIndex("scopeKey", "scopeKey");
+      }
+      if (!database.objectStoreNames.contains(CONTACT_NAME_STORE)) {
+        const contactNames = database.createObjectStore(CONTACT_NAME_STORE, {
+          keyPath: ["scopeKey", "contactIdentityId"],
+        });
+        contactNames.createIndex("scopeKey", "scopeKey");
       }
     };
     request.onsuccess = () => {
@@ -430,6 +443,56 @@ export async function persistedProfiles(scopeKey: string): Promise<PersistedWebP
       reject(request.error ?? new Error("No se pudieron recuperar los perfiles del navegador."));
     };
     transaction.oncomplete = () => database.close();
+  });
+}
+
+export async function persistedContactNames(
+  scopeKey: string,
+): Promise<PersistedWebContactName[]> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(CONTACT_NAME_STORE, "readonly");
+    const request = transaction.objectStore(CONTACT_NAME_STORE)
+      .index("scopeKey")
+      .getAll(scopeKey);
+    request.onsuccess = () => resolve(request.result as PersistedWebContactName[]);
+    request.onerror = () => {
+      reject(request.error ?? new Error("No se pudieron recuperar los nombres guardados."));
+    };
+    transaction.oncomplete = () => database.close();
+  });
+}
+
+export async function replacePersistedContactNames(
+  scopeKey: string,
+  contacts: ReadonlyArray<Omit<PersistedWebContactName, "scopeKey">>,
+): Promise<void> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(CONTACT_NAME_STORE, "readwrite");
+    const store = transaction.objectStore(CONTACT_NAME_STORE);
+    const request = store.index("scopeKey").getAll(scopeKey);
+    request.onsuccess = () => {
+      const current = request.result as PersistedWebContactName[];
+      current.forEach((contact) => {
+        store.delete([scopeKey, contact.contactIdentityId]);
+      });
+      contacts.forEach((contact) => {
+        store.add({ ...contact, scopeKey } satisfies PersistedWebContactName);
+      });
+    };
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudieron guardar los nombres de contactos."));
+    };
+    transaction.onabort = () => {
+      database.close();
+      reject(transaction.error ?? new Error("Se canceló la sincronización de nombres."));
+    };
   });
 }
 

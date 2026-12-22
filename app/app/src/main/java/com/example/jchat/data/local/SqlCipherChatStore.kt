@@ -2974,7 +2974,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     WHERE profile.local_account_id = c.local_account_id
                       AND profile.server_origin = c.route_server_origin
                       AND profile.remote_user_id = c.peer_remote_user_id
-                    LIMIT 1) AS local_contact_name
+                    LIMIT 1) AS local_contact_name,
+                   c.route_server_origin
             FROM conversations c
             ${if (localAccountId == null) "" else "WHERE c.local_account_id = ?"}
             ORDER BY c.last_activity_at DESC
@@ -3018,7 +3019,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             unreadCount = rows.getInt(15),
                             peerUsername = username,
                             peerEmail = email,
-                            localContactName = localName
+                            localContactName = localName,
+                            routeServerOrigin = if (rows.isNull(19)) null else rows.getString(19)
                         )
                     )
                 }

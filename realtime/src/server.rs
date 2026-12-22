@@ -46,6 +46,8 @@ use uuid::Uuid;
 const MAX_PROFILE_AVATAR_FRAME_BYTES: usize = 768 * 1024;
 const MAX_BINARY_FRAME_BYTES: usize = BINARY_HEADER_BYTES + 256 * 1024;
 const BINARY_OUTBOUND_QUEUE_CAPACITY: usize = 4;
+const MAX_CONTACT_NAME_ENTRIES: usize = 1_000;
+const MAX_LOCAL_CONTACT_NAME_CHARS: usize = 120;
 
 #[derive(Serialize)]
 struct RealtimeAuthorizationRequest {
@@ -1552,11 +1554,7 @@ fn handle_call_event(
                     routed.recipient_identity_id = sender_identity_id;
                     routed.recipient_device_id = Some(sender_device_id);
                     let event = ServerEvent::CallTerminationAck {
-                        envelope: call_server_envelope(
-                            principal,
-                            &routed,
-                            Some(sender_device_id),
-                        ),
+                        envelope: call_server_envelope(principal, &routed, Some(sender_device_id)),
                     }
                     .json();
                     state
@@ -1938,6 +1936,57 @@ fn handle_client_event(
                 }
                 .json(),
             );
+        }
+        ClientEvent::ContactNamesSyncRequest { request_id } => {
+            if !principal.can_profile {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "El dispositivo no puede sincronizar nombres de contactos",
+                );
+                return Ok(());
+            }
+            let event = ServerEvent::ContactNamesSyncRequest {
+                request_id,
+                requester_identity_id: principal.identity_id,
+                requester_device_id: principal.device_id,
+            }
+            .json();
+            state
+                .connections
+                .deliver_identity(principal.identity_id, &event);
+        }
+        ClientEvent::ContactNamesSyncState {
+            request_id,
+            contacts,
+        } => {
+            let mut seen_contact_ids = std::collections::HashSet::new();
+            if !principal.can_profile
+                || contacts.len() > MAX_CONTACT_NAME_ENTRIES
+                || contacts.iter().any(|contact| {
+                    contact.contact_identity_id == principal.identity_id
+                        || contact.local_name.trim().is_empty()
+                        || contact.local_name.chars().count() > MAX_LOCAL_CONTACT_NAME_CHARS
+                        || contact.local_name.chars().any(char::is_control)
+                        || !seen_contact_ids.insert(contact.contact_identity_id)
+                })
+            {
+                send_error(
+                    outbound,
+                    "invalid_contact_names",
+                    "La lista de nombres guardados no es válida",
+                );
+                return Ok(());
+            }
+            let event = ServerEvent::ContactNamesSyncState {
+                request_id,
+                owner_identity_id: principal.identity_id,
+                contacts,
+            }
+            .json();
+            state
+                .connections
+                .deliver_identity(principal.identity_id, &event);
         }
         ClientEvent::ProfileAvatarPublish {
             manifest,

@@ -155,6 +155,31 @@ class RealtimePresenceClientTest {
     }
 
     @Test
+    fun parsesPrivateContactNameSyncEvents() {
+        val request = client.parseInboundEvent(
+            """{"type":"contact_names_sync_request","request_id":"00000000-0000-4000-8000-000000000004","requester_identity_id":"00000000-0000-4000-8000-000000000001","requester_device_id":"00000000-0000-4000-8000-000000000002"}"""
+        ) as RealtimeInboundEvent.ContactNamesSyncRequest
+        assertEquals("00000000-0000-4000-8000-000000000004", request.requestId)
+        assertEquals("00000000-0000-4000-8000-000000000001", request.requesterIdentityId)
+        assertEquals("00000000-0000-4000-8000-000000000002", request.requesterDeviceId)
+
+        val state = client.parseInboundEvent(
+            """{"type":"contact_names_sync_state","request_id":"00000000-0000-4000-8000-000000000004","owner_identity_id":"00000000-0000-4000-8000-000000000001","contacts":[{"contact_identity_id":"00000000-0000-4000-8000-000000000003","local_name":"Mi contacto"}]}"""
+        ) as RealtimeInboundEvent.ContactNamesSyncState
+        assertEquals("00000000-0000-4000-8000-000000000004", state.requestId)
+        assertEquals("00000000-0000-4000-8000-000000000001", state.ownerIdentityId)
+        assertEquals(
+            listOf(
+                ContactNameEntry(
+                    "00000000-0000-4000-8000-000000000003",
+                    "Mi contacto"
+                )
+            ),
+            state.contacts
+        )
+    }
+
+    @Test
     fun acknowledgmentMustMatchTheExpectedRecipientDevice() {
         val acknowledgment = RealtimeInboundEvent.Acknowledgment(
             messageId = "message",

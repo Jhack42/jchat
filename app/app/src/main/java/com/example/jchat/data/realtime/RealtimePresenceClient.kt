@@ -267,7 +267,24 @@ sealed interface RealtimeInboundEvent {
         val status: String,
         val queuedRecipients: Int
     ) : RealtimeInboundEvent
+
+    data class ContactNamesSyncRequest(
+        val requestId: String,
+        val requesterIdentityId: String,
+        val requesterDeviceId: String
+    ) : RealtimeInboundEvent
+
+    data class ContactNamesSyncState(
+        val requestId: String,
+        val ownerIdentityId: String,
+        val contacts: List<ContactNameEntry>
+    ) : RealtimeInboundEvent
 }
+
+data class ContactNameEntry(
+    val contactIdentityId: String,
+    val localName: String
+)
 
 enum class RealtimeConnectionState {
     IDLE,
@@ -886,6 +903,26 @@ class RealtimePresenceClient {
             .put("recipient_identity_refs", JSONArray(recipientIdentityRefs))
     )
 
+    fun publishContactNamesSnapshot(
+        requestId: String,
+        contacts: List<ContactNameEntry>
+    ): Boolean {
+        val encodedContacts = JSONArray()
+        contacts.forEach { contact ->
+            encodedContacts.put(
+                JSONObject()
+                    .put("contact_identity_id", contact.contactIdentityId)
+                    .put("local_name", contact.localName)
+            )
+        }
+        return sendProfileMetadata(
+            JSONObject()
+                .put("type", "contact_names_sync_state")
+                .put("request_id", requestId)
+                .put("contacts", encodedContacts)
+        )
+    }
+
     fun publishProfileAvatar(manifest: ProfileAvatarManifest, signature: ByteArray): Boolean =
         sendProfileMetadata(
             JSONObject()
@@ -1257,6 +1294,33 @@ class RealtimePresenceClient {
                 event.getString("status"),
                 event.optInt("queued_recipients")
             )
+            "contact_names_sync_request" -> RealtimeInboundEvent.ContactNamesSyncRequest(
+                event.getString("request_id"),
+                event.getString("requester_identity_id"),
+                event.getString("requester_device_id")
+            )
+            "contact_names_sync_state" -> {
+                val contacts = event.getJSONArray("contacts")
+                require(contacts.length() <= 1_000) {
+                    "La lista de nombres guardados excede el límite permitido."
+                }
+                RealtimeInboundEvent.ContactNamesSyncState(
+                    requestId = event.getString("request_id").also(UUID::fromString),
+                    ownerIdentityId = event.getString("owner_identity_id").also(UUID::fromString),
+                    contacts = (0 until contacts.length()).map { index ->
+                        val contact = contacts.getJSONObject(index)
+                        val identityId = contact.getString("contact_identity_id")
+                            .also(UUID::fromString)
+                        val localName = contact.getString("local_name").trim()
+                        require(
+                            localName.isNotBlank() &&
+                                localName.length <= 120 &&
+                                localName.none(Char::isISOControl)
+                        ) { "Un nombre guardado recibido no es válido." }
+                        ContactNameEntry(identityId, localName)
+                    }
+                )
+            }
             "call_invite",
             "call_ringing",
             "call_accept",

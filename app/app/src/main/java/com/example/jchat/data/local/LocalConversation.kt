@@ -19,7 +19,8 @@ data class LocalConversation(
     val unreadCount: Int = 0,
     val peerUsername: String? = null,
     val peerEmail: String? = null,
-    val localContactName: String? = null
+    val localContactName: String? = null,
+    val routeServerOrigin: String? = null
 )
 
 enum class MessagePersistenceMode(val databaseValue: String) {

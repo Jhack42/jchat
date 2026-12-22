@@ -32,12 +32,14 @@ import {
   activeHistoryTransfers,
   hasCompletedHistoryTransfer,
   persistedConversations,
+  persistedContactNames,
   persistedProfile,
   persistedProfiles,
   persistedMessages,
   putPersistedConversation,
   putPersistedProfile,
   type PersistedWebConversation,
+  type PersistedWebContactName,
   type PersistedWebMessage,
 } from "@/lib/realtime/WebOperationStore";
 
@@ -158,6 +160,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [conversationSearch, setConversationSearch] = useState("");
   const [conversationFilter, setConversationFilter] = useState<"all" | "direct" | "group">("all");
   const [conversations, setConversations] = useState<PersistedWebConversation[]>([]);
+  const [savedContactNames, setSavedContactNames] = useState<Record<string, string>>({});
   const [allMessages, setAllMessages] = useState<PersistedWebMessage[]>([]);
   const [profileUsernameOverride, setProfileUsernameOverride] = useState<{
     sourceUser: AuthenticatedUser;
@@ -202,9 +205,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     const deviceId = realtime.getDeviceId();
     if (!deviceId) throw new Error("Realtime no identificó este navegador.");
     const scopeKey = `${identityId}:${deviceId}`;
-    const [storedConversations, storedMessages] = await Promise.all([
+    const [storedConversations, storedMessages, storedContactNames] = await Promise.all([
       persistedConversations(scopeKey),
       persistedMessages(scopeKey),
+      persistedContactNames(scopeKey),
     ]);
     const orderedMessages = storedMessages
       .map((message) => {
@@ -233,6 +237,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           (lastActivity.get(left.conversationId) ?? left.lastActivityAt),
       );
     setConversations(orderedConversations);
+    setSavedContactNames(Object.fromEntries(storedContactNames.map((contact) => [
+      contact.contactIdentityId.toLowerCase(),
+      contact.localName,
+    ])));
     setAllMessages(orderedMessages);
     setChatLoadError(null);
     setConversationId((current) =>
@@ -269,7 +277,13 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       })),
     [messages],
   );
-  const selectedConversation = conversations.find(
+  const displayedConversations = useMemo(() => conversations.map((conversation) => {
+    const savedName = conversation.peerIdentityId
+      ? savedContactNames[conversation.peerIdentityId.toLowerCase()]
+      : undefined;
+    return savedName ? { ...conversation, title: savedName } : conversation;
+  }), [conversations, savedContactNames]);
+  const selectedConversation = displayedConversations.find(
     (conversation) => conversation.conversationId === conversationId,
   );
   const imageGallery = useMemo<ImageViewerItem[]>(() => {
@@ -325,7 +339,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }, [allMessages]);
   const visibleConversations = useMemo(() => {
     const query = conversationSearch.trim().toLocaleLowerCase();
-    return conversations.filter((conversation) => {
+    return displayedConversations.filter((conversation) => {
       if (conversationFilter === "direct" && conversation.kind !== "DIRECT") return false;
       if (conversationFilter === "group" && conversation.kind !== "GROUP") return false;
       if (!query) return true;
@@ -335,7 +349,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         .toLocaleLowerCase()
         .includes(query);
     });
-  }, [conversationFilter, conversationSearch, conversationPreviews, conversations]);
+  }, [conversationFilter, conversationSearch, conversationPreviews, displayedConversations]);
   const visibleMessages = useMemo(() => {
     const query = messageSearch.trim().toLocaleLowerCase();
     return messages.filter((message) => {
@@ -345,6 +359,31 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
       return `${message.text} ${caption}`.toLocaleLowerCase().includes(query);
     });
   }, [imageCaptions, messageSearch, messages]);
+
+  useEffect(() => {
+    const handleContactNames = (event: Event) => {
+      const update = (event as CustomEvent<{
+        ownerIdentityId?: string;
+        contacts?: Array<Pick<PersistedWebContactName, "contactIdentityId" | "localName">>;
+      }>).detail;
+      if (
+        update?.ownerIdentityId !== identityId
+        || !Array.isArray(update.contacts)
+      ) return;
+      setSavedContactNames(Object.fromEntries(update.contacts.map((contact) => [
+        contact.contactIdentityId.toLowerCase(),
+        contact.localName,
+      ])));
+      recordDiagnostic(
+        `Se sincronizaron ${update.contacts.length} nombres guardados de contactos.`,
+      );
+    };
+    window.addEventListener("jchat:contact-names-updated", handleContactNames);
+    return () => window.removeEventListener(
+      "jchat:contact-names-updated",
+      handleContactNames,
+    );
+  }, [identityId, recordDiagnostic]);
 
   useEffect(() => {
     const realtime = getWebRealtimeClient();
