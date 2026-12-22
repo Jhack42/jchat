@@ -12,15 +12,18 @@ import {
   pendingWebOperations,
   persistedHistoryBlocks,
   persistedConversations,
+  persistedProfile,
   putPendingWebOperation,
   removePendingWebOperation,
   putPersistedConversation,
+  putPersistedProfile,
   persistHistoryBlock,
   savePersistedMessage,
   saveInboundOperation,
   type PersistedHistoryTransfer,
   type PersistedWebConversation,
   type PersistedWebMessage,
+  type PersistedWebProfile,
   type PendingWebOperation,
 } from "./WebOperationStore";
 import {
@@ -34,6 +37,7 @@ import {
   cancelSigningBytes,
   completeSigningBytes,
   decodeBase64Url,
+  encodeBase64Url,
   requestSigningBytes,
   resumeSigningBytes,
   sha256Hex,
@@ -41,6 +45,17 @@ import {
   startSigningBytes,
   verifyDeviceOperation,
 } from "./HistoryTransferProtocol";
+import {
+  isProfileIdentityRef,
+  isValidProfileAvatarManifest,
+  isValidProfileAvatarPolicy,
+  profileAvatarManifestHash,
+  profileAvatarManifestSigningBytes,
+  profileAvatarPolicySigningBytes,
+  validateProfileAvatarImage,
+  type ProfileAvatarManifest,
+  type ProfileAvatarPolicy,
+} from "./WebProfileProtocol";
 
 type WebDeviceChallenge = {
   registered?: boolean;
@@ -66,6 +81,36 @@ const KEY_NAME = "ed25519";
 const WEB_DEVICE_REGISTER_REQUEST = "/api/identities/web-device/register/request";
 const WEB_DEVICE_REGISTER_CONFIRM = "/api/identities/web-device/register/confirm";
 const WEB_DEVICE_REALTIME_TOKEN = "/api/identities/web-device/realtime-token";
+const PUBLIC_USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,50}$/;
+
+type ProfileSyncRequest = {
+  ownerIdentityRef: string;
+};
+
+type ProfileRealtimeFrame = Record<string, unknown> & {
+  owner_identity_id?: string;
+  owner_user_id?: string | null;
+  owner_identity_ref?: string;
+  manifest?: ProfileAvatarManifest;
+  signature?: string;
+  policy?: ProfileAvatarPolicy;
+  policy_signature?: string;
+};
+
+type RealtimeProfileRoute = {
+  identityId?: string;
+  identityRef?: string;
+  activeDevices?: Array<{
+    deviceId?: string;
+    signingPublicKey?: string;
+  }>;
+};
+
+function bytesToDataUrl(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return `data:image/jpeg;base64,${btoa(binary)}`;
+}
 
 function base64Url(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -167,6 +212,8 @@ export class WebRealtimeClient {
   private stopped = false;
   private deviceId: string | null = null;
   private identityId: string | null = null;
+  private identityRef: string | null = null;
+  private readonly profileSyncRequests = new Map<string, ProfileSyncRequest>();
   private readonly inFlightOperationIds = new Set<string>();
   private readonly operationRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly processingInboundOperationIds = new Set<string>();
@@ -178,6 +225,51 @@ export class WebRealtimeClient {
 
   getIdentityId(): string | null {
     return this.identityId;
+  }
+
+  setIdentityRef(identityRef: string | null): void {
+    if (identityRef !== null && !isProfileIdentityRef(identityRef)) {
+      throw new Error("La referencia de identidad del perfil no es válida.");
+    }
+    this.identityRef = identityRef;
+  }
+
+  async requestProfileAvatarSync(
+    ownerIdentityRef: string,
+    knownVersion = 0,
+    knownManifestHash = "",
+  ): Promise<string> {
+    if (!isProfileIdentityRef(ownerIdentityRef)) {
+      throw new Error("La referencia del perfil que se va a sincronizar no es válida.");
+    }
+    if (!Number.isSafeInteger(knownVersion) || knownVersion < 0
+      || (knownManifestHash && !/^[a-f0-9]{64}$/.test(knownManifestHash))) {
+      throw new Error("La versión local del perfil no es válida.");
+    }
+    const pending = [...this.profileSyncRequests.entries()].find(
+      ([, request]) => request.ownerIdentityRef === ownerIdentityRef,
+    );
+    if (pending) return pending[0];
+
+    await this.start();
+    await this.waitForSocketOpen();
+    if (!this.identityRef) {
+      throw new Error("No se pudo identificar la cuenta Web para sincronizar la foto.");
+    }
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("Realtime se desconectó antes de solicitar la foto.");
+    }
+    const requestId = crypto.randomUUID();
+    this.profileSyncRequests.set(requestId, { ownerIdentityRef });
+    socket.send(JSON.stringify({
+      type: "profile_avatar_sync_request",
+      request_id: requestId,
+      owner_identity_ref: ownerIdentityRef,
+      known_version: knownVersion,
+      known_manifest_hash: knownManifestHash,
+    }));
+    return requestId;
   }
 
   async rebindRevokedDevice(): Promise<void> {
@@ -424,6 +516,7 @@ export class WebRealtimeClient {
   close(): void {
     this.stopped = true;
     this.socketGeneration += 1;
+    this.profileSyncRequests.clear();
     if (this.tokenTimer) clearTimeout(this.tokenTimer);
     this.tokenTimer = null;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
@@ -605,6 +698,22 @@ export class WebRealtimeClient {
             status?: string;
             [key: string]: unknown;
           };
+          if (parsed.type === "profile_name_updated") {
+            this.receiveProfileNameUpdate(parsed);
+            return;
+          }
+          if (parsed.type === "profile_avatar_updated") {
+            await this.receiveProfileAvatarUpdate(parsed as ProfileRealtimeFrame);
+            return;
+          }
+          if (parsed.type === "profile_avatar_state") {
+            await this.receiveProfileAvatarState(parsed as ProfileRealtimeFrame);
+            return;
+          }
+          if (parsed.type === "profile_avatar_sync_status") {
+            this.receiveProfileAvatarSyncStatus(parsed);
+            return;
+          }
           if (parsed.type === "history_transfer_offer") {
             try {
               await this.receiveHistoryTransferOffer(parsed);
@@ -757,6 +866,7 @@ export class WebRealtimeClient {
       if (this.socket !== socket || generation !== this.socketGeneration) return;
       this.socket = null;
       this.inFlightOperationIds.clear();
+      this.profileSyncRequests.clear();
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;
@@ -788,6 +898,262 @@ export class WebRealtimeClient {
       throw new Error("El dispositivo emisor no está autorizado o fue revocado.");
     }
     return device.signingPublicKey;
+  }
+
+  private receiveProfileNameUpdate(event: Record<string, unknown>): void {
+    if (
+      typeof event.owner_identity_id !== "string"
+      || typeof event.owner_identity_ref !== "string"
+      || !isProfileIdentityRef(event.owner_identity_ref)
+      || typeof event.owner_user_id !== "string"
+      || typeof event.username !== "string"
+      || !PUBLIC_USERNAME_PATTERN.test(event.username)
+      || !Number.isSafeInteger(event.updated_at)
+      || (event.updated_at as number) < 1
+    ) {
+      throw new Error("La actualización recibida del nombre público no es válida.");
+    }
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent("jchat:profile-name-updated", {
+        detail: event,
+      }));
+    }
+  }
+
+  private async receiveProfileAvatarUpdate(event: ProfileRealtimeFrame): Promise<void> {
+    const verified = await this.verifyProfileRealtimeFrame(event);
+    const manifestHash = await profileAvatarManifestHash(verified.manifest);
+    const scopeKey = this.profileScopeKey();
+    const current = await persistedProfile(scopeKey, verified.ownerIdentityId);
+    this.assertProfileVersion(current, verified.manifest.avatar_version, manifestHash);
+
+    if (verified.manifest.status === "REMOVED") {
+      await this.saveProfileAvatar(
+        verified,
+        manifestHash,
+        null,
+      );
+      return;
+    }
+
+    if (
+      current?.avatarVersion === verified.manifest.avatar_version
+      && current.avatarManifestHash === manifestHash
+      && current.avatarDataUrl
+    ) {
+      return;
+    }
+
+    await this.requestProfileAvatarSync(verified.manifest.identity_ref);
+  }
+
+  private async receiveProfileAvatarState(event: ProfileRealtimeFrame): Promise<void> {
+    const requestId = event.request_id;
+    if (typeof requestId !== "string") {
+      throw new Error("La respuesta de sincronización de foto no incluye su solicitud.");
+    }
+    const request = this.profileSyncRequests.get(requestId);
+    if (!request) return;
+    try {
+      const verified = await this.verifyProfileRealtimeFrame(event);
+      if (verified.manifest.identity_ref !== request.ownerIdentityRef) {
+        throw new Error("La foto recibida no corresponde al perfil solicitado.");
+      }
+
+      let avatarDataUrl: string | null = null;
+      if (verified.manifest.status === "AVAILABLE") {
+        if (typeof event.image_bytes !== "string") {
+          throw new Error("Realtime devolvió el manifiesto sin los bytes de la foto.");
+        }
+        const image = decodeBase64Url(event.image_bytes);
+        if (!await validateProfileAvatarImage(verified.manifest, image)) {
+          throw new Error("La foto recibida no coincide con su manifiesto firmado.");
+        }
+        avatarDataUrl = bytesToDataUrl(image);
+      }
+      const manifestHash = await profileAvatarManifestHash(verified.manifest);
+      const current = await persistedProfile(
+        this.profileScopeKey(),
+        verified.ownerIdentityId,
+      );
+      this.assertProfileVersion(current, verified.manifest.avatar_version, manifestHash);
+      await this.saveProfileAvatar(verified, manifestHash, avatarDataUrl);
+    } finally {
+      this.profileSyncRequests.delete(requestId);
+    }
+  }
+
+  private receiveProfileAvatarSyncStatus(event: Record<string, unknown>): void {
+    if (typeof event.request_id !== "string") return;
+    const request = this.profileSyncRequests.get(event.request_id);
+    if (!request) return;
+    this.profileSyncRequests.delete(event.request_id);
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent("jchat:profile-avatar-sync-status", {
+        detail: {
+          ownerIdentityRef: request.ownerIdentityRef,
+          status: typeof event.status === "string" ? event.status : "unknown",
+        },
+      }));
+    }
+  }
+
+  private async verifyProfileRealtimeFrame(event: ProfileRealtimeFrame): Promise<{
+    ownerIdentityId: string;
+    ownerUserId: string;
+    manifest: ProfileAvatarManifest;
+    policy: ProfileAvatarPolicy;
+  }> {
+    const manifest = event.manifest;
+    const policy = event.policy;
+    const ownerIdentityId = event.owner_identity_id;
+    const ownerUserId = event.owner_user_id;
+    if (
+      typeof ownerIdentityId !== "string"
+      || typeof ownerUserId !== "string"
+      || !/^\d+$/.test(ownerUserId)
+      || !manifest
+      || !policy
+      || typeof event.signature !== "string"
+      || typeof event.policy_signature !== "string"
+      || !isValidProfileAvatarManifest(manifest)
+      || !isValidProfileAvatarPolicy(policy)
+      || manifest.identity_ref !== policy.owner_identity_ref
+    ) {
+      throw new Error("El estado de foto de perfil recibido tiene datos inválidos.");
+    }
+
+    const routeResponse = await fetch(
+      `/api/identities/realtime-route/${encodeURIComponent(ownerUserId)}`,
+      {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      },
+    );
+    const route = await readApiJson<RealtimeProfileRoute>(
+      routeResponse,
+      "No se pudo verificar la identidad del perfil",
+    );
+    if (
+      !routeResponse.ok
+      || route.identityId !== ownerIdentityId
+      || route.identityRef !== manifest.identity_ref
+      || !Array.isArray(route.activeDevices)
+    ) {
+      throw new Error("El servidor no confirmó la identidad propietaria de la foto.");
+    }
+
+    const manifestKey = await this.profileDevicePublicKey(
+      route,
+      manifest.signing_device_id,
+      manifest.signing_key_id,
+    );
+    const policyKey = await this.profileDevicePublicKey(
+      route,
+      policy.signing_device_id,
+      policy.signing_key_id,
+    );
+    if (!await verifyDeviceOperation(
+      manifestKey,
+      profileAvatarManifestSigningBytes(manifest),
+      event.signature,
+    ) || !await verifyDeviceOperation(
+      policyKey,
+      profileAvatarPolicySigningBytes(policy),
+      event.policy_signature,
+    )) {
+      throw new Error("La firma de la foto o de sus permisos no es válida.");
+    }
+
+    const isOwner = this.identityRef === manifest.identity_ref
+      && this.identityId === ownerIdentityId;
+    if (!isOwner && (!this.identityRef
+      || !policy.recipient_identity_refs.includes(this.identityRef))) {
+      throw new Error("La política del perfil no autoriza a este navegador.");
+    }
+    return { ownerIdentityId, ownerUserId, manifest, policy };
+  }
+
+  private async profileDevicePublicKey(
+    route: RealtimeProfileRoute,
+    deviceId: string,
+    expectedKeyId: string,
+  ): Promise<string> {
+    const device = route.activeDevices?.find((candidate) => candidate.deviceId === deviceId);
+    if (!device?.signingPublicKey) {
+      throw new Error("No se encontró el dispositivo que firmó el perfil.");
+    }
+    const publicKeyBytes = decodeBase64Url(device.signingPublicKey);
+    if (publicKeyBytes.byteLength !== 32) {
+      throw new Error("La clave de firma del dispositivo del perfil no es válida.");
+    }
+    const domain = new TextEncoder().encode("JCHAT:DEVICE-KEY-ID:V1\0");
+    const keyMaterial = new Uint8Array(domain.length + publicKeyBytes.length);
+    keyMaterial.set(domain);
+    keyMaterial.set(publicKeyBytes, domain.length);
+    const keyId = `dk1:${encodeBase64Url(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", keyMaterial)),
+    )}`;
+    if (keyId !== expectedKeyId) {
+      throw new Error("La clave de firma no coincide con el identificador del manifiesto.");
+    }
+    return device.signingPublicKey;
+  }
+
+  private assertProfileVersion(
+    current: PersistedWebProfile | null,
+    version: number,
+    manifestHash: string,
+  ): void {
+    if (!current?.avatarVersion || !current.avatarManifestHash) return;
+    if (version < current.avatarVersion
+      || (version === current.avatarVersion && manifestHash !== current.avatarManifestHash)) {
+      throw new Error("Se rechazó una actualización de foto antigua o en conflicto.");
+    }
+  }
+
+  private async saveProfileAvatar(
+    verified: {
+      ownerIdentityId: string;
+      ownerUserId: string;
+      manifest: ProfileAvatarManifest;
+      policy: ProfileAvatarPolicy;
+    },
+    manifestHash: string,
+    avatarDataUrl: string | null,
+  ): Promise<void> {
+    const scopeKey = this.profileScopeKey();
+    const current = await persistedProfile(scopeKey, verified.ownerIdentityId);
+    await putPersistedProfile({
+      ...current,
+      scopeKey,
+      identityId: verified.ownerIdentityId,
+      identityRef: verified.manifest.identity_ref,
+      userId: verified.ownerUserId,
+      avatarVersion: verified.manifest.avatar_version,
+      avatarManifestHash: manifestHash,
+      avatarDataUrl,
+    });
+    if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+      window.dispatchEvent(new CustomEvent("jchat:profile-avatar-updated", {
+        detail: {
+          ownerIdentityId: verified.ownerIdentityId,
+          ownerUserId: verified.ownerUserId,
+          ownerIdentityRef: verified.manifest.identity_ref,
+          avatarVersion: verified.manifest.avatar_version,
+          avatarManifestHash: manifestHash,
+          avatarDataUrl,
+        },
+      }));
+    }
+  }
+
+  private profileScopeKey(): string {
+    if (!this.identityId || !this.deviceId) {
+      throw new Error("Este navegador todavía no tiene una identidad Realtime activa.");
+    }
+    return `${this.identityId}:${this.deviceId}`;
   }
 
   private async resumeHistoryTransfers(): Promise<void> {

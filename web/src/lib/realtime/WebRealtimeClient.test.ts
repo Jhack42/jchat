@@ -6,9 +6,18 @@ import {
   openRealtimeDatabase,
   pendingWebOperations,
   persistedConversations,
+  persistedProfile,
   persistedMessages,
   putPersistedConversation,
 } from "./WebOperationStore";
+import {
+  encodeBase64Url,
+} from "./HistoryTransferProtocol";
+import {
+  profileAvatarManifestSigningBytes,
+  profileAvatarPolicySigningBytes,
+} from "./WebProfileProtocol";
+import { sha256Hex } from "./HistoryTransferProtocol";
 
 class MockWebSocket {
   static readonly CONNECTING = 0;
@@ -356,6 +365,176 @@ describe("WebRealtimeClient lifecycle", () => {
     expect(frame.conversation_id).toBe("conversation-1");
     expect(frame.operation_id).toBe("00000000-0000-4000-8000-000000000001");
     expect(frame.kind).toBe("MESSAGE_CREATED");
+  });
+
+  it("aplica las actualizaciones de nombre recibidas por el mismo flujo Realtime", async () => {
+    const client = new WebRealtimeClient();
+    Object.assign(client, {
+      deviceId: "device-web",
+      registerDevice: vi.fn(async () => {}),
+      getRealtimeToken: vi.fn(async () => ({
+        accessToken: "test-token",
+        expiresAt: Date.now() + 60_000,
+        identityId: "identity-web",
+        deviceId: "device-web",
+      })),
+    });
+    await client.start();
+    const socket = MockWebSocket.instances.at(-1);
+    if (!socket) throw new Error("No se creó el WebSocket de prueba.");
+    socket.readyState = MockWebSocket.OPEN;
+
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: "profile_name_updated",
+        owner_identity_id: "identity-android",
+        owner_identity_ref: `jchat:identity:v1:ed25519-sha256:${"A".repeat(43)}`,
+        owner_user_id: "42",
+        username: "nombre_nuevo",
+        updated_at: 1_700_000_000_000,
+      }),
+    });
+
+    expect(window.dispatchEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "jchat:profile-name-updated",
+        detail: expect.objectContaining({ username: "nombre_nuevo" }),
+      }),
+    );
+  });
+
+  it("solicita al dispositivo Android el avatar actualizado de un perfil", async () => {
+    const client = new WebRealtimeClient();
+    const socket = new MockWebSocket("ws://test/ws", ["jchat.v1"]);
+    socket.readyState = MockWebSocket.OPEN;
+    Object.assign(client, {
+      socket,
+      identityId: "identity-web",
+      identityRef: `jchat:identity:v1:ed25519-sha256:${"A".repeat(43)}`,
+      deviceId: "device-web",
+    });
+
+    await client.requestProfileAvatarSync(
+      `jchat:identity:v1:ed25519-sha256:${"B".repeat(43)}`,
+      3,
+      "a".repeat(64),
+    );
+
+    const frame = JSON.parse(vi.mocked(socket.send).mock.calls[0][0]) as Record<string, unknown>;
+    expect(frame).toMatchObject({
+      type: "profile_avatar_sync_request",
+      owner_identity_ref: `jchat:identity:v1:ed25519-sha256:${"B".repeat(43)}`,
+      known_version: 3,
+      known_manifest_hash: "a".repeat(64),
+    });
+  });
+
+  it("verifica y guarda la foto firmada que devuelve el dispositivo Android", async () => {
+    const ownerIdentityId = "00000000-0000-4000-8000-000000000001";
+    const ownerDeviceId = "00000000-0000-4000-8000-000000000002";
+    const receiverIdentityId = "00000000-0000-4000-8000-000000000003";
+    const receiverDeviceId = "00000000-0000-4000-8000-000000000004";
+    const ownerRef = `jchat:identity:v1:ed25519-sha256:${"A".repeat(43)}`;
+    const receiverRef = `jchat:identity:v1:ed25519-sha256:${"B".repeat(43)}`;
+    const imageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0x11, 0xff, 0xd9]);
+    const keyPair = await webcrypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const publicKeyBytes = new Uint8Array(
+      await webcrypto.subtle.exportKey("raw", keyPair.publicKey),
+    );
+    const keyDomain = new TextEncoder().encode("JCHAT:DEVICE-KEY-ID:V1\0");
+    const keyMaterial = new Uint8Array(keyDomain.length + publicKeyBytes.length);
+    keyMaterial.set(keyDomain);
+    keyMaterial.set(publicKeyBytes, keyDomain.length);
+    const signingKeyId = `dk1:${encodeBase64Url(
+      new Uint8Array(await webcrypto.subtle.digest("SHA-256", keyMaterial)),
+    )}`;
+    const manifest = {
+      identity_ref: ownerRef,
+      avatar_version: 1,
+      update_id: "00000000-0000-4000-8000-000000000005",
+      previous_manifest_hash: "",
+      status: "AVAILABLE" as const,
+      image_sha256: await sha256Hex(imageBytes),
+      image_size_bytes: imageBytes.length,
+      mime_type: "image/jpeg",
+      updated_at: 1_700_000_000_000,
+      signing_device_id: ownerDeviceId,
+      signing_key_id: signingKeyId,
+    };
+    const policy = {
+      owner_identity_ref: ownerRef,
+      policy_version: 1,
+      previous_policy_hash: "",
+      privacy_mode: "TLS_ONLY",
+      recipient_identity_refs: [receiverRef],
+      signing_device_id: ownerDeviceId,
+      signing_key_id: signingKeyId,
+    };
+    const signature = encodeBase64Url(new Uint8Array(await webcrypto.subtle.sign(
+      { name: "Ed25519" },
+      keyPair.privateKey,
+      profileAvatarManifestSigningBytes(manifest),
+    )));
+    const policySignature = encodeBase64Url(new Uint8Array(await webcrypto.subtle.sign(
+      { name: "Ed25519" },
+      keyPair.privateKey,
+      profileAvatarPolicySigningBytes(policy),
+    )));
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({
+      identityId: ownerIdentityId,
+      identityRef: ownerRef,
+      activeDevices: [{
+        deviceId: ownerDeviceId,
+        signingPublicKey: encodeBase64Url(publicKeyBytes),
+      }],
+    }), { status: 200 }));
+
+    const client = new WebRealtimeClient();
+    Object.assign(client, {
+      deviceId: receiverDeviceId,
+      registerDevice: vi.fn(async () => {}),
+      getRealtimeToken: vi.fn(async () => ({
+        accessToken: "test-token",
+        expiresAt: Date.now() + 60_000,
+        identityId: receiverIdentityId,
+        deviceId: receiverDeviceId,
+      })),
+    });
+    client.setIdentityRef(receiverRef);
+    await client.start();
+    const socket = MockWebSocket.instances.at(-1);
+    if (!socket) throw new Error("No se creó el WebSocket de prueba.");
+    socket.readyState = MockWebSocket.OPEN;
+    const requestId = await client.requestProfileAvatarSync(ownerRef);
+
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: "profile_avatar_state",
+        request_id: requestId,
+        owner_identity_id: ownerIdentityId,
+        owner_user_id: "42",
+        manifest,
+        signature,
+        policy,
+        policy_signature: policySignature,
+        image_bytes: encodeBase64Url(imageBytes),
+      }),
+    });
+
+    await vi.waitFor(async () => {
+      const profile = await persistedProfile(
+        `${receiverIdentityId}:${receiverDeviceId}`,
+        ownerIdentityId,
+      );
+      expect(profile?.avatarDataUrl).toBe(
+        `data:image/jpeg;base64,${Buffer.from(imageBytes).toString("base64")}`,
+      );
+      expect(profile?.avatarVersion).toBe(1);
+    });
   });
 
   it("mantiene los metadatos del chat y envía el mensaje al destinatario", async () => {

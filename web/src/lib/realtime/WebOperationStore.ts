@@ -21,7 +21,7 @@ export type PendingWebOperation = {
 };
 
 const DATABASE_NAME = "jchat-web-realtime";
-const DATABASE_VERSION = 4;
+const DATABASE_VERSION = 5;
 const DEVICE_KEY_STORE = "device-keys";
 const INBOUND_OPERATION_STORE = "inbound-operations";
 const OUTBOUND_OPERATION_STORE = "outbound-operations";
@@ -29,6 +29,7 @@ const CONVERSATION_STORE = "conversations";
 const MESSAGE_STORE = "messages";
 const HISTORY_TRANSFER_STORE = "history-transfers";
 const HISTORY_BLOCK_STORE = "history-transfer-blocks";
+const PROFILE_STORE = "profiles";
 
 export type PersistedWebConversation = {
   scopeKey: string;
@@ -42,6 +43,18 @@ export type PersistedWebConversation = {
   serverOrigin?: string;
   members?: string[];
   lastActivityAt: number;
+};
+
+export type PersistedWebProfile = {
+  scopeKey: string;
+  identityId: string;
+  identityRef: string;
+  userId: string;
+  username?: string;
+  usernameUpdatedAt?: number;
+  avatarVersion?: number;
+  avatarManifestHash?: string;
+  avatarDataUrl?: string | null;
 };
 
 export type PersistedWebMessage = {
@@ -197,6 +210,12 @@ export async function openRealtimeDatabase(): Promise<IDBDatabase> {
           keyPath: ["scopeKey", "transferId", "blockIndex"],
         });
         blocks.createIndex("transfer", ["scopeKey", "transferId"]);
+      }
+      if (!database.objectStoreNames.contains(PROFILE_STORE)) {
+        const profiles = database.createObjectStore(PROFILE_STORE, {
+          keyPath: ["scopeKey", "identityId"],
+        });
+        profiles.createIndex("scopeKey", "scopeKey");
       }
     };
     request.onsuccess = () => {
@@ -363,6 +382,53 @@ export async function persistedConversations(scopeKey: string): Promise<Persiste
       .getAll(scopeKey);
     request.onsuccess = () => resolve(request.result as PersistedWebConversation[]);
     request.onerror = () => reject(request.error ?? new Error("No se pudieron recuperar las conversaciones."));
+    transaction.oncomplete = () => database.close();
+  });
+}
+
+export async function putPersistedProfile(profile: PersistedWebProfile): Promise<void> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(PROFILE_STORE, "readwrite");
+    transaction.objectStore(PROFILE_STORE).put(profile);
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error ?? new Error("No se pudo guardar el perfil en este navegador."));
+    };
+  });
+}
+
+export async function persistedProfile(
+  scopeKey: string,
+  identityId: string,
+): Promise<PersistedWebProfile | null> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(PROFILE_STORE, "readonly");
+    const request = transaction.objectStore(PROFILE_STORE).get([scopeKey, identityId]);
+    request.onsuccess = () => {
+      resolve((request.result as PersistedWebProfile | undefined) ?? null);
+    };
+    request.onerror = () => {
+      reject(request.error ?? new Error("No se pudo recuperar el perfil del navegador."));
+    };
+    transaction.oncomplete = () => database.close();
+  });
+}
+
+export async function persistedProfiles(scopeKey: string): Promise<PersistedWebProfile[]> {
+  const database = await openRealtimeDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(PROFILE_STORE, "readonly");
+    const request = transaction.objectStore(PROFILE_STORE).index("scopeKey").getAll(scopeKey);
+    request.onsuccess = () => resolve(request.result as PersistedWebProfile[]);
+    request.onerror = () => {
+      reject(request.error ?? new Error("No se pudieron recuperar los perfiles del navegador."));
+    };
     transaction.oncomplete = () => database.close();
   });
 }

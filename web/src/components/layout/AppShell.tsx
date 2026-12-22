@@ -30,7 +30,43 @@ export function AppShell({
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isDesktop, setIsDesktop] = useState(false);
+  const [profileOverride, setProfileOverride] = useState<{
+    sourceUser: AuthenticatedUser;
+    username?: string;
+    picture?: string | null;
+  } | null>(null);
   const isDrawerMode = !isDesktop;
+  const currentUser = profileOverride?.sourceUser === user
+    ? {
+      ...user,
+      ...(profileOverride.username !== undefined
+        ? { nombreUsuario: profileOverride.username }
+        : {}),
+      ...(profileOverride.picture !== undefined ? { picture: profileOverride.picture } : {}),
+    }
+    : user;
+
+  useEffect(() => {
+    const handleProfileUpdate = (event: Event) => {
+      const update = (event as CustomEvent<{
+        username?: string;
+        picture?: string | null;
+      }>).detail;
+      if (!update || (update.username === undefined && update.picture === undefined)) return;
+      setProfileOverride((current) => {
+        const base = current?.sourceUser === user
+          ? current
+          : { sourceUser: user };
+        return {
+          ...base,
+          ...(typeof update.username === "string" ? { username: update.username } : {}),
+          ...(update.picture !== undefined ? { picture: update.picture } : {}),
+        };
+      });
+    };
+    window.addEventListener("jchat:own-profile-updated", handleProfileUpdate);
+    return () => window.removeEventListener("jchat:own-profile-updated", handleProfileUpdate);
+  }, [user]);
 
   useEffect(() => {
     const media = window.matchMedia("(min-width: 1024px)");
@@ -64,7 +100,7 @@ export function AppShell({
           if (isDrawerMode) setSidebarOpen(false);
         }}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
-        user={user}
+        user={currentUser}
       />
       <Sidebar
         drawerMode={isDrawerMode}

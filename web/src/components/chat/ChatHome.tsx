@@ -32,7 +32,11 @@ import {
   activeHistoryTransfers,
   hasCompletedHistoryTransfer,
   persistedConversations,
+  persistedProfile,
+  persistedProfiles,
   persistedMessages,
+  putPersistedConversation,
+  putPersistedProfile,
   type PersistedWebConversation,
   type PersistedWebMessage,
 } from "@/lib/realtime/WebOperationStore";
@@ -83,11 +87,9 @@ function Icon({
   );
 }
 
-function getDisplayName(user: AuthenticatedUser) {
-  return (
-    [user.nombre, user.apellido].filter((part) => part?.trim()).join(" ") ||
-    user.nombreUsuario
-  );
+function getDisplayName(username: string, email: string) {
+  const publicName = username.trim();
+  return publicName ? `~ ${publicName}` : email;
 }
 
 function getInitials(name: string) {
@@ -147,6 +149,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }>>([]);
   const [targetDeviceId, setTargetDeviceId] = useState("");
   const [identityId, setIdentityId] = useState("");
+  const [identityRef, setIdentityRef] = useState("");
   const [identityConfigured, setIdentityConfigured] = useState<boolean | null>(null);
   const [identityLoadError, setIdentityLoadError] = useState<string | null>(null);
   const [realtimeError, setRealtimeError] = useState<string | null>(null);
@@ -156,6 +159,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [conversationFilter, setConversationFilter] = useState<"all" | "direct" | "group">("all");
   const [conversations, setConversations] = useState<PersistedWebConversation[]>([]);
   const [allMessages, setAllMessages] = useState<PersistedWebMessage[]>([]);
+  const [profileUsernameOverride, setProfileUsernameOverride] = useState<{
+    sourceUser: AuthenticatedUser;
+    value: string;
+  } | null>(null);
+  const [profilePictureOverride, setProfilePictureOverride] = useState<{
+    sourceUser: AuthenticatedUser;
+    value: string | null;
+  } | null>(null);
+  const [profileAvatars, setProfileAvatars] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState("");
   const [imageViewerOperationId, setImageViewerOperationId] = useState<string | null>(null);
   const [messageSearch, setMessageSearch] = useState("");
@@ -172,6 +184,12 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   const [diagnosticCopied, setDiagnosticCopied] = useState(false);
   const [deviceRebindBusy, setDeviceRebindBusy] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const profileUsername = profileUsernameOverride?.sourceUser === user
+    ? profileUsernameOverride.value
+    : user.nombreUsuario;
+  const profilePicture = profilePictureOverride?.sourceUser === user
+    ? profilePictureOverride.value
+    : user.picture ?? null;
 
   const recordDiagnostic = useCallback((message: string) => {
     const entry = `${new Date().toISOString()} ${message}`;
@@ -398,6 +416,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         const identity = await readApiJson<{
           configured?: boolean;
           identityId?: string;
+          identityRef?: string;
           message?: string;
         }>(identityResponse, "Consulta de identidad");
         if (!identityResponse.ok) {
@@ -410,6 +429,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         if (identity.configured !== true) {
           setIdentityConfigured(false);
           setIdentityId("");
+          setIdentityRef("");
+          setProfileAvatars({});
           setAndroidDevices([]);
           setTargetDeviceId("");
           setConversations([]);
@@ -418,9 +439,10 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           return;
         }
 
-        if (typeof identity.identityId !== "string") {
+        if (typeof identity.identityId !== "string"
+          || typeof identity.identityRef !== "string") {
           throw new Error(
-            "Quarkus indicó una identidad configurada, pero falta su identificador.",
+            "Quarkus indicó una identidad configurada, pero faltan sus identificadores.",
           );
         }
 
@@ -435,6 +457,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         if (devicesResponse.status === 409) {
           setIdentityConfigured(false);
           setIdentityId("");
+          setIdentityRef("");
+          setProfileAvatars({});
           setAndroidDevices([]);
           setTargetDeviceId("");
           return;
@@ -466,6 +490,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             name: device.name?.trim() || "Dispositivo Android",
           }));
         setIdentityId(identity.identityId);
+        setIdentityRef(identity.identityRef);
         setIdentityConfigured(true);
         setAndroidDevices(android);
         setTargetDeviceId((current) => current || android[0]?.deviceId || "");
@@ -482,6 +507,8 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         setChatLoadError(message);
         recordDiagnostic(`Error al cargar identidad/dispositivos: ${message}`);
         setIdentityId("");
+        setIdentityRef("");
+        setProfileAvatars({});
         setAndroidDevices([]);
         setTargetDeviceId("");
       }
@@ -497,11 +524,49 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
   }, [messages]);
 
   useEffect(() => {
-    if (!identityId || identityConfigured !== true) return;
+    if (!identityId || !identityRef || identityConfigured !== true) return;
     let active = true;
     void (async () => {
       try {
-        await getWebRealtimeClient().start();
+        const realtime = getWebRealtimeClient();
+        realtime.setIdentityRef(identityRef);
+        await realtime.start();
+        if (realtime.getIdentityId() !== identityId) {
+          throw new Error("La identidad Realtime no coincide con la sesión web.");
+        }
+        const deviceId = realtime.getDeviceId();
+        if (!deviceId) throw new Error("Realtime no identificó este navegador.");
+        const scopeKey = `${identityId}:${deviceId}`;
+        const cachedProfiles = await persistedProfiles(scopeKey);
+        if (!active) return;
+        setProfileAvatars(cachedProfiles.reduce<Record<string, string>>(
+          (profileMap, profile) => {
+            if (profile.avatarDataUrl) {
+              profileMap[profile.identityId] = profile.avatarDataUrl;
+            }
+            return profileMap;
+          },
+          {},
+        ));
+        const ownProfile = cachedProfiles.find(
+          (profile) => profile.identityId === identityId,
+        );
+        if (ownProfile?.avatarDataUrl) {
+          setProfilePictureOverride({ sourceUser: user, value: ownProfile.avatarDataUrl });
+          window.dispatchEvent(new CustomEvent("jchat:own-profile-updated", {
+            detail: { picture: ownProfile.avatarDataUrl },
+          }));
+        }
+        try {
+          await realtime.requestProfileAvatarSync(
+            identityRef,
+            ownProfile?.avatarVersion ?? 0,
+            ownProfile?.avatarManifestHash ?? "",
+          );
+        } catch (error) {
+          console.warn("[JChat web] No se pudo solicitar la foto de perfil actual.", error);
+          recordDiagnostic("No se pudo solicitar la foto propia al conectar Realtime.");
+        }
         await refreshChats();
         if (active) {
           setChatLoadError(null);
@@ -519,7 +584,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     return () => {
       active = false;
     };
-  }, [identityId, identityConfigured, refreshChats, recordDiagnostic]);
+  }, [identityId, identityRef, identityConfigured, refreshChats, recordDiagnostic, user]);
 
   useEffect(() => {
     const handleMessage = (event: Event) => {
@@ -574,6 +639,98 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     window.addEventListener("jchat:realtime-message", handleMessage);
     return () => window.removeEventListener("jchat:realtime-message", handleMessage);
   }, [identityId, recordDiagnostic, refreshChats]);
+
+  useEffect(() => {
+    const handleProfileName = (event: Event) => {
+      const update = (event as CustomEvent<{
+        owner_identity_id?: string;
+        owner_identity_ref?: string;
+        owner_user_id?: string;
+        username?: string;
+        updated_at?: number;
+      }>).detail;
+      if (
+        !identityId
+        || !update?.owner_identity_id
+        || !update.owner_identity_ref
+        || !update.owner_user_id
+        || !update.username
+        || typeof update.updated_at !== "number"
+      ) return;
+      const realtime = getWebRealtimeClient();
+      const deviceId = realtime.getDeviceId();
+      if (!deviceId) return;
+      const scopeKey = `${identityId}:${deviceId}`;
+      void (async () => {
+        const current = await persistedProfile(scopeKey, update.owner_identity_id!);
+        if ((current?.usernameUpdatedAt ?? 0) > update.updated_at!) return;
+        await putPersistedProfile({
+          ...current,
+          scopeKey,
+          identityId: update.owner_identity_id!,
+          identityRef: update.owner_identity_ref!,
+          userId: update.owner_user_id!,
+          username: update.username!,
+          usernameUpdatedAt: update.updated_at!,
+        });
+
+        if (update.owner_identity_id === identityId) {
+          setProfileUsernameOverride({ sourceUser: user, value: update.username! });
+          window.dispatchEvent(new CustomEvent("jchat:own-profile-updated", {
+            detail: { username: update.username },
+          }));
+          return;
+        }
+
+        const storedConversations = await persistedConversations(scopeKey);
+        const changed = storedConversations.filter((conversation) =>
+          conversation.kind === "DIRECT"
+          && conversation.peerIdentityId === update.owner_identity_id);
+        await Promise.all(changed.map((conversation) =>
+          putPersistedConversation({ ...conversation, title: `~ ${update.username}` })));
+        setConversations((currentConversations) => currentConversations.map((conversation) =>
+          conversation.kind === "DIRECT"
+            && conversation.peerIdentityId === update.owner_identity_id
+            ? { ...conversation, title: `~ ${update.username}` }
+            : conversation));
+        recordDiagnostic(`Nombre de contacto actualizado por Realtime: ~ ${update.username}.`);
+      })().catch((error: unknown) => {
+        console.error("[JChat web] No se pudo aplicar el nombre recibido.", error);
+        recordDiagnostic("No se pudo guardar el nombre de perfil recibido.");
+      });
+    };
+    const handleProfileAvatar = (event: Event) => {
+      const update = (event as CustomEvent<{
+        ownerIdentityId?: string;
+        avatarDataUrl?: string | null;
+      }>).detail;
+      if (!update?.ownerIdentityId || update.avatarDataUrl === undefined) return;
+      setProfileAvatars((current) => {
+        const next = { ...current };
+        if (update.avatarDataUrl) next[update.ownerIdentityId!] = update.avatarDataUrl;
+        else delete next[update.ownerIdentityId!];
+        return next;
+      });
+      if (update.ownerIdentityId === identityId) {
+        const picture = update.avatarDataUrl ?? user.picture ?? null;
+        setProfilePictureOverride({ sourceUser: user, value: picture });
+        window.dispatchEvent(new CustomEvent("jchat:own-profile-updated", {
+          detail: { picture },
+        }));
+      }
+      recordDiagnostic(
+        update.avatarDataUrl
+          ? "Foto de perfil verificada y sincronizada por Realtime."
+          : "Se sincronizó la eliminación de la foto de perfil.",
+      );
+    };
+    window.addEventListener("jchat:profile-name-updated", handleProfileName);
+    window.addEventListener("jchat:profile-avatar-updated", handleProfileAvatar);
+    return () => {
+      window.removeEventListener("jchat:profile-name-updated", handleProfileName);
+      window.removeEventListener("jchat:profile-avatar-updated", handleProfileAvatar);
+    };
+  }, [identityId, recordDiagnostic, user]);
 
   useEffect(() => {
     const handleTransferStarted = (event: Event) => {
@@ -894,7 +1051,7 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
     }
   };
 
-  const displayName = getDisplayName(user);
+  const displayName = getDisplayName(profileUsername, user.correo);
   const initials = getInitials(displayName);
   const isAdmin = user.roles.includes("ROLE_ADMIN");
 
@@ -959,7 +1116,18 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
             className="flex size-9 items-center justify-center rounded-full bg-emerald-100 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200 dark:bg-[#005c4b] dark:text-[#d9fdd3] dark:ring-white/10"
             title={`${displayName} · ${user.correo}`}
           >
-            {initials}
+            {profilePicture
+              ? (
+                <Image
+                  alt={displayName}
+                  className="size-9 rounded-full object-cover"
+                  height={36}
+                  src={profilePicture}
+                  unoptimized
+                  width={36}
+                />
+              )
+              : initials}
           </div>
           <LogoutButton className="flex size-9 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-60 dark:text-[#aebac1] dark:hover:bg-[#374248] dark:hover:text-white" />
         </div>
@@ -1101,8 +1269,19 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
                   }}
                   type="button"
                 >
-                  <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
-                    {getInitials(title)}
+                  <span className="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
+                    {conversation.peerIdentityId && profileAvatars[conversation.peerIdentityId]
+                      ? (
+                        <Image
+                          alt={title}
+                          className="size-full object-cover"
+                          height={48}
+                          src={profileAvatars[conversation.peerIdentityId]}
+                          unoptimized
+                          width={48}
+                        />
+                      )
+                      : getInitials(title)}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center justify-between gap-2">
@@ -1187,9 +1366,25 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
               >
                 <ArrowLeft aria-hidden="true" className="size-5" />
               </button>
-              <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
+              <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-emerald-100 text-sm font-semibold text-emerald-800 dark:bg-[#374248] dark:text-[#d9fdd3]">
                 {selectedConversation
-                  ? getInitials(selectedConversation.title.trim() || selectedConversation.peerIdentityId || "Chat")
+                  ? selectedConversation.peerIdentityId &&
+                    profileAvatars[selectedConversation.peerIdentityId]
+                    ? (
+                      <Image
+                        alt={selectedConversation.title}
+                        className="size-full object-cover"
+                        height={36}
+                        src={profileAvatars[selectedConversation.peerIdentityId]}
+                        unoptimized
+                        width={36}
+                      />
+                    )
+                    : getInitials(
+                      selectedConversation.title.trim()
+                        || selectedConversation.peerIdentityId
+                        || "Chat",
+                    )
                   : <MessageCircleMore aria-hidden="true" className="size-5" />}
               </span>
               <div className="min-w-0">

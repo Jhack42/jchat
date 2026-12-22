@@ -23,10 +23,9 @@ export function Header({
   onToggleSidebar,
   user,
 }: HeaderProps) {
-  const fullName =
-    [user.nombre, user.apellido].filter((part) => part?.trim()).join(" ") ||
-    user.nombreUsuario;
-  const initials = fullName
+  const username = user.nombreUsuario.trim();
+  const displayName = username ? `~ ${username}` : user.correo;
+  const initials = displayName
     .split(/\s+/)
     .slice(0, 2)
     .map((part) => part.charAt(0))
@@ -81,12 +80,23 @@ export function Header({
             <span className="sm:hidden">Admin</span>
           </Link>
         )}
-        <div className="flex size-9 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 text-xs font-bold text-white ring-2 ring-indigo-50 dark:ring-[#26343b]">
-          {initials}
+        <div className="flex size-9 items-center justify-center overflow-hidden rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 text-xs font-bold text-white ring-2 ring-indigo-50 dark:ring-[#26343b]">
+          {user.picture
+            ? (
+              <Image
+                alt={displayName}
+                className="size-9 rounded-full object-cover"
+                height={36}
+                src={user.picture}
+                unoptimized
+                width={36}
+              />
+            )
+            : initials}
         </div>
         <div className="hidden min-w-0 sm:block">
           <p className="max-w-40 truncate text-xs font-semibold text-slate-800 dark:text-[#e9edef]">
-            {fullName}
+            {displayName}
           </p>
           <p className="max-w-40 truncate text-[11px] text-slate-500 dark:text-[#8696a0]">
             {user.correo}
