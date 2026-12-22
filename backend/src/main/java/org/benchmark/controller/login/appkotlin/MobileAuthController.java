@@ -59,7 +59,7 @@ public class MobileAuthController {
             return Response.ok(Map.of(
                     "success", true,
                     "message", "Login exitoso",
-                    "user", auth.userDto(result.user(), false),
+                    "user", auth.userDto(result.user(), true),
                     "token", result.token()
             )).build();
         } catch (AuthService.AuthException e) {
@@ -109,7 +109,7 @@ public class MobileAuthController {
     @GET
     @Path("/check")
     public Response check(@Context HttpHeaders headers) {
-        return support.check(headers, false);
+        return support.check(headers, true);
     }
 
     @GET

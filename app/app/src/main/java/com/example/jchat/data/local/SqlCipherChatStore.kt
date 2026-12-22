@@ -894,6 +894,50 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun profilePhotoPreferences(
+        serverOrigin: String,
+        remoteUserId: String
+    ): Pair<String?, String?>? = requireDatabase().rawQuery(
+        """
+        SELECT selected_source, google_avatar_url
+        FROM local_profile_photo_preferences
+        WHERE server_origin = ? AND remote_user_id = ?
+        """.trimIndent(),
+        arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
+    ).use { cursor ->
+        if (cursor.moveToFirst()) {
+            (if (cursor.isNull(0)) null else cursor.getString(0)) to
+                (if (cursor.isNull(1)) null else cursor.getString(1))
+        } else {
+            null
+        }
+    }
+
+    fun saveProfilePhotoPreferences(
+        serverOrigin: String,
+        remoteUserId: String,
+        selectedSource: String,
+        googleAvatarUrl: String?
+    ) {
+        require(selectedSource in setOf("GOOGLE", "CUSTOM")) {
+            "La fuente de la foto de perfil no es válida."
+        }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        ensureServer(normalizedOrigin)
+        upsert(
+            "local_profile_photo_preferences",
+            ContentValues().apply {
+                put("server_origin", normalizedOrigin)
+                put("remote_user_id", remoteUserId)
+                put("selected_source", selectedSource)
+                if (googleAvatarUrl == null) putNull("google_avatar_url")
+                else put("google_avatar_url", googleAvatarUrl)
+            },
+            "server_origin = ? AND remote_user_id = ?",
+            arrayOf(normalizedOrigin, remoteUserId)
+        )
+    }
+
     fun claimLegacyConversations(serverOrigin: String, localAccountId: String) {
         require(localAccountId.isNotBlank()) { "La cuenta local es requerida." }
         requireDatabase().execSQL(
@@ -4118,6 +4162,17 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                 server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
                 remote_user_id TEXT NOT NULL,
                 image_path TEXT NOT NULL,
+                PRIMARY KEY(server_origin, remote_user_id)
+            )
+            """.trimIndent()
+        )
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_profile_photo_preferences (
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                selected_source TEXT NOT NULL CHECK(selected_source IN ('GOOGLE', 'CUSTOM')),
+                google_avatar_url TEXT,
                 PRIMARY KEY(server_origin, remote_user_id)
             )
             """.trimIndent()

@@ -36,6 +36,150 @@ class LocalProfilePhotoStore(
         val processedJpeg = ImageAttachmentProcessor.compressJpeg(contentResolver, uri)
         val bitmap = BitmapFactory.decodeByteArray(processedJpeg, 0, processedJpeg.size)
             ?: error("No se pudo procesar la foto seleccionada.")
+        try {
+            saveBitmap(serverOrigin, remoteUserId, bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    fun saveSourceFromUri(
+        serverOrigin: String,
+        remoteUserId: String,
+        source: String,
+        contentResolver: ContentResolver,
+        uri: Uri
+    ) = saveFromUri(
+        serverOrigin,
+        sourceStorageId(remoteUserId, source),
+        contentResolver,
+        uri
+    )
+
+    fun saveSourceFromBytes(
+        serverOrigin: String,
+        remoteUserId: String,
+        source: String,
+        encodedImage: ByteArray
+    ) {
+        require(encodedImage.size in 1..MAX_DOWNLOADED_IMAGE_BYTES) {
+            "La imagen descargada supera el tamaño máximo permitido."
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(encodedImage, 0, encodedImage.size, bounds)
+        require(bounds.outWidth in 1..MAX_DOWNLOADED_IMAGE_SOURCE_DIMENSION &&
+            bounds.outHeight in 1..MAX_DOWNLOADED_IMAGE_SOURCE_DIMENSION
+        ) { "La imagen descargada tiene dimensiones no válidas." }
+        var sampleSize = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sampleSize > MAX_DOWNLOADED_IMAGE_DIMENSION) {
+            sampleSize *= 2
+        }
+        val bitmap = BitmapFactory.decodeByteArray(
+            encodedImage,
+            0,
+            encodedImage.size,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        ) ?: error("No se pudo procesar la imagen descargada.")
+        try {
+            saveBitmap(serverOrigin, sourceStorageId(remoteUserId, source), bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    fun sourceMetadata(
+        serverOrigin: String,
+        remoteUserId: String,
+        source: String
+    ): LocalProfileImageMetadata? = metadata(
+        serverOrigin,
+        sourceStorageId(remoteUserId, source)
+    )
+
+    fun copySourceToActive(serverOrigin: String, remoteUserId: String, source: String): Boolean {
+        val sourceId = sourceStorageId(remoteUserId, source)
+        val sourceMetadata = metadata(serverOrigin, sourceId) ?: return false
+        val activeMetadata = metadata(serverOrigin, remoteUserId)
+        if (activeMetadata?.sha256 == sourceMetadata.sha256 &&
+            activeMetadata.sizeBytes == sourceMetadata.sizeBytes
+        ) return true
+        val bytes = readOptimizedJpeg(serverOrigin, sourceId) ?: return false
+        saveReceivedJpeg(
+            serverOrigin,
+            remoteUserId,
+            bytes,
+            sourceMetadata.sizeBytes,
+            sourceMetadata.sha256
+        )
+        return true
+    }
+
+    fun copyActiveToSource(serverOrigin: String, remoteUserId: String, source: String): Boolean {
+        val activeMetadata = metadata(serverOrigin, remoteUserId) ?: return false
+        val sourceId = sourceStorageId(remoteUserId, source)
+        val savedSourceMetadata = metadata(serverOrigin, sourceId)
+        if (savedSourceMetadata?.sha256 == activeMetadata.sha256 &&
+            savedSourceMetadata.sizeBytes == activeMetadata.sizeBytes
+        ) return true
+        val bytes = readOptimizedJpeg(serverOrigin, remoteUserId) ?: return false
+        saveReceivedJpeg(
+            serverOrigin,
+            sourceId,
+            bytes,
+            activeMetadata.sizeBytes,
+            activeMetadata.sha256
+        )
+        return true
+    }
+
+    fun deleteSource(serverOrigin: String, remoteUserId: String, source: String) {
+        delete(serverOrigin, sourceStorageId(remoteUserId, source))
+    }
+
+    fun prepareGoogleAvatar(
+        serverOrigin: String,
+        remoteUserId: String,
+        googleAvatarUrl: String
+    ): Boolean = synchronized(GOOGLE_AVATAR_LOCK) {
+        val activeBefore = metadata(serverOrigin, remoteUserId)
+        var customMetadata = sourceMetadata(serverOrigin, remoteUserId, "CUSTOM")
+        if (customMetadata == null && activeBefore != null) {
+            copyActiveToSource(serverOrigin, remoteUserId, "CUSTOM")
+            customMetadata = sourceMetadata(serverOrigin, remoteUserId, "CUSTOM")
+        }
+        val preferences = chatStore.profilePhotoPreferences(serverOrigin, remoteUserId)
+        var selectedSource = preferences?.first
+            ?: if (customMetadata != null || activeBefore != null) "CUSTOM" else "GOOGLE"
+        if (selectedSource == "CUSTOM" && customMetadata == null && activeBefore == null) {
+            selectedSource = "GOOGLE"
+        }
+        val savedGoogleUrl = if (selectedSource == "GOOGLE") {
+            val googleMetadata = sourceMetadata(serverOrigin, remoteUserId, "GOOGLE")
+            if (preferences?.second != googleAvatarUrl || googleMetadata == null) {
+                val bytes = GoogleAvatarDownloader.download(googleAvatarUrl)
+                saveSourceFromBytes(serverOrigin, remoteUserId, "GOOGLE", bytes)
+            }
+            googleAvatarUrl
+        } else {
+            preferences?.second
+        }
+        chatStore.saveProfilePhotoPreferences(
+            serverOrigin,
+            remoteUserId,
+            selectedSource,
+            savedGoogleUrl
+        )
+        if (selectedSource == "GOOGLE") {
+            check(copySourceToActive(serverOrigin, remoteUserId, "GOOGLE")) {
+                "No se pudo activar la foto de Google."
+            }
+        }
+        val activeAfter = metadata(serverOrigin, remoteUserId)
+        activeBefore?.sha256 != activeAfter?.sha256 ||
+            activeBefore?.sizeBytes != activeAfter?.sizeBytes
+    }
+
+    private fun saveBitmap(serverOrigin: String, remoteUserId: String, bitmap: Bitmap) {
         val previousPath = chatStore.profilePhotoPath(serverOrigin, remoteUserId)
         val accountDirectory = File(profileDirectory, accountDirectoryName(serverOrigin, remoteUserId))
         val newDirectory = File(accountDirectory, UUID.randomUUID().toString())
@@ -57,8 +201,6 @@ class LocalProfilePhotoStore(
         } catch (exception: Exception) {
             deleteDirectoryFiles(newDirectory)
             throw exception
-        } finally {
-            bitmap.recycle()
         }
 
         val relativePath = "$PROFILE_DIRECTORY/${accountDirectory.name}/${newDirectory.name}/$AVATAR_FILE"
@@ -214,6 +356,11 @@ class LocalProfilePhotoStore(
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
     }
 
+    private fun sourceStorageId(remoteUserId: String, source: String): String {
+        require(source in PROFILE_PHOTO_SOURCES) { "La fuente de la foto no es válida." }
+        return "$remoteUserId:profile-photo:$source"
+    }
+
     private fun resize(bitmap: Bitmap, maxDimension: Int): Bitmap {
         val longestSide = maxOf(bitmap.width, bitmap.height)
         if (longestSide <= maxDimension) return bitmap
@@ -306,5 +453,10 @@ class LocalProfilePhotoStore(
         const val AVATAR_QUALITY = 84
         const val THUMBNAIL_QUALITY = 76
         const val MAX_SHARED_AVATAR_BYTES = 512 * 1024L
+        const val MAX_DOWNLOADED_IMAGE_BYTES = 3 * 1024 * 1024
+        const val MAX_DOWNLOADED_IMAGE_DIMENSION = 1024
+        const val MAX_DOWNLOADED_IMAGE_SOURCE_DIMENSION = 16384
+        val PROFILE_PHOTO_SOURCES = setOf("GOOGLE", "CUSTOM")
+        val GOOGLE_AVATAR_LOCK = Any()
     }
 }

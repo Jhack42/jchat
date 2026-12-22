@@ -65,7 +65,8 @@ class SecureTokenStore(context: Context) {
                         oldAccount.email,
                         oldAccount.username,
                         oldAccount.firstName,
-                        oldAccount.lastName
+                        oldAccount.lastName,
+                        oldAccount.picture
                     ),
                     token
                 )
@@ -123,7 +124,8 @@ class SecureTokenStore(context: Context) {
             email = profile.email,
             username = profile.username,
             firstName = profile.firstName,
-            lastName = profile.lastName
+            lastName = profile.lastName,
+            picture = profile.picture
         )
         val accountKeys = preferences.getStringSet(ACCOUNT_KEYS, emptySet())
             .orEmpty()
@@ -137,6 +139,25 @@ class SecureTokenStore(context: Context) {
             .putString(accountTokenKey(id), encryptedToken)
             .remove(tokenKey(normalizedServer))
             .apply()
+        return account
+    }
+
+    fun updateAccountProfile(serverUrl: String, profile: AccountProfile): SavedAccount? {
+        val normalizedServer = ServerConfigStore.normalizeServerUrl(serverUrl)
+        val id = accountId(normalizedServer, profile.userId)
+        val key = accountRecordKey(id)
+        if (!preferences.contains(key)) return null
+        val account = SavedAccount(
+            id = id,
+            serverUrl = normalizedServer,
+            userId = profile.userId,
+            email = profile.email,
+            username = profile.username,
+            firstName = profile.firstName,
+            lastName = profile.lastName,
+            picture = profile.picture
+        )
+        preferences.edit().putString(key, encodeAccount(account)).apply()
         return account
     }
 
@@ -263,6 +284,7 @@ class SecureTokenStore(context: Context) {
         .put("username", account.username)
         .put("firstName", account.firstName)
         .put("lastName", account.lastName)
+        .put("picture", account.picture)
         .toString()
 
     private fun decodeAccount(encoded: String): SavedAccount {
@@ -274,7 +296,10 @@ class SecureTokenStore(context: Context) {
             email = json.optString("email"),
             username = json.optString("username"),
             firstName = json.optString("firstName"),
-            lastName = json.optString("lastName")
+            lastName = json.optString("lastName"),
+            picture = json.optString("picture").takeIf {
+                it.isNotBlank() && it != "null"
+            }
         )
     }
 }

@@ -46,7 +46,7 @@ public class MobileOAuth2Controller {
             return Response.ok(Map.of(
                     "success", true,
                     "message", "Login con Google exitoso",
-                    "user", auth.userDto(user, false),
+                    "user", auth.userDto(user, true),
                     "token", token
             )).build();
         } catch (AuthService.AuthException e) {

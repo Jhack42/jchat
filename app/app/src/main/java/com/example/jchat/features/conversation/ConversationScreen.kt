@@ -80,8 +80,9 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.example.jchat.JChatApplication
 import com.example.jchat.core.navigation.AppViewModel
-import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
+import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.features.CachedProfileAvatar
 import com.example.jchat.data.local.LocalMessage
 import com.example.jchat.data.local.LocalFileTransfer
 import com.example.jchat.data.local.LocalCallLog
@@ -117,7 +118,9 @@ fun ConversationScreen(
     onManageStorage: () -> Unit,
     onStartCall: (video: Boolean) -> Unit,
     mediaPickerTab: Int,
-    onMediaPickerTabChange: (Int) -> Unit
+    onMediaPickerTabChange: (Int) -> Unit,
+    profilePhotoStore: LocalProfilePhotoStore? = null,
+    profilePhotoRefreshKey: Int = 0
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -142,7 +145,8 @@ fun ConversationScreen(
     val stickerLibraryError by viewModel.stickerLibraryError.collectAsState()
     val localGifs by viewModel.localGifs.collectAsState()
     val gifLibraryError by viewModel.gifLibraryError.collectAsState()
-    val title = conversations.firstOrNull { it.id == id }?.title ?: "Conversación"
+    val conversation = conversations.firstOrNull { it.id == id }
+    val title = conversation?.title ?: "Conversación"
     var draft by remember(id) { mutableStateOf("") }
     var stickerPreparationError by remember(id) { mutableStateOf<String?>(null) }
     var gifPreparationError by remember(id) { mutableStateOf<String?>(null) }
@@ -495,7 +499,18 @@ fun ConversationScreen(
                     Modifier.weight(1f).clickable(onClick = onOpenInfo).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ContactAvatar(title.take(2).uppercase(), 0xFFD1F2E8, size = 42)
+                    CachedProfileAvatar(
+                        serverOrigin = serverOrigin,
+                        remoteUserId = if (conversation?.group == false) {
+                            conversation.remoteUserId
+                        } else {
+                            null
+                        },
+                        displayName = title,
+                        photoStore = profilePhotoStore,
+                        refreshKey = profilePhotoRefreshKey,
+                        size = 42
+                    )
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
                         Text(
                             title,

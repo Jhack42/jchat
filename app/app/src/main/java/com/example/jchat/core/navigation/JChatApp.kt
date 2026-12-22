@@ -4,6 +4,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -94,6 +95,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val TAG = "JChatApp"
 
 private enum class AppGate {
     SERVER,
@@ -275,6 +278,9 @@ fun JChatApp(
                             serverResponse = "authenticated=true, saved_account_matches=false",
                             nextAction = "cleared_saved_token_and_returned_to_login"
                         )
+                    } else {
+                        detectedAccount = tokenStore.updateAccountProfile(detectedUrl, profile)
+                            ?: detectedAccount
                     }
                 } else {
                     tokenStore.clear(detectedUrl)
@@ -711,6 +717,7 @@ private fun AuthenticatedJChatApp(
     val darkSetting by appViewModel.darkTheme.collectAsState()
     val dynamicColors by appViewModel.dynamicColors.collectAsState()
     val profilePhotoRevision by appViewModel.profilePhotoRevision.collectAsState()
+    val activeProfileAccount = accounts.firstOrNull { it.id == activeAccountId }
     val messageDeletionDiagnostics by appViewModel.messageDeletionDiagnostics.collectAsState()
     val fileTransferDiagnostics by appViewModel.fileTransferDiagnostics.collectAsState()
     val historyTransferStatus by appViewModel.historyTransferStatus.collectAsState()
@@ -774,6 +781,28 @@ private fun AuthenticatedJChatApp(
                 com.example.jchat.data.push.CallNotificationPublisher.ACTION_DECLINE ->
                     callManager.rejectIncoming()
             }
+        }
+    }
+    LaunchedEffect(activeProfileAccount?.id, activeProfileAccount?.picture, serverUrl) {
+        val account = activeProfileAccount ?: return@LaunchedEffect
+        try {
+            val result = withContext(Dispatchers.IO) {
+                val changed = account.picture?.let {
+                    localProfilePhotoStore.prepareGoogleAvatar(
+                        account.serverUrl,
+                        account.userId,
+                        it
+                    )
+                } ?: false
+                changed to localProfilePhotoStore.metadata(account.serverUrl, account.userId)
+            }
+            if (result.second != null || result.first) {
+                appViewModel.onLocalProfilePhotoChanged(result.second, !result.first)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            Log.w(TAG, "No se pudo preparar la foto de perfil local.", exception)
         }
     }
 
@@ -858,7 +887,13 @@ private fun AuthenticatedJChatApp(
             modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding)
         ) {
             composable("chats") {
-                ChatsScreen(appViewModel) {
+                ChatsScreen(
+                    viewModel = appViewModel,
+                    serverOrigin = serverUrl,
+                    accountUserId = activeProfileAccount?.userId,
+                    profilePhotoStore = localProfilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRevision
+                ) {
                     if (it == "accounts") navController.navigate("accounts")
                     else navController.navigate(it.asRoute())
                 }
@@ -869,6 +904,8 @@ private fun AuthenticatedJChatApp(
                     localAccountId = activeAccountId.orEmpty(),
                     token = token,
                     serverConnected = connectionState == ServerConnectionState.CONNECTED,
+                    profilePhotoStore = localProfilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRevision,
                     viewModel = appViewModel,
                     onOpenConversation = { conversationId ->
                         navController.navigate("conversation/$conversationId")
@@ -994,7 +1031,9 @@ private fun AuthenticatedJChatApp(
                         )
                     },
                     mediaPickerTab,
-                    { mediaPickerTab = it }
+                    { mediaPickerTab = it },
+                    localProfilePhotoStore,
+                    profilePhotoRevision
                 )
             }
             composable(
@@ -1025,6 +1064,8 @@ private fun AuthenticatedJChatApp(
                     id = backStack.arguments?.getString("id").orEmpty(),
                     viewModel = appViewModel,
                     serverOrigin = serverUrl,
+                    profilePhotoStore = localProfilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRevision,
                     onBack = { navController.popBackStack() },
                     onOpenMedia = {
                         navController.navigate(
@@ -1074,6 +1115,7 @@ private fun AuthenticatedJChatApp(
                             MyProfileScreen(
                                 account = activeAccount,
                                 chatStore = localChatStore,
+                                profilePhotoRefreshKey = profilePhotoRevision,
                                 onBack = { navController.popBackStack() },
                                 onLocalProfilePhotoChanged = { metadata, initialLoad ->
                                     appViewModel.onLocalProfilePhotoChanged(metadata, initialLoad)

@@ -21,7 +21,8 @@ data class AccountProfile(
     val email: String,
     val username: String,
     val firstName: String,
-    val lastName: String
+    val lastName: String,
+    val picture: String? = null
 ) {
     val displayName: String
         get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
@@ -45,7 +46,8 @@ data class SavedAccount(
     val email: String,
     val username: String,
     val firstName: String,
-    val lastName: String
+    val lastName: String,
+    val picture: String? = null
 ) {
     val displayName: String
         get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
@@ -297,7 +299,10 @@ object JChatApi {
             email = user.optString("correo"),
             username = user.optString("nombreUsuario"),
             firstName = user.optString("nombre"),
-            lastName = user.optString("apellido")
+            lastName = user.optString("apellido"),
+            picture = user.optString("picture").takeIf {
+                it.isNotBlank() && it != "null"
+            }
         )
     }
 

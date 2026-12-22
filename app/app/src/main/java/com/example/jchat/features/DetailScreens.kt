@@ -56,6 +56,7 @@ import com.example.jchat.data.local.ProfileAvatarContact
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.data.media.GoogleAvatarDownloader
 import com.example.jchat.data.settings.DevelopmentModeSettings
 import com.example.jchat.core.ui.SectionLabel
 import kotlinx.coroutines.Dispatchers
@@ -848,10 +849,47 @@ private fun DevelopmentSettingRow(
     }
 }
 
+private data class LoadedProfilePhoto(
+    val avatar: ImageBitmap?,
+    val metadata: LocalProfileImageMetadata?,
+    val hasCustomPhoto: Boolean,
+    val hasGooglePhoto: Boolean,
+    val selectedSource: String,
+    val activePhotoChanged: Boolean,
+    val downloadError: String?
+)
+
+@Composable
+private fun ProfilePhotoSourceOption(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onClick, enabled = enabled)
+        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @Composable
 fun MyProfileScreen(
     account: SavedAccount,
     chatStore: SqlCipherChatStore,
+    profilePhotoRefreshKey: Int = 0,
     onBack: () -> Unit,
     onLocalProfilePhotoChanged: (LocalProfileImageMetadata?, Boolean) -> Unit = { _, _ -> },
     onProfileSharingChanged: () -> Unit = {}
@@ -861,6 +899,8 @@ fun MyProfileScreen(
     val photoStore = remember(context, chatStore) { LocalProfilePhotoStore(context, chatStore) }
     var avatar by remember(account.id) { mutableStateOf<ImageBitmap?>(null) }
     var hasLocalPhoto by remember(account.id) { mutableStateOf(false) }
+    var hasGooglePhoto by remember(account.id) { mutableStateOf(false) }
+    var selectedPhotoSource by remember(account.id) { mutableStateOf("CUSTOM") }
     var loading by remember(account.id) { mutableStateOf(true) }
     var savingPhoto by remember { mutableStateOf(false) }
     var errorMessage by remember(account.id) { mutableStateOf<String?>(null) }
@@ -876,18 +916,33 @@ fun MyProfileScreen(
                 errorMessage = null
                 try {
                     val savedPhoto = withContext(Dispatchers.IO) {
-                        photoStore.saveFromUri(
+                        photoStore.saveSourceFromUri(
                             account.serverUrl,
                             account.userId,
+                            "CUSTOM",
                             context.contentResolver,
                             uri
+                        )
+                        check(photoStore.copySourceToActive(
+                            account.serverUrl,
+                            account.userId,
+                            "CUSTOM"
+                        )) { "No se pudo activar la foto personalizada." }
+                        chatStore.saveProfilePhotoPreferences(
+                            account.serverUrl,
+                            account.userId,
+                            "CUSTOM",
+                            account.picture
                         )
                         photoStore.loadThumbnail(account.serverUrl, account.userId)?.asImageBitmap() to
                             photoStore.metadata(account.serverUrl, account.userId)
                     }
                     avatar = savedPhoto.first
                     hasLocalPhoto = true
+                    selectedPhotoSource = "CUSTOM"
                     onLocalProfilePhotoChanged(savedPhoto.second, false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (exception: Exception) {
                     errorMessage = exception.message ?: "No se pudo actualizar la foto de perfil."
                 } finally {
@@ -897,21 +952,234 @@ fun MyProfileScreen(
         }
     }
 
-    LaunchedEffect(account.id, account.serverUrl, account.userId) {
+    fun selectPhotoSource(source: String) {
+        scope.launch {
+            savingPhoto = true
+            errorMessage = null
+            try {
+                val selectedPhoto = withContext(Dispatchers.IO) {
+                    if (source == "GOOGLE") {
+                        val preferences = chatStore.profilePhotoPreferences(
+                            account.serverUrl,
+                            account.userId
+                        )
+                        val cachedGooglePhoto = photoStore.sourceMetadata(
+                            account.serverUrl,
+                            account.userId,
+                            "GOOGLE"
+                        )
+                        if (cachedGooglePhoto == null ||
+                            (account.picture != null && preferences?.second != account.picture)
+                        ) {
+                            val googleUrl = account.picture
+                                ?: error("Esta cuenta no tiene una foto de Google disponible.")
+                            val bytes = GoogleAvatarDownloader.download(googleUrl)
+                            photoStore.saveSourceFromBytes(
+                                account.serverUrl,
+                                account.userId,
+                                "GOOGLE",
+                                bytes
+                            )
+                        }
+                    }
+                    check(photoStore.copySourceToActive(
+                        account.serverUrl,
+                        account.userId,
+                        source
+                    )) {
+                        if (source == "GOOGLE") "No se pudo activar la foto de Google."
+                        else "Primero añade una foto personalizada."
+                    }
+                    chatStore.saveProfilePhotoPreferences(
+                        account.serverUrl,
+                        account.userId,
+                        source,
+                        account.picture
+                            ?: chatStore.profilePhotoPreferences(
+                                account.serverUrl,
+                                account.userId
+                            )?.second
+                    )
+                    Triple(
+                        photoStore.loadThumbnail(account.serverUrl, account.userId)?.asImageBitmap(),
+                        photoStore.metadata(account.serverUrl, account.userId),
+                        photoStore.sourceMetadata(account.serverUrl, account.userId, "GOOGLE") != null
+                    )
+                }
+                avatar = selectedPhoto.first
+                selectedPhotoSource = source
+                hasGooglePhoto = selectedPhoto.third
+                onLocalProfilePhotoChanged(selectedPhoto.second, false)
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                errorMessage = exception.message ?: "No se pudo cambiar la foto de perfil."
+            } finally {
+                savingPhoto = false
+            }
+        }
+    }
+
+    fun deleteCustomPhoto() {
+        scope.launch {
+            savingPhoto = true
+            errorMessage = null
+            val previousSource = selectedPhotoSource
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    var source = selectedPhotoSource
+                    if (source == "CUSTOM") {
+                        val googleUrl = account.picture
+                        val preferences = chatStore.profilePhotoPreferences(
+                            account.serverUrl,
+                            account.userId
+                        )
+                        val cachedGooglePhoto = photoStore.sourceMetadata(
+                            account.serverUrl,
+                            account.userId,
+                            "GOOGLE"
+                        )
+                        if (googleUrl != null || cachedGooglePhoto != null) {
+                            if (
+                                cachedGooglePhoto == null ||
+                                (googleUrl != null && preferences?.second != googleUrl)
+                            ) {
+                                val currentGoogleUrl = googleUrl
+                                    ?: error("No se pudo actualizar la foto de Google.")
+                                val bytes = GoogleAvatarDownloader.download(currentGoogleUrl)
+                                photoStore.saveSourceFromBytes(
+                                    account.serverUrl,
+                                    account.userId,
+                                    "GOOGLE",
+                                    bytes
+                                )
+                            }
+                            check(photoStore.copySourceToActive(
+                                account.serverUrl,
+                                account.userId,
+                                "GOOGLE"
+                            )) { "No se pudo activar la foto de Google." }
+                            source = "GOOGLE"
+                        } else {
+                            photoStore.delete(account.serverUrl, account.userId)
+                        }
+                        chatStore.saveProfilePhotoPreferences(
+                            account.serverUrl,
+                            account.userId,
+                            source,
+                            account.picture ?: preferences?.second
+                        )
+                    }
+                    photoStore.deleteSource(account.serverUrl, account.userId, "CUSTOM")
+                    Triple(
+                        photoStore.loadThumbnail(account.serverUrl, account.userId)?.asImageBitmap(),
+                        photoStore.metadata(account.serverUrl, account.userId),
+                        source
+                    )
+                }
+                avatar = result.first
+                hasLocalPhoto = false
+                selectedPhotoSource = result.third
+                hasGooglePhoto = hasGooglePhoto || result.third == "GOOGLE"
+                if (previousSource == "CUSTOM") {
+                    onLocalProfilePhotoChanged(result.second, false)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                errorMessage = exception.message ?: "No se pudo eliminar la foto personalizada."
+            } finally {
+                savingPhoto = false
+            }
+        }
+    }
+
+    LaunchedEffect(account.id, account.serverUrl, account.userId, profilePhotoRefreshKey) {
         loading = true
         errorMessage = null
         try {
             val localPhoto = withContext(Dispatchers.IO) {
-                val exists = chatStore.profilePhotoPath(account.serverUrl, account.userId) != null
-                Triple(
-                    exists,
-                    photoStore.loadThumbnail(account.serverUrl, account.userId)?.asImageBitmap(),
-                    if (exists) photoStore.metadata(account.serverUrl, account.userId) else null
+                val activeBeforePreparation = photoStore.metadata(account.serverUrl, account.userId)
+                val customMetadata = photoStore.sourceMetadata(
+                    account.serverUrl,
+                    account.userId,
+                    "CUSTOM"
+                )
+                if (customMetadata == null && activeBeforePreparation != null) {
+                    photoStore.copyActiveToSource(
+                        account.serverUrl,
+                        account.userId,
+                        "CUSTOM"
+                    )
+                }
+                var googleDownloadError: String? = null
+                if (account.picture != null) {
+                    try {
+                        photoStore.prepareGoogleAvatar(
+                            account.serverUrl,
+                            account.userId,
+                            account.picture
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (exception: Exception) {
+                        googleDownloadError = exception.message
+                    }
+                }
+                val activeMetadata = photoStore.metadata(account.serverUrl, account.userId)
+                val previousPreferences = chatStore.profilePhotoPreferences(
+                    account.serverUrl,
+                    account.userId
+                )
+                var source = previousPreferences?.first
+                    ?: if (activeMetadata != null) "CUSTOM"
+                    else if (account.picture != null) "GOOGLE"
+                    else "CUSTOM"
+                val customAvailable = photoStore.sourceMetadata(
+                    account.serverUrl,
+                    account.userId,
+                    "CUSTOM"
+                ) != null
+                val googleAvailable = photoStore.sourceMetadata(
+                    account.serverUrl,
+                    account.userId,
+                    "GOOGLE"
+                ) != null
+                if (source == "CUSTOM" && !customAvailable && googleAvailable) {
+                    source = "GOOGLE"
+                }
+                chatStore.saveProfilePhotoPreferences(
+                    account.serverUrl,
+                    account.userId,
+                    source,
+                    previousPreferences?.second
+                )
+                if ((source == "GOOGLE" && googleAvailable) ||
+                    (source == "CUSTOM" && customAvailable)
+                ) {
+                    check(photoStore.copySourceToActive(account.serverUrl, account.userId, source)) {
+                        "No se pudo activar la foto de perfil seleccionada."
+                    }
+                }
+                val activeAfterSelection = photoStore.metadata(account.serverUrl, account.userId)
+                LoadedProfilePhoto(
+                    avatar = photoStore.loadThumbnail(account.serverUrl, account.userId)?.asImageBitmap(),
+                    metadata = activeAfterSelection,
+                    hasCustomPhoto = customAvailable,
+                    hasGooglePhoto = googleAvailable,
+                    selectedSource = source,
+                    activePhotoChanged = activeBeforePreparation?.sha256 != activeAfterSelection?.sha256,
+                    downloadError = googleDownloadError
                 )
             }
-            hasLocalPhoto = localPhoto.first
-            avatar = localPhoto.second
-            localPhoto.third?.let { onLocalProfilePhotoChanged(it, true) }
+            avatar = localPhoto.avatar
+            hasLocalPhoto = localPhoto.hasCustomPhoto
+            hasGooglePhoto = localPhoto.hasGooglePhoto
+            selectedPhotoSource = localPhoto.selectedSource
+            if (localPhoto.activePhotoChanged) {
+                onLocalProfilePhotoChanged(localPhoto.metadata, false)
+            }
+            localPhoto.downloadError?.let { errorMessage = it }
             val settings = withContext(Dispatchers.IO) {
                 val identityRef = chatStore.accountIdentityRef(account.serverUrl, account.userId)
                 identityRef?.let {
@@ -925,6 +1193,8 @@ fun MyProfileScreen(
             ownerIdentityRef = settings?.first
             sharingEnabled = settings?.second ?: false
             profileContacts = settings?.third.orEmpty()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (exception: Exception) {
             errorMessage = exception.message ?: "No se pudo cargar la foto local."
         } finally {
@@ -949,7 +1219,10 @@ fun MyProfileScreen(
             CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(24.dp))
         } else {
             Column(
-                Modifier.fillMaxWidth().padding(top = 24.dp),
+                Modifier.fillMaxWidth()
+                    .weight(1f)
+                    .padding(top = 24.dp)
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (avatar == null) {
@@ -989,30 +1262,35 @@ fun MyProfileScreen(
                         else "Añadir foto"
                     )
                 }
+                if (account.picture != null) {
+                    ProfilePhotoSourceOption(
+                        title = "Foto de Google",
+                        subtitle = if (hasGooglePhoto) {
+                            "Descargada y guardada en este dispositivo"
+                        } else {
+                            "Se descargará y guardará en este dispositivo"
+                        },
+                        selected = selectedPhotoSource == "GOOGLE",
+                        enabled = !savingPhoto,
+                        onClick = { selectPhotoSource("GOOGLE") }
+                    )
+                }
+                if (hasLocalPhoto) {
+                    ProfilePhotoSourceOption(
+                        title = "Foto personalizada",
+                        subtitle = "Guardada en este dispositivo",
+                        selected = selectedPhotoSource == "CUSTOM",
+                        enabled = !savingPhoto,
+                        onClick = { selectPhotoSource("CUSTOM") }
+                    )
+                }
                 if (hasLocalPhoto) {
                     OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                savingPhoto = true
-                                errorMessage = null
-                                try {
-                                    withContext(Dispatchers.IO) {
-                                        photoStore.delete(account.serverUrl, account.userId)
-                                    }
-                                    avatar = null
-                                    hasLocalPhoto = false
-                                    onLocalProfilePhotoChanged(null, false)
-                                } catch (exception: Exception) {
-                                    errorMessage = exception.message ?: "No se pudo eliminar la foto."
-                                } finally {
-                                    savingPhoto = false
-                                }
-                            }
-                        },
+                        onClick = ::deleteCustomPhoto,
                         enabled = !savingPhoto,
                         modifier = Modifier.padding(top = 8.dp)
                     ) {
-                        Text("Eliminar foto")
+                        Text("Eliminar foto personalizada")
                     }
                 }
                 Text(
@@ -1034,20 +1312,20 @@ fun MyProfileScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "La foto se guarda solo en este dispositivo.",
+                    "Las fotos se guardan en este dispositivo. El servidor Realtime solo retransmite actualizaciones a contactos autorizados.",
                     Modifier.padding(top = 12.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 18.dp))
                 Text(
-                    "Sincronización de metadatos",
+                    "Compartir foto con contactos",
                     Modifier.fillMaxWidth().padding(horizontal = 24.dp),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "No se transfiere ninguna imagen. El estado se comparte solo con los contactos que autorices.",
+                    "La imagen y sus metadatos viajan por Realtime/TLS; no se almacenan en el servidor y solo se envían a los contactos que autorices.",
                     Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1057,9 +1335,9 @@ fun MyProfileScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Compartir estado", style = MaterialTheme.typography.titleSmall)
+                        Text("Compartir foto de perfil", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "TLS_ONLY para metadatos; E2EE próximamente, deshabilitado.",
+                            "Autoriza contactos individualmente para recibir la foto.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

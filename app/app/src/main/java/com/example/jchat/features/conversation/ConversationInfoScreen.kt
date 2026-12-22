@@ -37,13 +37,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.jchat.core.navigation.AppViewModel
-import com.example.jchat.core.ui.ContactAvatar
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.AudioTransferMode
 import com.example.jchat.data.local.CallAccessRule
 import com.example.jchat.data.local.ConversationSettings
 import com.example.jchat.data.local.MessagePersistenceMode
 import com.example.jchat.data.local.VideoCompressionMode
+import com.example.jchat.data.media.LocalProfilePhotoStore
+import com.example.jchat.features.CachedProfileAvatar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -54,7 +55,9 @@ fun ConversationInfoScreen(
     serverOrigin: String,
     onBack: () -> Unit,
     onOpenMedia: () -> Unit,
-    onOpenStorage: () -> Unit
+    onOpenStorage: () -> Unit,
+    profilePhotoStore: LocalProfilePhotoStore? = null,
+    profilePhotoRefreshKey: Int = 0
 ) {
     val context = LocalContext.current
     val conversations by viewModel.conversations.collectAsState()
@@ -164,9 +167,12 @@ fun ConversationInfoScreen(
                     Modifier.fillMaxWidth().padding(top = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    ContactAvatar(
-                        conversation.title.take(2).uppercase(),
-                        0xFFD1F2E8,
+                    CachedProfileAvatar(
+                        serverOrigin = serverOrigin,
+                        remoteUserId = if (conversation.group) null else conversation.remoteUserId,
+                        displayName = conversation.title,
+                        photoStore = profilePhotoStore,
+                        refreshKey = profilePhotoRefreshKey,
                         size = 104
                     )
                     Text(

@@ -40,7 +40,14 @@ import java.text.DateFormat
 import java.util.Date
 
 @Composable
-fun ChatsScreen(viewModel: AppViewModel, onOpen: (String) -> Unit) {
+fun ChatsScreen(
+    viewModel: AppViewModel,
+    serverOrigin: String,
+    accountUserId: String?,
+    profilePhotoStore: LocalProfilePhotoStore?,
+    profilePhotoRefreshKey: Int,
+    onOpen: (String) -> Unit
+) {
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("Todos") }
     var menuExpanded by remember { mutableStateOf(false) }
@@ -52,7 +59,14 @@ fun ChatsScreen(viewModel: AppViewModel, onOpen: (String) -> Unit) {
         ScreenTitle("JChat", "Tus conversaciones", trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { onOpen("accounts") }) {
-                    MaterialSymbol("account_circle", color = MaterialTheme.colorScheme.primary)
+                    CachedProfileAvatar(
+                        serverOrigin = serverOrigin,
+                        remoteUserId = accountUserId,
+                        displayName = "Cuenta",
+                        photoStore = profilePhotoStore,
+                        refreshKey = profilePhotoRefreshKey,
+                        size = 36
+                    )
                 }
                 Box {
                     TextButton(onClick = { menuExpanded = true }) {
@@ -78,7 +92,12 @@ fun ChatsScreen(viewModel: AppViewModel, onOpen: (String) -> Unit) {
         }
         LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
             items(visible, key = { it.id }) { conversation ->
-                ConversationItem(conversation) {
+                ConversationItem(
+                    conversation = conversation,
+                    serverOrigin = serverOrigin,
+                    profilePhotoStore = profilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRefreshKey
+                ) {
                     onOpen(if (conversation.group) "group:${conversation.id}" else "chat:${conversation.id}")
                 }
             }
@@ -88,12 +107,25 @@ fun ChatsScreen(viewModel: AppViewModel, onOpen: (String) -> Unit) {
 }
 
 @Composable
-private fun ConversationItem(conversation: LocalConversation, onClick: () -> Unit) {
+private fun ConversationItem(
+    conversation: LocalConversation,
+    serverOrigin: String,
+    profilePhotoStore: LocalProfilePhotoStore?,
+    profilePhotoRefreshKey: Int,
+    onClick: () -> Unit
+) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        ContactAvatar(conversation.title.take(2).uppercase(), 0xFFD1F2E8, size = 54)
+        CachedProfileAvatar(
+            serverOrigin = serverOrigin,
+            remoteUserId = if (conversation.group) null else conversation.remoteUserId,
+            displayName = conversation.title,
+            photoStore = profilePhotoStore,
+            refreshKey = profilePhotoRefreshKey,
+            size = 54
+        )
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -152,6 +184,8 @@ fun ContactsScreen(
     localAccountId: String,
     token: String,
     serverConnected: Boolean,
+    profilePhotoStore: LocalProfilePhotoStore?,
+    profilePhotoRefreshKey: Int,
     viewModel: AppViewModel,
     onOpenConversation: (String) -> Unit
 ) {
@@ -216,6 +250,9 @@ fun ContactsScreen(
             else -> searchResults.forEach { contact ->
                 ContactSearchItem(
                     contact = contact,
+                    serverOrigin = serverUrl,
+                    profilePhotoStore = profilePhotoStore,
+                    profilePhotoRefreshKey = profilePhotoRefreshKey,
                     loading = startingContactId == contact.id,
                     enabled = startingContactId == null,
                     onStartConversation = {
@@ -334,16 +371,25 @@ private fun looksLikeHtml(value: String): Boolean {
 @Composable
 private fun ContactSearchItem(
     contact: ContactSearchResult,
+    serverOrigin: String,
+    profilePhotoStore: LocalProfilePhotoStore?,
+    profilePhotoRefreshKey: Int,
     loading: Boolean,
     enabled: Boolean,
     onStartConversation: () -> Unit
 ) {
-    val initials = contact.displayName.take(2).uppercase()
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        ContactAvatar(initials, 0xFFD1F2E8)
+        CachedProfileAvatar(
+            serverOrigin = serverOrigin,
+            remoteUserId = contact.id.toString(),
+            displayName = contact.displayName,
+            photoStore = profilePhotoStore,
+            refreshKey = profilePhotoRefreshKey,
+            size = 52
+        )
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Text(contact.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text("@${contact.username}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
