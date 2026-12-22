@@ -80,28 +80,35 @@ describe("Web operation persistence", () => {
     const secondScope = "identity-2:device-2";
     const firstContact = "00000000-0000-4000-8000-000000000001";
     const secondContact = "00000000-0000-4000-8000-000000000002";
+    const firstContactRef = `jchat:identity:v1:ed25519-sha256:${"A".repeat(43)}`;
+    const secondContactRef = `jchat:identity:v1:ed25519-sha256:${"B".repeat(43)}`;
     await replacePersistedContactNames(firstScope, [{
       contactIdentityId: firstContact,
+      contactIdentityRef: firstContactRef,
       localName: "Nombre anterior",
     }]);
     await replacePersistedContactNames(secondScope, [{
       contactIdentityId: secondContact,
+      contactIdentityRef: secondContactRef,
       localName: "Otra cuenta",
     }]);
 
     await replacePersistedContactNames(firstScope, [{
       contactIdentityId: firstContact,
+      contactIdentityRef: firstContactRef,
       localName: "Nombre actualizado",
     }]);
 
     expect(await persistedContactNames(firstScope)).toEqual([{
       scopeKey: firstScope,
       contactIdentityId: firstContact,
+      contactIdentityRef: firstContactRef,
       localName: "Nombre actualizado",
     }]);
     expect(await persistedContactNames(secondScope)).toEqual([{
       scopeKey: secondScope,
       contactIdentityId: secondContact,
+      contactIdentityRef: secondContactRef,
       localName: "Otra cuenta",
     }]);
   });

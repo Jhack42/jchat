@@ -5,7 +5,9 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ContactNameEntry {
     pub contact_identity_id: Uuid,
-    pub local_name: String,
+    #[serde(default)]
+    pub contact_identity_ref: Option<String>,
+    pub local_name: Option<String>,
 }
 
 pub const CALL_PROTOCOL_VERSION: u16 = 1;
@@ -725,6 +727,7 @@ mod tests {
             "request_id": request_id,
             "contacts": [{
                 "contact_identity_id": contact_identity_id,
+                "contact_identity_ref": "jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "local_name": "Mi contacto",
             }],
         }))
@@ -736,7 +739,11 @@ mod tests {
             owner_identity_id,
             contacts: vec![ContactNameEntry {
                 contact_identity_id,
-                local_name: "Mi contacto".to_owned(),
+                contact_identity_ref: Some(
+                    "jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        .to_owned(),
+                ),
+                local_name: Some("Mi contacto".to_owned()),
             }],
         }
         .json();
@@ -745,6 +752,10 @@ mod tests {
         assert_eq!(
             decoded["contacts"][0]["contact_identity_id"],
             contact_identity_id.to_string()
+        );
+        assert_eq!(
+            decoded["contacts"][0]["contact_identity_ref"],
+            "jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         );
         assert_eq!(decoded["contacts"][0]["local_name"], "Mi contacto");
 

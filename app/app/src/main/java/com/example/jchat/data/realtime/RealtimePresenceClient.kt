@@ -283,7 +283,8 @@ sealed interface RealtimeInboundEvent {
 
 data class ContactNameEntry(
     val contactIdentityId: String,
-    val localName: String
+    val contactIdentityRef: String?,
+    val localName: String?
 )
 
 enum class RealtimeConnectionState {
@@ -912,7 +913,8 @@ class RealtimePresenceClient {
             encodedContacts.put(
                 JSONObject()
                     .put("contact_identity_id", contact.contactIdentityId)
-                    .put("local_name", contact.localName)
+                    .put("contact_identity_ref", contact.contactIdentityRef ?: JSONObject.NULL)
+                    .put("local_name", contact.localName ?: JSONObject.NULL)
             )
         }
         return sendProfileMetadata(
@@ -1311,13 +1313,23 @@ class RealtimePresenceClient {
                         val contact = contacts.getJSONObject(index)
                         val identityId = contact.getString("contact_identity_id")
                             .also(UUID::fromString)
-                        val localName = contact.getString("local_name").trim()
-                        require(
-                            localName.isNotBlank() &&
-                                localName.length <= 120 &&
-                                localName.none(Char::isISOControl)
-                        ) { "Un nombre guardado recibido no es válido." }
-                        ContactNameEntry(identityId, localName)
+                        val identityRef = if (contact.isNull("contact_identity_ref")) {
+                            null
+                        } else {
+                            contact.getString("contact_identity_ref")
+                        }
+                        val localName = if (contact.isNull("local_name")) {
+                            null
+                        } else {
+                            contact.getString("local_name").trim().also {
+                                require(
+                                    it.isNotBlank() &&
+                                        it.length <= 120 &&
+                                        it.none(Char::isISOControl)
+                                ) { "Un nombre guardado recibido no es válido." }
+                            }
+                        }
+                        ContactNameEntry(identityId, identityRef, localName)
                     }
                 )
             }

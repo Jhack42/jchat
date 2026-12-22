@@ -164,7 +164,7 @@ class RealtimePresenceClientTest {
         assertEquals("00000000-0000-4000-8000-000000000002", request.requesterDeviceId)
 
         val state = client.parseInboundEvent(
-            """{"type":"contact_names_sync_state","request_id":"00000000-0000-4000-8000-000000000004","owner_identity_id":"00000000-0000-4000-8000-000000000001","contacts":[{"contact_identity_id":"00000000-0000-4000-8000-000000000003","local_name":"Mi contacto"}]}"""
+            """{"type":"contact_names_sync_state","request_id":"00000000-0000-4000-8000-000000000004","owner_identity_id":"00000000-0000-4000-8000-000000000001","contacts":[{"contact_identity_id":"00000000-0000-4000-8000-000000000003","contact_identity_ref":"jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","local_name":"Mi contacto"}]}"""
         ) as RealtimeInboundEvent.ContactNamesSyncState
         assertEquals("00000000-0000-4000-8000-000000000004", state.requestId)
         assertEquals("00000000-0000-4000-8000-000000000001", state.ownerIdentityId)
@@ -172,6 +172,7 @@ class RealtimePresenceClientTest {
             listOf(
                 ContactNameEntry(
                     "00000000-0000-4000-8000-000000000003",
+                    "jchat:identity:v1:ed25519-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     "Mi contacto"
                 )
             ),

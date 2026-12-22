@@ -971,12 +971,25 @@ export class WebRealtimeClient {
         if (
           typeof contact.contact_identity_id !== "string"
           || !UUID_PATTERN.test(contact.contact_identity_id)
-          || typeof contact.local_name !== "string"
-          || contact.local_name.trim().length === 0
-          || contact.local_name.trim().length > 120
-          || /[\u0000-\u001f\u007f-\u009f]/u.test(contact.local_name)
+          || (
+            contact.contact_identity_ref !== undefined
+            && contact.contact_identity_ref !== null
+            && (
+              typeof contact.contact_identity_ref !== "string"
+              || !isProfileIdentityRef(contact.contact_identity_ref)
+            )
+          )
+          || (
+            contact.local_name !== null
+            && (
+              typeof contact.local_name !== "string"
+              || contact.local_name.trim().length === 0
+              || contact.local_name.trim().length > 120
+              || /[\u0000-\u001f\u007f-\u009f]/u.test(contact.local_name)
+            )
+          )
         ) {
-          throw new Error("Un nombre de contacto sincronizado no es válido.");
+          throw new Error("Un contacto sincronizado no es válido.");
         }
         const contactIdentityId = contact.contact_identity_id.toLowerCase();
         if (contactIdentityId === identityId.toLowerCase()
@@ -986,7 +999,12 @@ export class WebRealtimeClient {
         seenIdentityIds.add(contactIdentityId);
         return {
           contactIdentityId,
-          localName: contact.local_name.trim(),
+          contactIdentityRef: typeof contact.contact_identity_ref === "string"
+            ? contact.contact_identity_ref
+            : null,
+          localName: typeof contact.local_name === "string"
+            ? contact.local_name.trim()
+            : null,
         };
       });
 
@@ -996,6 +1014,15 @@ export class WebRealtimeClient {
       window.dispatchEvent(new CustomEvent("jchat:contact-names-updated", {
         detail: { ownerIdentityId: identityId, contacts },
       }));
+    }
+    for (const contact of contacts) {
+      if (!contact.contactIdentityRef) continue;
+      const current = await persistedProfile(scopeKey, contact.contactIdentityId);
+      await this.requestProfileAvatarSync(
+        contact.contactIdentityRef,
+        current?.avatarVersion ?? 0,
+        current?.avatarManifestHash ?? "",
+      );
     }
   }
 

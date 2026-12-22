@@ -61,7 +61,8 @@ export type PersistedWebProfile = {
 export type PersistedWebContactName = {
   scopeKey: string;
   contactIdentityId: string;
-  localName: string;
+  contactIdentityRef: string | null;
+  localName: string | null;
 };
 
 export type PersistedWebMessage = {

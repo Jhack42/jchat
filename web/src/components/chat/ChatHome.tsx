@@ -237,10 +237,15 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
           (lastActivity.get(left.conversationId) ?? left.lastActivityAt),
       );
     setConversations(orderedConversations);
-    setSavedContactNames(Object.fromEntries(storedContactNames.map((contact) => [
-      contact.contactIdentityId.toLowerCase(),
-      contact.localName,
-    ])));
+    setSavedContactNames(Object.fromEntries(storedContactNames
+      .filter(
+        (contact): contact is PersistedWebContactName & { localName: string } =>
+          contact.localName !== null,
+      )
+      .map((contact) => [
+        contact.contactIdentityId.toLowerCase(),
+        contact.localName,
+      ])));
     setAllMessages(orderedMessages);
     setChatLoadError(null);
     setConversationId((current) =>
@@ -370,10 +375,17 @@ export function ChatHome({ user }: Readonly<{ user: AuthenticatedUser }>) {
         update?.ownerIdentityId !== identityId
         || !Array.isArray(update.contacts)
       ) return;
-      setSavedContactNames(Object.fromEntries(update.contacts.map((contact) => [
-        contact.contactIdentityId.toLowerCase(),
-        contact.localName,
-      ])));
+      setSavedContactNames(Object.fromEntries(update.contacts
+        .filter(
+          (contact): contact is Pick<
+            PersistedWebContactName,
+            "contactIdentityId" | "localName"
+          > & { localName: string } => contact.localName !== null,
+        )
+        .map((contact) => [
+          contact.contactIdentityId.toLowerCase(),
+          contact.localName,
+        ])));
       recordDiagnostic(
         `Se sincronizaron ${update.contacts.length} nombres guardados de contactos.`,
       );

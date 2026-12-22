@@ -3631,7 +3631,11 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private suspend fun publishLocalContactNamesSnapshot(requestId: String): Boolean {
         val accountId = activeAccountId ?: return false
         val store = chatStore ?: return false
+        val ownerIdentityRef = localIdentityRef?.takeIf(String::isNotBlank) ?: return false
         val contacts = withContext(Dispatchers.IO) {
+            store.syncProfileAvatarContactsFromChats(ownerIdentityRef, accountId)
+            val contactRefsByRoute = store.profileAvatarContacts(ownerIdentityRef)
+                .associateBy { "${it.serverOrigin.trimEnd('/')}|${it.remoteUserId}" }
             store.conversations(accountId)
                 .asSequence()
                 .filterNot { it.group }
@@ -3639,11 +3643,19 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     val identityId = conversation.peerIdentityId
                         ?.takeIf(String::isNotBlank)
                         ?: return@mapNotNull null
+                    val serverOrigin = conversation.routeServerOrigin
+                        ?.takeIf(String::isNotBlank)
+                        ?: return@mapNotNull null
+                    val remoteUserId = conversation.remoteUserId
+                        ?.takeIf(String::isNotBlank)
+                        ?: return@mapNotNull null
+                    val profileContact = contactRefsByRoute[
+                        "${serverOrigin.trimEnd('/')}|$remoteUserId"
+                    ] ?: return@mapNotNull null
                     val localName = conversation.localContactName
                         ?.trim()
                         ?.takeIf(String::isNotBlank)
-                        ?: return@mapNotNull null
-                    ContactNameEntry(identityId, localName)
+                    ContactNameEntry(identityId, profileContact.identityRef, localName)
                 }
                 .distinctBy(ContactNameEntry::contactIdentityId)
                 .toList()
@@ -3671,6 +3683,7 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     val identityId = conversation.peerIdentityId ?: return@forEach
                     val remoteUserId = conversation.remoteUserId ?: return@forEach
                     val serverOrigin = conversation.routeServerOrigin ?: return@forEach
+                    if (identityId.lowercase() !in namesByIdentity) return@forEach
                     val localName = namesByIdentity[identityId.lowercase()]
                     if (conversation.localContactName != localName) {
                         store.saveLocalContactName(

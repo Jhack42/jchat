@@ -408,10 +408,14 @@ describe("WebRealtimeClient lifecycle", () => {
     const identityId = "00000000-0000-4000-8000-000000000001";
     const deviceId = "00000000-0000-4000-8000-000000000002";
     const contactIdentityId = "00000000-0000-4000-8000-000000000003";
+    const unnamedContactIdentityId = "00000000-0000-4000-8000-000000000004";
+    const contactIdentityRef = `jchat:identity:v1:ed25519-sha256:${"A".repeat(43)}`;
+    const unnamedContactIdentityRef = `jchat:identity:v1:ed25519-sha256:${"B".repeat(43)}`;
     const requestId = "00000000-0000-4000-8000-000000000004";
     const client = new WebRealtimeClient();
     Object.assign(client, {
       deviceId,
+      identityRef: `jchat:identity:v1:ed25519-sha256:${"Z".repeat(43)}`,
       registerDevice: vi.fn(async () => {}),
       getRealtimeToken: vi.fn(async () => ({
         accessToken: "test-token",
@@ -438,7 +442,12 @@ describe("WebRealtimeClient lifecycle", () => {
         owner_identity_id: identityId,
         contacts: [{
           contact_identity_id: contactIdentityId,
+          contact_identity_ref: contactIdentityRef,
           local_name: "Mi contacto",
+        }, {
+          contact_identity_id: unnamedContactIdentityId,
+          contact_identity_ref: unnamedContactIdentityRef,
+          local_name: null,
         }],
       }),
     });
@@ -447,7 +456,13 @@ describe("WebRealtimeClient lifecycle", () => {
       expect(await persistedContactNames(`${identityId}:${deviceId}`)).toEqual([{
         scopeKey: `${identityId}:${deviceId}`,
         contactIdentityId,
+        contactIdentityRef,
         localName: "Mi contacto",
+      }, {
+        scopeKey: `${identityId}:${deviceId}`,
+        contactIdentityId: unnamedContactIdentityId,
+        contactIdentityRef: unnamedContactIdentityRef,
+        localName: null,
       }]);
     });
     expect(window.dispatchEvent).toHaveBeenCalledWith(
@@ -455,10 +470,32 @@ describe("WebRealtimeClient lifecycle", () => {
         type: "jchat:contact-names-updated",
         detail: expect.objectContaining({
           ownerIdentityId: identityId,
-          contacts: [{ contactIdentityId, localName: "Mi contacto" }],
+          contacts: [{
+            contactIdentityId,
+            contactIdentityRef,
+            localName: "Mi contacto",
+          }, {
+            contactIdentityId: unnamedContactIdentityId,
+            contactIdentityRef: unnamedContactIdentityRef,
+            localName: null,
+          }],
         }),
       }),
     );
+    await vi.waitFor(() => expect(socket.send).toHaveBeenCalledTimes(3));
+    expect(socket.send.mock.calls.slice(1).map(([payload]) => JSON.parse(payload))).toEqual([{
+      type: "profile_avatar_sync_request",
+      request_id: expect.any(String),
+      owner_identity_ref: contactIdentityRef,
+      known_version: 0,
+      known_manifest_hash: "",
+    }, {
+      type: "profile_avatar_sync_request",
+      request_id: expect.any(String),
+      owner_identity_ref: unnamedContactIdentityRef,
+      known_version: 0,
+      known_manifest_hash: "",
+    }]);
   });
 
   it("solicita al dispositivo Android el avatar actualizado de un perfil", async () => {

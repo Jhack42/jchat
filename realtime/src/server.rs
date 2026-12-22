@@ -1965,9 +1965,15 @@ fn handle_client_event(
                 || contacts.len() > MAX_CONTACT_NAME_ENTRIES
                 || contacts.iter().any(|contact| {
                     contact.contact_identity_id == principal.identity_id
-                        || contact.local_name.trim().is_empty()
-                        || contact.local_name.chars().count() > MAX_LOCAL_CONTACT_NAME_CHARS
-                        || contact.local_name.chars().any(char::is_control)
+                        || contact
+                            .contact_identity_ref
+                            .as_ref()
+                            .is_some_and(|identity_ref| !valid_profile_identity_ref(identity_ref))
+                        || contact.local_name.as_ref().is_some_and(|local_name| {
+                            local_name.trim().is_empty()
+                                || local_name.chars().count() > MAX_LOCAL_CONTACT_NAME_CHARS
+                                || local_name.chars().any(char::is_control)
+                        })
                         || !seen_contact_ids.insert(contact.contact_identity_id)
                 })
             {
