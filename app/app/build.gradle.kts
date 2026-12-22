@@ -1,3 +1,4 @@
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -9,6 +10,7 @@ if (file("google-services.json").exists()) {
 
 android {
     namespace = "com.example.jchat"
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -24,22 +26,50 @@ android {
         applicationId = "com.example.jchat"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+
+        versionCode = providers.gradleProperty("jchatVersionCode")
+            .map(String::toInt)
+            .getOrElse(1)
+
+        versionName = providers.gradleProperty("jchatVersionName")
+            .getOrElse("1.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
         val appLinkHost = providers.gradleProperty("jchatAppLinkHost")
             .getOrElse("youtube.jakdev.com")
+
         require(
             Regex("^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$")
                 .matches(appLinkHost)
         ) {
             "jchatAppLinkHost debe ser un nombre de dominio sin esquema, ruta ni puerto."
         }
+
         manifestPlaceholders["jchatAppLinkHost"] = appLinkHost
+
         val backendUrl = providers.gradleProperty("jchatBackendUrl")
             .getOrElse("http://10.0.2.2:8080")
+
         buildConfigField("String", "JCHAT_BACKEND_URL", "\"$backendUrl\"")
+
+        val githubOwner = providers.gradleProperty("jchatGithubOwner")
+            .getOrElse("Jhack42")
+
+        val githubRepository = providers.gradleProperty("jchatGithubRepository")
+            .getOrElse("jchat")
+
+        require(Regex("^[A-Za-z0-9_.-]+$").matches(githubOwner)) {
+            "jchatGithubOwner debe ser un nombre de usuario u organización de GitHub."
+        }
+
+        require(Regex("^[A-Za-z0-9_.-]+$").matches(githubRepository)) {
+            "jchatGithubRepository debe ser un nombre de repositorio de GitHub."
+        }
+
+        buildConfigField("String", "JCHAT_GITHUB_OWNER", "\"$githubOwner\"")
+        buildConfigField("String", "JCHAT_GITHUB_REPOSITORY", "\"$githubRepository\"")
+
         buildConfigField(
             "boolean",
             "FCM_ENABLED",
@@ -47,15 +77,51 @@ android {
         )
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = providers.gradleProperty("JCHAT_RELEASE_STORE_FILE")
+                .orElse(providers.environmentVariable("JCHAT_RELEASE_STORE_FILE"))
+                .orNull
+
+            val storePass = providers.gradleProperty("JCHAT_RELEASE_STORE_PASSWORD")
+                .orElse(providers.environmentVariable("JCHAT_RELEASE_STORE_PASSWORD"))
+                .orNull
+
+            val keyPass = providers.gradleProperty("JCHAT_RELEASE_KEY_PASSWORD")
+                .orElse(providers.environmentVariable("JCHAT_RELEASE_KEY_PASSWORD"))
+                .orNull
+
+            val alias = providers.gradleProperty("JCHAT_RELEASE_KEY_ALIAS")
+                .orElse(providers.environmentVariable("JCHAT_RELEASE_KEY_ALIAS"))
+                .orNull
+
+            if (
+                keystorePath != null &&
+                storePass != null &&
+                keyPass != null &&
+                alias != null
+            ) {
+                storeFile = file(keystorePath)
+                storePassword = storePass
+                keyAlias = alias
+                keyPassword = keyPass
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
+
             isMinifyEnabled = false
+
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -96,12 +162,15 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
+
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
+
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

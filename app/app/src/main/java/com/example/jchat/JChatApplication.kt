@@ -12,6 +12,7 @@ import com.example.jchat.data.call.CallUiStatus
 import com.example.jchat.data.media.AudioPlaybackManager
 import com.example.jchat.data.push.CallNotificationPublisher
 import com.example.jchat.data.push.NotificationDiagnosticStore
+import com.example.jchat.data.update.UpdateCheckWorker
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.data.realtime.CallEventType
 import com.example.jchat.data.realtime.RealtimeConnectionState
@@ -308,6 +309,7 @@ class JChatApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        UpdateCheckWorker.schedule(this)
         localChatStore = SqlCipherChatStore(this).also { it.open() }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {

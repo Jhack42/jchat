@@ -18,6 +18,12 @@ esta carpeta y el módulo instalable se encuentra en `app/`.
   producción. Los dominios no incluidos en el APK continúan en la página web;
   Android no permite asociar automáticamente una app con cualquier dominio
   introducido después de instalarla.
+- Centro de actualizaciones Android conectado a GitHub Releases. Comprueba la
+  última versión al abrir Actualizaciones y mediante WorkManager (al iniciar y
+  cada 24 horas), descarga el APK desde GitHub, valida el SHA-256 publicado por
+  la API y entrega la instalación al instalador de Android. La instalación
+  requiere confirmación del usuario y que las versiones estén firmadas con el
+  mismo certificado; no es una actualización silenciosa.
 
 El módulo no define una firma de release ni incluye un certificado de
 producción. La huella que se publica en `assetlinks.json` debe obtenerse del
@@ -415,6 +421,15 @@ delante del NGINX documentado).
 - Un backend Quarkus accesible desde el emulador o dispositivo.
 
 La URL del servidor se configura con la propiedad Gradle `jchatBackendUrl`.
+El repositorio de GitHub para actualizaciones se puede cambiar al compilar con
+`-PjchatGithubOwner=ORGANIZACION -PjchatGithubRepository=REPOSITORIO`; los valores
+predeterminados apuntan a `Jhack42/jchat`. Cada release debe tener un tag con
+versión semántica (`v1.0.1`) y un APK, idealmente llamado `jchat-release.apk`.
+La API de GitHub debe exponer el digest SHA-256 del asset; si no está disponible,
+JChat bloquea la instalación. Incrementa `versionCode` y conserva el certificado
+de firma de producción en todas las publicaciones. Tras instalar, Android
+conserva los datos de la app; la app nunca borra la base SQLCipher durante este
+flujo.
 Debe apuntar al origen de NGINX para que tanto `/bak/api/` como el WebSocket
 `/ws` lleguen a sus servicios. El valor predeterminado es
 `http://10.0.2.2:8080` (NGINX en la computadora anfitriona desde el emulador).

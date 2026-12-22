@@ -76,6 +76,7 @@ import com.example.jchat.features.DetailScreen
 import com.example.jchat.features.DevelopmentModeScreen
 import com.example.jchat.features.MyProfileScreen
 import com.example.jchat.features.SettingsScreen
+import com.example.jchat.features.update.UpdateCenterScreen
 import com.example.jchat.features.auth.LinkedDevicesScreen
 import com.example.jchat.features.auth.AccountsScreen
 import com.example.jchat.features.auth.IdentitySecurityScreen
@@ -958,6 +959,9 @@ private fun AuthenticatedJChatApp(
                 )
             }
             composable("calls") { CallsScreen() }
+            composable("updates") {
+                UpdateCenterScreen(onBack = { navController.popBackStack() })
+            }
             composable("settings") {
                 val activeAccount = accounts.firstOrNull { it.id == activeAccountId }
                 SettingsScreen(

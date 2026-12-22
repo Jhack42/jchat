@@ -489,6 +489,7 @@ fun SettingsScreen(
         SettingRow("dns", "Servidor", "Dominio y detección automática del protocolo") { onOpen("server") }
         SettingRow("devices", "Dispositivos vinculados", "Administra tus sesiones activas") { onOpen("linked-devices") }
         SettingRow("account_circle", "Información personal", "Nombre, usuario y estado") { onOpen("profile") }
+        SettingRow("system_update", "Actualizaciones", "Buscar e instalar nuevas versiones") { onOpen("updates") }
         SettingRow("info", "Acerca de JChat", "Información de la aplicación") { onOpen("about") }
     }
 }
