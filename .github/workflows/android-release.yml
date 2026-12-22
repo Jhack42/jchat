@@ -50,7 +50,9 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -59,6 +61,11 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
+          if [[ -z "$KEYSTORE_BASE64" ]]; then
+            echo "Missing ANDROID_KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+
           echo "$KEYSTORE_BASE64" | base64 --decode > app/app/jchat-release.jks
 
       - name: Run unit tests and build signed APK
@@ -70,6 +77,7 @@ jobs:
           JCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+
           ./gradlew :app:testDebugUnitTest :app:assembleRelease \
             -PjchatVersionName=${{ steps.version.outputs.name }} \
             -PjchatVersionCode=${{ steps.version.outputs.code }}
@@ -78,7 +86,12 @@ jobs:
         id: checksum
         run: |
           APK="app/app/build/outputs/apk/release/app-release.apk"
-          test -f "$APK"
+
+          if [[ ! -f "$APK" ]]; then
+            echo "Release APK not found: $APK"
+            exit 1
+          fi
+
           sha256sum "$APK" > app-release.apk.sha256
 
       - name: Publish GitHub Release
