@@ -5,13 +5,13 @@ cd C:\Users\cacer\Documents\Jhack\proyectos\jchat
 git add .
 
 # 3. Crear el commit
-git commit -m "release: JChat 1.0.8"
+git commit -m "release: JChat 1.0.9"
 
 # 4. Subir los cambios
 git push origin main
 
 # 5. Crear la etiqueta de versión
-git tag v1.0.8
+git tag v1.0.9
 
 # 6. Publicar la etiqueta en GitHub
-git push origin v1.0.8
+git push origin v1.0.9

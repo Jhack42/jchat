@@ -515,7 +515,7 @@ fun JChatApp(
         )
     }
 
-    LaunchedEffect(gate, serverUrl, activeAccountId) {
+    LaunchedEffect(gate, serverUrl, activeAccountId, mobileToken) {
         if (gate == AppGate.AUTHENTICATED) {
             JChatRealtimeService.start(context, serverUrl, activeAccountId)
         } else if (gate == AppGate.LOGIN) {
