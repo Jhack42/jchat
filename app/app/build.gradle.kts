@@ -32,7 +32,7 @@ android {
             .getOrElse(1)
 
         versionName = providers.gradleProperty("jchatVersionName")
-            .getOrElse("1.0")
+            .getOrElse("1.0.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

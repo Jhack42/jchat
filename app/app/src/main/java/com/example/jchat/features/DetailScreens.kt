@@ -59,6 +59,8 @@ import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
 import com.example.jchat.data.media.GoogleAvatarDownloader
 import com.example.jchat.data.settings.DevelopmentModeSettings
+import com.example.jchat.data.update.GithubReleaseService
+import com.example.jchat.data.update.UpdateCheckResult
 import com.example.jchat.core.ui.SectionLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -134,7 +136,85 @@ fun DetailScreen(route: String, onBack: () -> Unit, onThemeChange: (Boolean?) ->
                 ContactAvatar("J", 0xFFCDEBE2, size = 84)
                 Text("JChat", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text("Mensajería sencilla, conversaciones que importan.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                AboutVersionInfo()
             }
+        }
+    }
+}
+
+@Composable
+private fun AboutVersionInfo() {
+    val scope = rememberCoroutineScope()
+    val releaseService = remember { GithubReleaseService() }
+    var checkResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
+    var checking by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    suspend fun checkForUpdate() {
+        checking = true
+        error = null
+        try {
+            checkResult = releaseService.checkForUpdate(BuildConfig.VERSION_NAME)
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            error = exception.message ?: "No se pudo consultar GitHub."
+            checkResult = null
+        } finally {
+            checking = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        checkForUpdate()
+    }
+
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            "Versión actual: ${BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.bodyMedium
+        )
+        when {
+            checking -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            error != null -> Text(
+                "No se pudo consultar la versión disponible: $error",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
+            checkResult?.updateAvailable == true -> {
+                Text(
+                    "Versión disponible: ${checkResult!!.release.tagName}",
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    "Hay una actualización para instalar.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            checkResult != null -> {
+                Text(
+                    "Última versión: ${checkResult!!.release.tagName}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "JChat está actualizado.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+        TextButton(
+            onClick = { scope.launch { checkForUpdate() } },
+            enabled = !checking
+        ) {
+            Text(if (checking) "Comprobando…" else "Buscar actualización")
         }
     }
 }

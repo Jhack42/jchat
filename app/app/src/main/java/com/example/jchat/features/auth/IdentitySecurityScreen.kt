@@ -355,7 +355,7 @@ fun IdentitySecurityScreen(
                     identityPrivateSeed = identityPrivateSeed,
                     devicePublicKey = devicePublicKey,
                     devicePrivateSeed = devicePrivateSeed,
-                    displayName = account.displayName,
+                    displayName = account.username,
                     deviceName = "Android"
                 )
                 store.markIdentityBootstrapped(
