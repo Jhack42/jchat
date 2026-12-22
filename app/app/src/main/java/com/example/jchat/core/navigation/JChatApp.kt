@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -93,6 +94,7 @@ import com.example.jchat.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -163,6 +165,7 @@ fun JChatApp(
     var identifiersLoading by remember { mutableStateOf(false) }
     var identifiersError by remember { mutableStateOf<String?>(null) }
     val realtimeStatus by realtimePresenceClient.status.collectAsState()
+    val currentAccounts by rememberUpdatedState(accounts)
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {}
@@ -183,6 +186,27 @@ fun JChatApp(
         )
     }
 
+    LaunchedEffect(appViewModel, tokenStore, serverUrl) {
+        appViewModel.profileNameUpdates.collect { update ->
+            val savedAccount = currentAccounts.firstOrNull {
+                it.serverUrl == serverUrl && it.userId == update.ownerUserId
+            } ?: return@collect
+            if (savedAccount.username == update.username) return@collect
+            tokenStore.updateAccountProfile(
+                serverUrl,
+                AccountProfile(
+                    userId = savedAccount.userId,
+                    email = savedAccount.email,
+                    username = update.username,
+                    firstName = savedAccount.firstName,
+                    lastName = savedAccount.lastName,
+                    picture = savedAccount.picture
+                )
+            )
+            accounts = tokenStore.accounts(serverUrl)
+        }
+    }
+
     LaunchedEffect(themeModeStore) {
         appViewModel.setDarkTheme(themeModeStore.read().darkSetting)
     }
@@ -200,6 +224,13 @@ fun JChatApp(
     ): SavedAccount {
         val hadAccount = tokenStore.accounts(address).isNotEmpty()
         val saved = tokenStore.saveAccount(address, profile, token)
+        val identityRef = localChatStore.accountIdentityRef(address, profile.userId)
+        localChatStore.saveAccount(
+            address,
+            profile.userId,
+            profile.email,
+            identityRef
+        )
         if (previousLegacyAccount != null) {
             localChatStore.reassignConversations(
                 address,
@@ -612,6 +643,19 @@ fun JChatApp(
                     val active = accounts.firstOrNull { it.id == activeAccountId }
                     if (active != null) tokenStore.writeToken(active, updatedToken)
                 },
+                onSaveUsername = { account, newUsername ->
+                    val token = tokenStore.readToken(account)
+                        ?: error("No hay una sesión activa para esta cuenta.")
+                    val updatedProfile = JChatApi.updateUsername(
+                        account.serverUrl,
+                        token,
+                        newUsername
+                    )
+                    tokenStore.updateAccountProfile(account.serverUrl, updatedProfile)
+                        ?: error("No se pudo actualizar la cuenta guardada.")
+                    accounts = tokenStore.accounts(account.serverUrl)
+                    appViewModel.publishProfileUsername(newUsername)
+                },
                 connectionState = connectionState,
                 connectionMessage = connectionMessage,
                 realtimeStatus = realtimeStatus,
@@ -652,6 +696,7 @@ private fun AuthenticatedJChatApp(
     onAddAccount: () -> Unit,
     onRemoveAccount: (SavedAccount) -> Unit,
     onSessionTokenUpdated: (String) -> Unit,
+    onSaveUsername: suspend (SavedAccount, String) -> Boolean,
     connectionState: ServerConnectionState,
     connectionMessage: String?,
     realtimeStatus: RealtimePresenceStatus,
@@ -1120,7 +1165,14 @@ private fun AuthenticatedJChatApp(
                                 onLocalProfilePhotoChanged = { metadata, initialLoad ->
                                     appViewModel.onLocalProfilePhotoChanged(metadata, initialLoad)
                                 },
-                                onProfileSharingChanged = appViewModel::onProfileSharingChanged
+                                onProfileSharingChanged = appViewModel::onProfileSharingChanged,
+                                onCopyProfileAvatarDiagnostic = appViewModel::profileAvatarDiagnosticReport,
+                                onResendProfileAvatarUpdate = appViewModel::onResendProfileAvatarUpdate,
+                                onPrepareProfileAvatarContacts =
+                                    appViewModel::prepareProfileAvatarContacts,
+                                onSaveUsername = { newUsername ->
+                                    onSaveUsername(activeAccount, newUsername)
+                                }
                             )
                         } else {
                             DetailScreen(

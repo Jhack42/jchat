@@ -16,7 +16,10 @@ data class LocalConversation(
     val vibrationEnabled: Boolean = true,
     val videoCompressionMode: VideoCompressionMode = VideoCompressionMode.ORIGINAL,
     val audioTransferMode: AudioTransferMode = AudioTransferMode.ORIGINAL,
-    val unreadCount: Int = 0
+    val unreadCount: Int = 0,
+    val peerUsername: String? = null,
+    val peerEmail: String? = null,
+    val localContactName: String? = null
 )
 
 enum class MessagePersistenceMode(val databaseValue: String) {

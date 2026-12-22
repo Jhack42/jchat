@@ -92,6 +92,10 @@ pub enum ClientEvent {
         policy: ProfileAvatarPolicy,
         signature: String,
     },
+    ProfileNamePublish {
+        username: String,
+        recipient_identity_refs: Vec<String>,
+    },
     ProfileAvatarPublish {
         manifest: ProfileAvatarManifest,
         signature: String,
@@ -370,6 +374,17 @@ pub enum ServerEvent {
         owner_user_id: Option<String>,
         policy: ProfileAvatarPolicy,
         signature: String,
+    },
+    ProfileNameUpdated {
+        owner_identity_id: Uuid,
+        owner_user_id: String,
+        owner_identity_ref: String,
+        username: String,
+        updated_at: u64,
+    },
+    ProfileNameUpdateResult {
+        status: &'static str,
+        queued_recipients: usize,
     },
     ProfileAvatarPolicyResult {
         status: &'static str,

@@ -25,8 +25,7 @@ data class AccountProfile(
     val picture: String? = null
 ) {
     val displayName: String
-        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
-            .ifBlank { username.ifBlank { email } }
+        get() = username.takeIf(String::isNotBlank)?.let { "~ $it" } ?: email
 }
 
 data class MobileAccountSession(val profile: AccountProfile, val token: String)
@@ -50,8 +49,8 @@ data class SavedAccount(
     val picture: String? = null
 ) {
     val displayName: String
-        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
-            .ifBlank { username.ifBlank { email.ifBlank { "Cuenta guardada" } } }
+        get() = username.takeIf(String::isNotBlank)?.let { "~ $it" }
+            ?: email.ifBlank { "Cuenta guardada" }
 }
 
 data class ContactSearchResult(
@@ -63,8 +62,7 @@ data class ContactSearchResult(
     val picture: String?
 ) {
     val displayName: String
-        get() = listOf(firstName, lastName).filter(String::isNotBlank).joinToString(" ")
-            .ifBlank { username }
+        get() = username.takeIf(String::isNotBlank)?.let { "~ $it" } ?: email
 }
 
 data class QrDeviceDetails(val deviceName: String, val expiresAt: Long)
@@ -281,6 +279,24 @@ object JChatApi {
         if (!response.optBoolean("authenticated", false)) return null
         return parseAccountProfile(response.optJSONObject("user")
             ?: throw IllegalStateException("El servidor no devolvió los datos de la cuenta."))
+    }
+
+    suspend fun updateUsername(
+        serverUrl: String,
+        token: String,
+        username: String
+    ): AccountProfile {
+        val response = request(
+            serverUrl = serverUrl,
+            path = "/api/mobile/auth/username",
+            method = "PUT",
+            token = token,
+            body = JSONObject().put("username", username.trim())
+        )
+        return parseAccountProfile(
+            response.optJSONObject("user")
+                ?: throw IllegalStateException("El servidor no devolvió el perfil actualizado.")
+        )
     }
 
     private fun parseAccountSession(response: JSONObject): MobileAccountSession {

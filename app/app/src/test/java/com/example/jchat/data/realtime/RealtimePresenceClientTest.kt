@@ -121,6 +121,40 @@ class RealtimePresenceClientTest {
     }
 
     @Test
+    fun parsesProfileAvatarPolicyAndDeliveryResults() {
+        val policyResult = client.parseInboundEvent(
+            """{"type":"profile_avatar_policy_result","status":"accepted"}"""
+        ) as RealtimeInboundEvent.ProfileAvatarPolicyResult
+        assertEquals("accepted", policyResult.status)
+
+        val deliveryResult = client.parseInboundEvent(
+            """{"type":"profile_avatar_result","request_id":"request-1","status":"delivered"}"""
+        ) as RealtimeInboundEvent.ProfileAvatarResult
+        assertEquals("request-1", deliveryResult.requestId)
+        assertEquals("delivered", deliveryResult.status)
+    }
+
+    @Test
+    fun parsesPublicUsernameUpdateEvents() {
+        val update = client.parseInboundEvent(
+            """{"type":"profile_name_updated","owner_identity_id":"00000000-0000-4000-8000-000000000001","owner_user_id":"42","owner_identity_ref":"jchat:identity:v1:ed25519-sha256:${"a".repeat(43)}","username":"nuevo_nombre","updated_at":1700000000000}"""
+        ) as RealtimeInboundEvent.ProfileNameUpdated
+        assertEquals("42", update.ownerUserId)
+        assertEquals(
+            "jchat:identity:v1:ed25519-sha256:${"a".repeat(43)}",
+            update.ownerIdentityRef
+        )
+        assertEquals("nuevo_nombre", update.username)
+        assertEquals(1_700_000_000_000L, update.updatedAt)
+
+        val result = client.parseInboundEvent(
+            """{"type":"profile_name_update_result","status":"accepted","queued_recipients":2}"""
+        ) as RealtimeInboundEvent.ProfileNameUpdateResult
+        assertEquals("accepted", result.status)
+        assertEquals(2, result.queuedRecipients)
+    }
+
+    @Test
     fun acknowledgmentMustMatchTheExpectedRecipientDevice() {
         val acknowledgment = RealtimeInboundEvent.Acknowledgment(
             messageId = "message",

@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -36,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.jchat.core.navigation.AppViewModel
 import com.example.jchat.core.ui.MaterialSymbol
 import com.example.jchat.data.local.AudioTransferMode
@@ -70,6 +73,10 @@ fun ConversationInfoScreen(
     var callRuleLoaded by remember(id) { mutableStateOf(false) }
     var callRuleBusy by remember(id) { mutableStateOf(false) }
     var callRuleError by remember(id) { mutableStateOf<String?>(null) }
+    var contactNameDialog by remember(id) { mutableStateOf(false) }
+    var contactNameDraft by remember(id) { mutableStateOf("") }
+    var contactNameSaving by remember(id) { mutableStateOf(false) }
+    var contactNameError by remember(id) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val ringtonePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -180,11 +187,61 @@ fun ConversationInfoScreen(
                         Modifier.padding(top = 14.dp),
                         style = MaterialTheme.typography.headlineSmall
                     )
+                    conversation.peerEmail?.takeIf(String::isNotBlank)?.let { email ->
+                        Text(
+                            email,
+                            Modifier.padding(top = 4.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (
+                        !conversation.group &&
+                        conversation.localContactName != null &&
+                        !conversation.peerUsername.isNullOrBlank()
+                    ) {
+                        Text(
+                            "Nombre público: ~ ${conversation.peerUsername}",
+                            Modifier.padding(top = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         if (conversation.group) "Grupo" else "Chat",
+                        Modifier.padding(top = 4.dp),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!conversation.group && !conversation.remoteUserId.isNullOrBlank()) {
+                        TextButton(
+                            onClick = {
+                                contactNameDraft = conversation.localContactName
+                                    ?: conversation.peerUsername?.takeIf(String::isNotBlank)
+                                    ?: conversation.title.removePrefix("~ ").trim()
+                                contactNameError = null
+                                contactNameDialog = true
+                            }
+                        ) {
+                            MaterialSymbol(
+                                if (conversation.localContactName == null) "person_add" else "edit",
+                                size = 18.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                if (conversation.localContactName == null) {
+                                    "  Guardar contacto"
+                                } else {
+                                    "  Editar nombre guardado"
+                                }
+                            )
+                        }
+                        Text(
+                            "El nombre guardado solo se verá en esta cuenta y dispositivo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 ConversationMediaPreview(
                     messages = messages,
@@ -552,6 +609,98 @@ fun ConversationInfoScreen(
                 }
 
             }
+        }
+        if (contactNameDialog) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!contactNameSaving) contactNameDialog = false
+                },
+                title = { Text("Guardar contacto") },
+                text = {
+                    Column {
+                        Text(
+                            "Escribe el nombre con el que quieres identificar a esta persona. " +
+                                "Solo tú lo verás."
+                        )
+                        OutlinedTextField(
+                            value = contactNameDraft,
+                            onValueChange = { contactNameDraft = it },
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            label = { Text("Nombre") },
+                            singleLine = true,
+                            enabled = !contactNameSaving
+                        )
+                        contactNameError?.let { error ->
+                            Text(
+                                error,
+                                Modifier.padding(top = 8.dp),
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !contactNameSaving && contactNameDraft.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                contactNameSaving = true
+                                contactNameError = null
+                                try {
+                                    viewModel.saveLocalContactName(
+                                        conversationId = id,
+                                        serverOrigin = serverOrigin,
+                                        localName = contactNameDraft.trim()
+                                    )
+                                    contactNameDialog = false
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (exception: Exception) {
+                                    contactNameError = exception.message
+                                        ?: "No se pudo guardar el nombre del contacto."
+                                } finally {
+                                    contactNameSaving = false
+                                }
+                            }
+                        }
+                    ) { Text("Guardar") }
+                },
+                dismissButton = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (conversation.localContactName != null) {
+                            TextButton(
+                                enabled = !contactNameSaving,
+                                onClick = {
+                                    scope.launch {
+                                        contactNameSaving = true
+                                        contactNameError = null
+                                        try {
+                                            viewModel.saveLocalContactName(
+                                                conversationId = id,
+                                                serverOrigin = serverOrigin,
+                                                localName = null
+                                            )
+                                            contactNameDialog = false
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (exception: Exception) {
+                                            contactNameError = exception.message
+                                                ?: "No se pudo restaurar el nombre público."
+                                        } finally {
+                                            contactNameSaving = false
+                                        }
+                                    }
+                                }
+                            ) { Text("Restablecer") }
+                        }
+                        TextButton(
+                            enabled = !contactNameSaving,
+                            onClick = { contactNameDialog = false }
+                        ) { Text("Cancelar") }
+                    }
+                }
+            )
         }
     }
 }

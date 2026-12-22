@@ -28,6 +28,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
@@ -211,6 +212,10 @@ sealed interface RealtimeInboundEvent {
         val signature: String
     ) : RealtimeInboundEvent
 
+    data class ProfileAvatarPolicyResult(
+        val status: String
+    ) : RealtimeInboundEvent
+
     data class ProfileAvatarUpdated(
         val ownerIdentityId: String,
         val ownerUserId: String?,
@@ -218,6 +223,11 @@ sealed interface RealtimeInboundEvent {
         val signature: String,
         val policy: ProfileAvatarPolicy,
         val policySignature: String
+    ) : RealtimeInboundEvent
+
+    data class ProfileAvatarResult(
+        val requestId: String,
+        val status: String
     ) : RealtimeInboundEvent
 
     data class ProfileAvatarSyncRequest(
@@ -243,6 +253,19 @@ sealed interface RealtimeInboundEvent {
         val policy: ProfileAvatarPolicy,
         val policySignature: String,
         val imageBytes: String?
+    ) : RealtimeInboundEvent
+
+    data class ProfileNameUpdated(
+        val ownerIdentityId: String,
+        val ownerUserId: String,
+        val ownerIdentityRef: String,
+        val username: String,
+        val updatedAt: Long
+    ) : RealtimeInboundEvent
+
+    data class ProfileNameUpdateResult(
+        val status: String,
+        val queuedRecipients: Int
     ) : RealtimeInboundEvent
 }
 
@@ -853,6 +876,16 @@ class RealtimePresenceClient {
             .put("signature", encodeSignature(signature))
     )
 
+    fun publishProfileNameUpdate(
+        username: String,
+        recipientIdentityRefs: List<String>
+    ): Boolean = sendProfileMetadata(
+        JSONObject()
+            .put("type", "profile_name_publish")
+            .put("username", username)
+            .put("recipient_identity_refs", JSONArray(recipientIdentityRefs))
+    )
+
     fun publishProfileAvatar(manifest: ProfileAvatarManifest, signature: ByteArray): Boolean =
         sendProfileMetadata(
             JSONObject()
@@ -1176,6 +1209,9 @@ class RealtimePresenceClient {
                 ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
                 event.getString("signature")
             )
+            "profile_avatar_policy_result" -> RealtimeInboundEvent.ProfileAvatarPolicyResult(
+                event.getString("status")
+            )
             "profile_avatar_updated" -> RealtimeInboundEvent.ProfileAvatarUpdated(
                 event.getString("owner_identity_id"),
                 event.optString("owner_user_id").takeIf(String::isNotBlank),
@@ -1183,6 +1219,10 @@ class RealtimePresenceClient {
                 event.getString("signature"),
                 ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
                 event.getString("policy_signature")
+            )
+            "profile_avatar_result" -> RealtimeInboundEvent.ProfileAvatarResult(
+                event.getString("request_id"),
+                event.getString("status")
             )
             "profile_avatar_sync_request" -> RealtimeInboundEvent.ProfileAvatarSyncRequest(
                 event.getString("request_id"),
@@ -1205,6 +1245,17 @@ class RealtimePresenceClient {
                 ProfileAvatarProtocol.parsePolicy(event.getJSONObject("policy")),
                 event.getString("policy_signature"),
                 event.optString("image_bytes").takeIf(String::isNotBlank)
+            )
+            "profile_name_updated" -> RealtimeInboundEvent.ProfileNameUpdated(
+                event.getString("owner_identity_id"),
+                event.getString("owner_user_id"),
+                event.getString("owner_identity_ref"),
+                event.getString("username"),
+                event.getLong("updated_at")
+            )
+            "profile_name_update_result" -> RealtimeInboundEvent.ProfileNameUpdateResult(
+                event.getString("status"),
+                event.optInt("queued_recipients")
             )
             "call_invite",
             "call_ringing",

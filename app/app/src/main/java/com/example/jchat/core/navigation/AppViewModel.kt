@@ -193,6 +193,10 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private val _fileTransferDiagnostics = MutableStateFlow<List<FileTransferDiagnostic>>(emptyList())
     val fileTransferDiagnostics: StateFlow<List<FileTransferDiagnostic>> =
         _fileTransferDiagnostics.asStateFlow()
+    private val profileAvatarDiagnosticLock = Any()
+    private val profileAvatarDiagnosticEvents = mutableListOf<String>()
+    private var profileAvatarDiagnosticOwnerIdentityRef: String? = null
+    private val pendingProfileAvatarRequests = ConcurrentHashMap<String, String>()
     private val onlineRecipients = ConcurrentHashMap.newKeySet<String>()
     private val inFlightFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
     private val acknowledgedFileChunks = ConcurrentHashMap<String, MutableSet<Int>>()
@@ -256,6 +260,10 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private val _callErrors =
         MutableSharedFlow<RealtimeInboundEvent.Error>(extraBufferCapacity = 16)
     val callErrors: SharedFlow<RealtimeInboundEvent.Error> = _callErrors.asSharedFlow()
+    private val _profileNameUpdates =
+        MutableSharedFlow<RealtimeInboundEvent.ProfileNameUpdated>(extraBufferCapacity = 16)
+    val profileNameUpdates: SharedFlow<RealtimeInboundEvent.ProfileNameUpdated> =
+        _profileNameUpdates.asSharedFlow()
 
     fun attachLocalStore(
         store: SqlCipherChatStore,
@@ -539,7 +547,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         localAccountId: String,
         remoteUserId: String,
         title: String,
-        email: String
+        email: String,
+        username: String = ""
     ): String {
         require(activeAccountId == localAccountId) { "La cuenta activa cambió." }
         val store = checkNotNull(chatStore) { "El almacenamiento local no está listo." }
@@ -571,6 +580,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 peerIdentityRef = route?.identityRef,
                 localIdentityRef = localIdentityRef
             )
+            store.saveContactProfile(
+                localAccountId = localAccountId,
+                serverOrigin = serverOrigin,
+                remoteUserId = remoteUserId,
+                username = username,
+                email = email
+            )
             if (route?.identityRef != null && !localIdentityRef.isNullOrBlank()) {
                 store.saveContact(
                     identityRef = route.identityRef,
@@ -594,6 +610,32 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         }
         if (activeAccountId == localAccountId) _conversations.value = conversations
         return conversationId
+    }
+
+    suspend fun saveLocalContactName(
+        conversationId: String,
+        serverOrigin: String,
+        localName: String?
+    ) {
+        val accountId = activeAccountId
+            ?: error("No hay una cuenta activa para guardar el contacto.")
+        val store = requireNotNull(chatStore) { "El almacenamiento local no está listo." }
+        val updatedConversations = withContext(Dispatchers.IO) {
+            val conversation = store.conversations(accountId)
+                .firstOrNull { it.id == conversationId }
+                ?: error("No se encontró la conversación local.")
+            require(!conversation.group) { "Solo se puede guardar el nombre de un contacto individual." }
+            val remoteUserId = conversation.remoteUserId
+                ?: error("La conversación no tiene un usuario remoto asociado.")
+            store.saveLocalContactName(
+                localAccountId = accountId,
+                serverOrigin = serverOrigin,
+                remoteUserId = remoteUserId,
+                localName = localName
+            )
+            visibleConversations(store, accountId)
+        }
+        if (activeAccountId == accountId) _conversations.value = updatedConversations
     }
 
     fun loadMessages(conversationId: String) {
@@ -3343,7 +3385,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
         remoteUserId: String,
         onSessionTokenUpdated: (String) -> Unit = {}
     ) {
-        realtimeServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
+        val normalizedServerUrl = ServerConfigStore.normalizeServerUrl(serverUrl)
+        if (realtimeServerUrl != normalizedServerUrl || realtimeRemoteUserId != remoteUserId) {
+            localIdentityId = null
+            localDeviceId = null
+            localIdentityRef = null
+        }
+        realtimeServerUrl = normalizedServerUrl
         realtimeSessionToken = sessionToken
         realtimeClient = client
         realtimeRemoteUserId = remoteUserId
@@ -3421,6 +3469,263 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 throw cancelled
             } catch (exception: Exception) {
                 Log.w(TAG, "No se pudo actualizar la política de perfil.", exception)
+            }
+        }
+    }
+
+    suspend fun prepareProfileAvatarContacts(
+        localAccountId: String,
+        serverOrigin: String,
+        remoteUserId: String
+    ): String? {
+        val normalizedServerOrigin = ServerConfigStore.normalizeServerUrl(serverOrigin)
+        val store = chatStore ?: return null
+        val hasMatchingRealtimeSession =
+            realtimeServerUrl == normalizedServerOrigin &&
+                realtimeRemoteUserId == remoteUserId &&
+                !realtimeSessionToken.isNullOrBlank()
+        if (activeAccountId != localAccountId && !hasMatchingRealtimeSession) {
+            return withContext(Dispatchers.IO) {
+                store.accountIdentityRef(normalizedServerOrigin, remoteUserId)
+            }
+        }
+
+        ensureLocalRealtimeIdentity()
+        val ownerIdentityRef = localIdentityRef
+            ?: withContext(Dispatchers.IO) {
+                store.accountIdentityRef(normalizedServerOrigin, remoteUserId)
+            }
+            ?: return null
+        withContext(Dispatchers.IO) {
+            store.setAccountIdentityRef(
+                normalizedServerOrigin,
+                remoteUserId,
+                ownerIdentityRef
+            )
+            store.syncProfileAvatarContactsFromChats(ownerIdentityRef, localAccountId)
+        }
+
+        if (hasMatchingRealtimeSession) {
+            val unresolvedContacts = withContext(Dispatchers.IO) {
+                store.profileAvatarContactDiscoveryDiagnostics(ownerIdentityRef, localAccountId)
+                    .filter { it.contactIdentityRef == null }
+            }
+            val conversations = withContext(Dispatchers.IO) {
+                store.conversations(localAccountId).associateBy { it.id }
+            }
+            unresolvedContacts.forEach { diagnostic ->
+                val conversation = conversations[diagnostic.conversationId] ?: return@forEach
+                try {
+                    ensureRealtimeRoute(store, conversation, localAccountId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    Log.w(
+                        TAG,
+                        "No se pudo resolver el contacto ${diagnostic.remoteUserId} " +
+                            "para compartir la foto de perfil.",
+                        exception
+                    )
+                }
+            }
+            withContext(Dispatchers.IO) {
+                store.syncProfileAvatarContactsFromChats(ownerIdentityRef, localAccountId)
+            }
+        }
+        return ownerIdentityRef
+    }
+
+    fun onResendProfileAvatarUpdate() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                ensureLocalRealtimeIdentity()
+                val store = requireNotNull(chatStore)
+                val accountId = requireNotNull(activeAccountId)
+                val ownerIdentityRef = requireNotNull(localIdentityRef)
+                if (!store.profileAvatarSharingEnabled(accountId, ownerIdentityRef)) {
+                    recordProfileAvatarDiagnostic(
+                        "reenvio_manual",
+                        "omitido",
+                        "El uso compartido está desactivado."
+                    )
+                    return@launch
+                }
+                if (store.profileAvatarAllowedRecipients(ownerIdentityRef).isEmpty()) {
+                    recordProfileAvatarDiagnostic(
+                        "reenvio_manual",
+                        "omitido",
+                        "No hay contactos seleccionados."
+                    )
+                    return@launch
+                }
+                recordProfileAvatarDiagnostic(
+                    "reenvio_manual",
+                    "iniciado",
+                    "Se volverán a publicar la política y el manifiesto actuales."
+                )
+                publishCurrentProfileMetadata()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                recordProfileAvatarDiagnostic(
+                    "reenvio_manual",
+                    "error",
+                    exception.message ?: exception.javaClass.simpleName
+                )
+                Log.w(TAG, "No se pudo reenviar la actualización de foto de perfil.", exception)
+            }
+        }
+    }
+
+    suspend fun publishProfileUsername(username: String): Boolean {
+        require(username.matches(Regex("^[a-zA-Z0-9_]{3,50}$"))) {
+            "El nombre de usuario no tiene un formato válido."
+        }
+        val accountId = activeAccountId ?: return false
+        val ownerIdentityRef = localIdentityRef?.takeIf(String::isNotBlank) ?: return false
+        val store = chatStore ?: return false
+        val client = realtimeClient ?: return false
+        return try {
+            val recipients = withContext(Dispatchers.IO) {
+                store.syncProfileAvatarContactsFromChats(ownerIdentityRef, accountId)
+                store.profileAvatarContacts(ownerIdentityRef)
+                    .asSequence()
+                    .map { it.identityRef }
+                    .filter { it != ownerIdentityRef }
+                    .distinct()
+                    .toList()
+            }
+            val sent = client.publishProfileNameUpdate(username, recipients)
+            if (!sent) {
+                Log.w(TAG, "No se pudo enviar la actualización del nombre por Realtime.")
+            }
+            sent
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            Log.w(TAG, "No se pudo publicar la actualización del nombre de usuario.", exception)
+            false
+        }
+    }
+
+    fun profileAvatarDiagnosticReport(
+        accountId: String,
+        ownerIdentityRef: String?
+    ): String {
+        val store = chatStore
+        val sharingEnabled = ownerIdentityRef?.let {
+            store?.profileAvatarSharingEnabled(accountId, it)
+        } ?: false
+        val contacts = ownerIdentityRef?.let {
+            store?.profileAvatarContacts(it)
+        }.orEmpty()
+        val selectedRecipientRefs = contacts
+            .filter { it.allowed }
+            .map { it.identityRef }
+            .toSet()
+        val effectiveRecipientRefs = if (sharingEnabled) selectedRecipientRefs else emptySet()
+        val policyState = ownerIdentityRef?.let {
+            store?.profileAvatarMetadata(it, PROFILE_POLICY)
+        }
+        val policy = policyState?.let {
+            ProfileAvatarProtocol.parsePolicy(JSONObject(it.payloadJson))
+        }
+        val manifestState = ownerIdentityRef?.let {
+            store?.profileAvatarMetadata(it, PROFILE_MANIFEST)
+        }
+        val manifest = manifestState?.let {
+            ProfileAvatarProtocol.parseManifest(JSONObject(it.payloadJson))
+        }
+        val localPhotoDetails = when {
+            realtimeServerUrl == null || realtimeRemoteUserId == null ->
+                "unknown (Realtime account unavailable)"
+            localProfilePhotoStore == null -> "unknown (photo store unavailable)"
+            else -> try {
+                localProfilePhotoStore?.metadata(
+                    realtimeServerUrl.orEmpty(),
+                    realtimeRemoteUserId.orEmpty()
+                )?.let { metadata ->
+                    "present size_bytes=${metadata.sizeBytes} sha256=${metadata.sha256}"
+                } ?: "missing"
+            } catch (exception: Exception) {
+                "error=${exception.message ?: exception.javaClass.simpleName}"
+            }
+        }
+        val events = synchronized(profileAvatarDiagnosticLock) {
+            if (ownerIdentityRef == profileAvatarDiagnosticOwnerIdentityRef) {
+                profileAvatarDiagnosticEvents.toList()
+            } else {
+                emptyList()
+            }
+        }
+
+        return buildString {
+            appendLine("JChat - diagnóstico de compartir foto de perfil")
+            appendLine("local_account_id=$accountId")
+            appendLine("owner_identity_ref=${ownerIdentityRef ?: "no disponible"}")
+            appendLine("compartir_activo=$sharingEnabled")
+            appendLine("realtime=${realtimeClient?.status?.value?.state?.name ?: "no conectado"}")
+            appendLine("local_photo_file=$localPhotoDetails")
+            appendLine("manifest_status=${manifest?.status ?: "missing"}")
+            appendLine("manifest_version=${manifest?.avatarVersion ?: "unknown"}")
+            appendLine("manifest_update_id=${manifest?.updateId ?: "unknown"}")
+            appendLine("manifest_size_bytes=${manifest?.imageSizeBytes ?: "unknown"}")
+            appendLine("manifest_sha256=${manifest?.imageSha256?.ifBlank { "none" } ?: "unknown"}")
+            appendLine("contacts_total=${contacts.size}")
+            appendLine("contacts_selected=${selectedRecipientRefs.size}")
+            appendLine("effective_recipients=${effectiveRecipientRefs.size}")
+            appendLine("policy_version=${policy?.policyVersion ?: "missing"}")
+            appendLine("policy_recipients=${policy?.recipientIdentityRefs?.size ?: "unknown"}")
+            appendLine(
+                "policy_matches_local=${
+                    policy?.let { it.recipientIdentityRefs.toSet() == effectiveRecipientRefs }
+                        ?: "unknown"
+                }"
+            )
+            policy?.recipientIdentityRefs?.forEachIndexed { index, recipient ->
+                appendLine("policy_recipient_${index + 1}=$recipient")
+            }
+            appendLine("contactos:")
+            if (contacts.isEmpty()) {
+                appendLine("- No hay contactos registrados.")
+            } else {
+                contacts.forEach { contact ->
+                    appendLine(
+                        "- ${contact.displayName}: selected=${contact.allowed} " +
+                            "effective=${contact.identityRef in effectiveRecipientRefs} " +
+                            "identity_ref=${contact.identityRef} " +
+                            "remote_user_id=${contact.remoteUserId} " +
+                            "server_origin=${contact.serverOrigin}"
+                    )
+                }
+            }
+            appendLine("eventos_realtime_mas_recientes:")
+            if (events.isEmpty()) {
+                appendLine("- Aún no se han observado eventos de sincronización en esta sesión.")
+            } else {
+                events.asReversed().forEach(::appendLine)
+            }
+            appendLine(
+                "nota=accepted confirma que el servidor aceptó la actualización; delivered confirma " +
+                    "que Realtime la encaminó al dispositivo conectado. No confirma que la app " +
+                    "destinataria la haya mostrado o guardado. duplicate significa que el servidor " +
+                    "ya tenía el mismo estado, no que la actualización haya fallado."
+            )
+        }
+    }
+
+    private fun recordProfileAvatarDiagnostic(stage: String, status: String, detail: String) {
+        val event = "${Instant.now()} | $stage=$status | $detail"
+        synchronized(profileAvatarDiagnosticLock) {
+            val currentOwnerIdentityRef = localIdentityRef
+            if (profileAvatarDiagnosticOwnerIdentityRef != currentOwnerIdentityRef) {
+                profileAvatarDiagnosticEvents.clear()
+                pendingProfileAvatarRequests.clear()
+                profileAvatarDiagnosticOwnerIdentityRef = currentOwnerIdentityRef
+            }
+            profileAvatarDiagnosticEvents.add(event)
+            if (profileAvatarDiagnosticEvents.size > 100) {
+                profileAvatarDiagnosticEvents.removeAt(0)
             }
         }
     }
@@ -4119,6 +4424,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         if (event.code.startsWith("call_")) {
                             _callErrors.tryEmit(event)
                         }
+                        if (event.code.startsWith("profile_")) {
+                            recordProfileAvatarDiagnostic(
+                                "error_realtime",
+                                event.code,
+                                event.message
+                            )
+                        }
                         if (event.code.contains("message_deletion")) {
                             val latest = _messageDeletionDiagnostics.value.firstOrNull()
                             if (latest != null && latest.status != "CONFIRMED") {
@@ -4492,6 +4804,16 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     is RealtimeInboundEvent.ProfileAvatarPolicyUpdate -> {
                         receiveProfileAvatarPolicy(event)
                     }
+                    is RealtimeInboundEvent.ProfileNameUpdated -> {
+                        receiveProfileNameUpdate(event)
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarPolicyResult -> {
+                        recordProfileAvatarDiagnostic(
+                            "respuesta_politica",
+                            event.status,
+                            "El servidor respondió al cambio de permisos."
+                        )
+                    }
                     is RealtimeInboundEvent.ProfileAvatarUpdated -> {
                         receiveProfileAvatarState(
                             event.ownerIdentityId,
@@ -4504,6 +4826,19 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                         )
                     }
                     is RealtimeInboundEvent.ProfileAvatarSyncRequest -> {
+                        val contact = chatStore
+                            ?.profileAvatarContacts(localIdentityRef.orEmpty())
+                            ?.firstOrNull { it.identityRef == event.requesterIdentityRef }
+                        val recipientDetails =
+                            "contact=${contact?.displayName ?: "desconocido"} " +
+                                "identity=...${event.requesterIdentityRef.takeLast(8)} " +
+                                "device=...${event.requesterDeviceId.takeLast(8)}"
+                        pendingProfileAvatarRequests[event.requestId] = recipientDetails
+                        recordProfileAvatarDiagnostic(
+                            "solicitud_dispositivo",
+                            "recibida",
+                            "$recipientDetails request_id=${event.requestId}"
+                        )
                         respondToProfileAvatarSync(event)
                     }
                     is RealtimeInboundEvent.ProfileAvatarSyncStatus -> {
@@ -4511,6 +4846,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             TAG,
                             "PROFILE_AVATAR_SYNC_STATUS request_id=${event.requestId} " +
                                 "status=${event.status}"
+                        )
+                    }
+                    is RealtimeInboundEvent.ProfileAvatarResult -> {
+                        val recipient = pendingProfileAvatarRequests.remove(event.requestId)
+                        recordProfileAvatarDiagnostic(
+                            "resultado_realtime",
+                            event.status,
+                            "${recipient ?: "request_id=${event.requestId}"} " +
+                                "request_id=${event.requestId}"
                         )
                     }
                     is RealtimeInboundEvent.ProfileAvatarState -> {
@@ -4522,6 +4866,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                             event.policy,
                             event.policySignature,
                             imageBytes = event.imageBytes
+                        )
+                    }
+                    is RealtimeInboundEvent.ProfileNameUpdateResult -> {
+                        Log.i(
+                            TAG,
+                            "PROFILE_NAME_UPDATE_RESULT status=${event.status} " +
+                                "queued_recipients=${event.queuedRecipients}"
                         )
                     }
                     else -> Unit
@@ -4761,6 +5112,32 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             persistenceMode = conversation.persistenceMode,
             localAccountId = accountId
         )
+        val ownerIdentityRef = localIdentityRef
+        if (!conversation.group && !ownerIdentityRef.isNullOrBlank()) {
+            val savedTitle = conversation.title.trim()
+            val displayName = if (
+                savedTitle.isBlank() ||
+                savedTitle.equals("null null", ignoreCase = true)
+            ) {
+                "Contacto #$remoteUserId"
+            } else {
+                savedTitle
+            }
+            store.saveContact(
+                identityRef = route.identityRef,
+                serverOrigin = serverUrl,
+                remoteUserId = remoteUserId,
+                email = "",
+                displayName = displayName
+            )
+            store.saveProfileAvatarContact(
+                ownerIdentityRef = ownerIdentityRef,
+                contactIdentityRef = route.identityRef,
+                serverOrigin = serverUrl,
+                remoteUserId = remoteUserId,
+                displayName = displayName
+            )
+        }
         return route
     }
 
@@ -4804,16 +5181,25 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     }
 
     private suspend fun ensureLocalRealtimeIdentity() {
-        if (!localIdentityId.isNullOrBlank() &&
-            !localDeviceId.isNullOrBlank() &&
-            !localIdentityRef.isNullOrBlank()
-        ) return
+        if (localIdentityId.isNullOrBlank() ||
+            localDeviceId.isNullOrBlank() ||
+            localIdentityRef.isNullOrBlank()
+        ) {
+            val serverUrl = realtimeServerUrl ?: return
+            val token = realtimeSessionToken ?: return
+            val identity = JChatApi.currentIdentity(serverUrl, token)
+            localIdentityId = identity.identityId
+            localDeviceId = identity.sessionDeviceId
+            localIdentityRef = identity.identityRef
+        }
         val serverUrl = realtimeServerUrl ?: return
-        val token = realtimeSessionToken ?: return
-        val identity = JChatApi.currentIdentity(serverUrl, token)
-        localIdentityId = identity.identityId
-        localDeviceId = identity.sessionDeviceId
-        localIdentityRef = identity.identityRef
+        val remoteUserId = realtimeRemoteUserId ?: return
+        val identityRef = localIdentityRef ?: return
+        chatStore?.let { store ->
+            withContext(Dispatchers.IO) {
+                store.setAccountIdentityRef(serverUrl, remoteUserId, identityRef)
+            }
+        }
     }
 
     private suspend fun publishCurrentProfileMetadata() {
@@ -4861,16 +5247,8 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             ProfileAvatarProtocol.parsePolicy(JSONObject(it.payloadJson))
         }
         val sharingEnabled = store.profileAvatarSharingEnabled(accountId, identityRef)
-        val recipients = if (!sharingEnabled) {
-            emptyList()
-        } else {
-            val desired = previousPolicy?.recipientIdentityRefs.orEmpty().toMutableSet()
-            store.profileAvatarContacts(identityRef).forEach { contact ->
-                if (contact.allowed) desired.add(contact.identityRef)
-                else desired.remove(contact.identityRef)
-            }
-            desired.sorted()
-        }
+        val selectedRecipients = store.profileAvatarAllowedRecipients(identityRef)
+        val recipients = if (sharingEnabled) selectedRecipients else emptyList()
         val changed = previousPolicy == null ||
             previousPolicy.recipientIdentityRefs != recipients ||
             previousPolicy.privacyMode != ProfileAvatarProtocol.TLS_ONLY
@@ -4906,7 +5284,15 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 signature = encodedSignature
             )
         )
-        if (realtimeClient?.publishProfileAvatarPolicy(policy, signature) == false) {
+        val policySent = realtimeClient?.publishProfileAvatarPolicy(policy, signature) == true
+        recordProfileAvatarDiagnostic(
+            "actualizacion_permisos",
+            if (policySent) "enviada" else "pendiente",
+            "sharing_enabled=$sharingEnabled selected=${selectedRecipients.size} " +
+                "recipients=${policy.recipientIdentityRefs.size} " +
+                "policy_version=${policy.policyVersion}"
+        )
+        if (!policySent) {
             Log.d(TAG, "La política de perfil quedó guardada para el próximo WebSocket.")
         }
     }
@@ -4962,7 +5348,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     signature = encodedSignature
                 )
             )
-            if (realtimeClient?.publishProfileAvatar(manifest, signature) == false) {
+            val manifestSent = realtimeClient?.publishProfileAvatar(manifest, signature) == true
+            recordProfileAvatarDiagnostic(
+                "actualizacion_foto",
+                if (manifestSent) "enviada" else "pendiente",
+                "update_id=${manifest.updateId} version=${manifest.avatarVersion}"
+            )
+            if (!manifestSent) {
                 Log.d(TAG, "El manifiesto de perfil quedó guardado para el próximo WebSocket.")
             }
         } finally {
@@ -4991,7 +5383,13 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                 signature = encodedSignature
             )
         )
-        if (realtimeClient?.publishProfileAvatar(manifest, signature) == false) {
+        val manifestSent = realtimeClient?.publishProfileAvatar(manifest, signature) == true
+        recordProfileAvatarDiagnostic(
+            "actualizacion_foto",
+            if (manifestSent) "enviada" else "pendiente",
+            "update_id=${manifest.updateId} version=${manifest.avatarVersion}"
+        )
+        if (!manifestSent) {
             Log.d(TAG, "El manifiesto de perfil quedó guardado para el próximo WebSocket.")
         }
     }
@@ -5121,6 +5519,38 @@ class AppViewModel : ViewModel(), CallSignalingClient {
     private fun decodeProfileSignature(signature: String): ByteArray =
         Base64.getUrlDecoder().decode(signature)
 
+    private suspend fun receiveProfileNameUpdate(
+        event: RealtimeInboundEvent.ProfileNameUpdated
+    ) {
+        if (
+            !event.ownerIdentityRef.startsWith("jchat:identity:v1:ed25519-sha256:") ||
+            !event.username.matches(Regex("^[a-zA-Z0-9_]{3,50}$")) ||
+            event.updatedAt <= 0
+        ) {
+            return
+        }
+        val accountId = activeAccountId ?: return
+        val serverOrigin = realtimeServerUrl ?: return
+        val store = chatStore ?: return
+
+        if (event.ownerIdentityRef != localIdentityRef) {
+            val updated = withContext(Dispatchers.IO) {
+                store.updateContactUsername(
+                    localAccountId = accountId,
+                    serverOrigin = serverOrigin,
+                    remoteUserId = event.ownerUserId,
+                    contactIdentityRef = event.ownerIdentityRef,
+                    username = event.username,
+                    updatedAt = event.updatedAt
+                )
+            }
+            if (updated && activeAccountId == accountId) {
+                _conversations.value = visibleConversations(store, accountId)
+            }
+        }
+        _profileNameUpdates.tryEmit(event)
+    }
+
     private suspend fun receiveProfileAvatarPolicy(
         event: RealtimeInboundEvent.ProfileAvatarPolicyUpdate
     ) {
@@ -5168,16 +5598,26 @@ class AppViewModel : ViewModel(), CallSignalingClient {
             )
         )
         if (policy.ownerIdentityRef == localIdentityRef) {
-            val store = requireNotNull(chatStore)
-            store.applyProfileAvatarPolicyRecipients(
-                policy.ownerIdentityRef,
-                policy.recipientIdentityRefs
-            )
-            activeAccountId?.let { accountId ->
-                store.setProfileAvatarSharingEnabled(
-                    accountId,
+            if (localDeviceId != null && policy.signingDeviceId != localDeviceId) {
+                requireNotNull(chatStore).applyProfileAvatarPolicyRecipients(
                     policy.ownerIdentityRef,
-                    policy.recipientIdentityRefs.isNotEmpty()
+                    policy.recipientIdentityRefs
+                )
+                recordProfileAvatarDiagnostic(
+                    "politica_desde_otro_dispositivo",
+                    "aplicada",
+                    "policy_version=${policy.policyVersion} " +
+                        "recipients=${policy.recipientIdentityRefs.size}"
+                )
+            } else {
+                recordProfileAvatarDiagnostic(
+                    "eco_de_politica_local",
+                    "ignorado",
+                    if (localDeviceId == null) {
+                        "No se pudo confirmar el dispositivo firmante; se conserva la selección local."
+                    } else {
+                        "Se conserva la selección local del propietario."
+                    }
                 )
             }
         } else {
@@ -5431,11 +5871,17 @@ class AppViewModel : ViewModel(), CallSignalingClient {
                     signature = encodeProfileSignature(signature)
                 )
             )
-            realtimeClient?.respondProfileAvatarSync(
+            val responseSent = realtimeClient?.respondProfileAvatarSync(
                 event.requestId,
                 manifest,
                 signature,
                 imageBytes
+            ) == true
+            recordProfileAvatarDiagnostic(
+                "respuesta_local",
+                if (responseSent) "enviada" else "pendiente",
+                "request_id=${event.requestId} " +
+                    "device=...${event.requesterDeviceId.takeLast(8)}"
             )
         } finally {
             deviceKey.close()

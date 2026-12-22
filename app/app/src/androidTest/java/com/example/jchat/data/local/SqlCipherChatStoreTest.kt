@@ -431,12 +431,16 @@ class SqlCipherChatStoreTest {
         val serverOrigin = "https://$suffix.invalid"
 
         store.open()
-        val firstId = store.startDirectConversation(serverOrigin, "42", "Contacto")
-        val secondId = store.startDirectConversation(serverOrigin, "42", "Contacto actualizado")
+        val firstId = store.startDirectConversation(serverOrigin, "42", "Nombre Apellido")
+        val secondId = store.startDirectConversation(
+            serverOrigin,
+            "42",
+            "Nombre Apellido actualizado"
+        )
         val conversation = store.conversations().single { it.id == firstId }
 
         assertEquals(firstId, secondId)
-        assertEquals("Contacto actualizado", conversation.title)
+        assertEquals("Contacto", conversation.title)
         assertEquals("42", conversation.remoteUserId)
         store.close()
     }
@@ -468,6 +472,94 @@ class SqlCipherChatStoreTest {
         assertEquals(listOf(legacyId), store.conversations("account-a").map { it.id })
         assertEquals(listOf(accountBId), store.conversations("account-b").map { it.id })
         store.close()
+    }
+
+    @Test
+    fun keepsPublicUsernameAndLocalContactNameScopedToTheAccount() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = SqlCipherChatStore(context)
+        val serverOrigin = "https://${UUID.randomUUID()}.invalid"
+        store.open()
+        try {
+            val accountAConversation = store.startDirectConversation(
+                serverOrigin = serverOrigin,
+                remoteUserId = "42",
+                title = "Contacto #42",
+                localAccountId = "account-a"
+            )
+            store.saveContact(
+                identityRef = "peer-identity-ref",
+                serverOrigin = serverOrigin,
+                remoteUserId = "42",
+                email = "persona@example.com",
+                displayName = "Nombre Apellido"
+            )
+            store.startDirectConversation(
+                serverOrigin = serverOrigin,
+                remoteUserId = "42",
+                title = "Contacto #42",
+                localAccountId = "account-b"
+            )
+            listOf("account-a", "account-b").forEach { accountId ->
+                store.saveContactProfile(
+                    localAccountId = accountId,
+                    serverOrigin = serverOrigin,
+                    remoteUserId = "42",
+                    username = "nombre_usuario",
+                    email = "persona@example.com"
+                )
+            }
+
+            store.saveLocalContactName(
+                localAccountId = "account-a",
+                serverOrigin = serverOrigin,
+                remoteUserId = "42",
+                localName = "Margarita"
+            )
+
+            val accountA = store.conversations("account-a").single()
+            val accountB = store.conversations("account-b").single()
+            assertEquals(accountAConversation, accountA.id)
+            assertEquals("Margarita", accountA.title)
+            assertEquals("~ nombre_usuario", accountB.title)
+            assertEquals("nombre_usuario", accountA.peerUsername)
+            assertEquals("persona@example.com", accountA.peerEmail)
+            assertEquals("Margarita", accountA.localContactName)
+            assertNull(accountB.localContactName)
+
+            assertTrue(
+                store.updateContactUsername(
+                    localAccountId = "account-a",
+                    serverOrigin = serverOrigin,
+                    remoteUserId = "42",
+                    contactIdentityRef = "peer-identity-ref",
+                    username = "nombre_actualizado",
+                    updatedAt = 1234L
+                )
+            )
+            val updated = store.conversations("account-a").single()
+            assertEquals("Margarita", updated.title)
+            assertEquals("nombre_actualizado", updated.peerUsername)
+            assertTrue(
+                !store.updateContactUsername(
+                    localAccountId = "account-a",
+                    serverOrigin = serverOrigin,
+                    remoteUserId = "42",
+                    contactIdentityRef = "peer-identity-ref",
+                    username = "nombre_antiguo",
+                    updatedAt = 1233L
+                )
+            )
+            store.saveLocalContactName(
+                "account-a",
+                serverOrigin,
+                "42",
+                null
+            )
+            assertEquals("~ nombre_actualizado", store.conversations("account-a").single().title)
+        } finally {
+            store.close()
+        }
     }
 
     @Test

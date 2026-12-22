@@ -265,8 +265,10 @@ fun ContactsScreen(
                                     serverOrigin = serverUrl,
                                     localAccountId = localAccountId,
                                     remoteUserId = contact.id.toString(),
-                                    title = contact.displayName,
-                                    email = contact.email
+                                    title = contact.username.trim().takeIf(String::isNotBlank)
+                                        ?.let { "~ $it" } ?: "Contacto #${contact.id}",
+                                    email = contact.email,
+                                    username = contact.username
                                 )
                                 onOpenConversation(conversationId)
                             } catch (exception: CancellationException) {
@@ -378,6 +380,8 @@ private fun ContactSearchItem(
     enabled: Boolean,
     onStartConversation: () -> Unit
 ) {
+    val publicDisplayName = contact.username.trim().takeIf(String::isNotBlank)
+        ?.let { "~ $it" } ?: contact.email
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -385,14 +389,13 @@ private fun ContactSearchItem(
         CachedProfileAvatar(
             serverOrigin = serverOrigin,
             remoteUserId = contact.id.toString(),
-            displayName = contact.displayName,
+            displayName = publicDisplayName,
             photoStore = profilePhotoStore,
             refreshKey = profilePhotoRefreshKey,
             size = 52
         )
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
-            Text(contact.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text("@${contact.username}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(publicDisplayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(contact.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         OutlinedButton(onClick = onStartConversation, enabled = enabled) {

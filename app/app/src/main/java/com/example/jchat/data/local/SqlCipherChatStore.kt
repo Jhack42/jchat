@@ -149,6 +149,18 @@ data class ProfileAvatarContact(
     val allowed: Boolean
 )
 
+data class ProfileAvatarContactDiscoveryDiagnostic(
+    val conversationId: String,
+    val conversationTitle: String,
+    val serverOrigin: String,
+    val remoteUserId: String?,
+    val peerIdentityId: String?,
+    val contactDisplayName: String?,
+    val contactIdentityRef: String?,
+    val profileContactExists: Boolean,
+    val allowed: Boolean?
+)
+
 data class StoredProfileAvatarMetadata(
     val identityRef: String,
     val stateType: String,
@@ -234,7 +246,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             "accounts",
             values,
             "server_origin = ? AND remote_user_id = ?",
-            arrayOf(serverOrigin, remoteUserId)
+            arrayOf(serverOrigin.trimEnd('/'), remoteUserId)
         )
     }
 
@@ -1046,6 +1058,138 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun saveContactProfile(
+        localAccountId: String,
+        serverOrigin: String,
+        remoteUserId: String,
+        username: String,
+        email: String
+    ) {
+        require(localAccountId.isNotBlank()) { "La cuenta local del contacto es requerida." }
+        require(remoteUserId.isNotBlank()) { "El usuario remoto del contacto es requerido." }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        val values = ContentValues().apply {
+            put("local_account_id", localAccountId)
+            put("server_origin", normalizedOrigin)
+            put("remote_user_id", remoteUserId)
+            put("username", username.trim())
+            put("email", email.trim())
+        }
+        upsert(
+            "contact_profiles",
+            values,
+            "local_account_id = ? AND server_origin = ? AND remote_user_id = ?",
+            arrayOf(localAccountId, normalizedOrigin, remoteUserId)
+        )
+    }
+
+    fun saveLocalContactName(
+        localAccountId: String,
+        serverOrigin: String,
+        remoteUserId: String,
+        localName: String?
+    ) {
+        require(localAccountId.isNotBlank()) { "La cuenta local del contacto es requerida." }
+        require(remoteUserId.isNotBlank()) { "El usuario remoto del contacto es requerido." }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        val values = ContentValues().apply {
+            put("local_account_id", localAccountId)
+            put("server_origin", normalizedOrigin)
+            put("remote_user_id", remoteUserId)
+            put("local_name", localName?.trim()?.takeIf(String::isNotBlank))
+        }
+        upsert(
+            "contact_profiles",
+            values,
+            "local_account_id = ? AND server_origin = ? AND remote_user_id = ?",
+            arrayOf(localAccountId, normalizedOrigin, remoteUserId)
+        )
+    }
+
+    fun updateContactUsername(
+        localAccountId: String,
+        serverOrigin: String,
+        remoteUserId: String,
+        contactIdentityRef: String,
+        username: String,
+        updatedAt: Long
+    ): Boolean {
+        require(localAccountId.isNotBlank()) { "La cuenta local del contacto es requerida." }
+        require(remoteUserId.isNotBlank()) { "El usuario remoto del contacto es requerido." }
+        require(updatedAt > 0) { "La versión del nombre público no es válida." }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        val database = requireDatabase()
+        database.beginTransaction()
+        try {
+            val isDirectContact = database.rawQuery(
+                """
+                SELECT 1
+                FROM conversations conversation
+                JOIN contacts contact
+                  ON contact.server_origin = conversation.route_server_origin
+                 AND contact.remote_user_id = conversation.peer_remote_user_id
+                WHERE conversation.local_account_id = ?
+                  AND conversation.kind = 'DIRECT'
+                  AND contact.server_origin = ?
+                  AND contact.remote_user_id = ?
+                  AND contact.identity_ref = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(localAccountId, normalizedOrigin, remoteUserId, contactIdentityRef)
+            ).use { it.moveToFirst() }
+            if (!isDirectContact) return false
+
+            val currentUpdatedAt = database.rawQuery(
+                """
+                SELECT username_updated_at FROM contact_profiles
+                WHERE local_account_id = ? AND server_origin = ? AND remote_user_id = ?
+                LIMIT 1
+                """.trimIndent(),
+                arrayOf(localAccountId, normalizedOrigin, remoteUserId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+            }
+            if (updatedAt < currentUpdatedAt) return false
+
+            val profileValues = ContentValues().apply {
+                put("local_account_id", localAccountId)
+                put("server_origin", normalizedOrigin)
+                put("remote_user_id", remoteUserId)
+                put("username", username)
+                put("username_updated_at", updatedAt)
+            }
+            if (
+                database.update(
+                    "contact_profiles",
+                    profileValues,
+                    "local_account_id = ? AND server_origin = ? AND remote_user_id = ?",
+                    arrayOf(localAccountId, normalizedOrigin, remoteUserId)
+                ) == 0
+            ) {
+                database.insertOrThrow("contact_profiles", null, profileValues)
+            }
+
+            val displayName = "~ $username"
+            val contactValues = ContentValues().apply { put("display_name", displayName) }
+            database.update(
+                "contacts",
+                contactValues,
+                "server_origin = ? AND remote_user_id = ? AND identity_ref = ?",
+                arrayOf(normalizedOrigin, remoteUserId, contactIdentityRef)
+            )
+            database.update(
+                "profile_avatar_contacts",
+                contactValues,
+                "server_origin = ? AND remote_user_id = ? AND contact_identity_ref = ?",
+                arrayOf(normalizedOrigin, remoteUserId, contactIdentityRef)
+            )
+            database.setTransactionSuccessful()
+            return true
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun authorizeCallPeer(
         serverOrigin: String,
         localAccountId: String,
@@ -1334,6 +1478,60 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         )
     }
 
+    fun syncProfileAvatarContactsFromChats(
+        ownerIdentityRef: String,
+        localAccountId: String
+    ) {
+        val knownContacts = requireDatabase().rawQuery(
+            """
+            SELECT DISTINCT contact.identity_ref, contact.server_origin,
+                   contact.remote_user_id,
+                   COALESCE(
+                       NULLIF(profile.local_name, ''),
+                       CASE WHEN profile.username <> ''
+                           THEN '~ ' || profile.username END,
+                       NULLIF(contact.email, ''),
+                       'Contacto'
+                   )
+            FROM conversations conversation
+            INNER JOIN contacts contact
+                ON RTRIM(contact.server_origin, '/') = RTRIM(conversation.route_server_origin, '/')
+                AND contact.remote_user_id = conversation.peer_remote_user_id
+            LEFT JOIN contact_profiles profile
+                ON profile.local_account_id = conversation.local_account_id
+                AND profile.server_origin = conversation.route_server_origin
+                AND profile.remote_user_id = conversation.peer_remote_user_id
+            WHERE conversation.local_account_id = ?
+                AND conversation.kind = 'DIRECT'
+            ORDER BY contact.display_name COLLATE NOCASE
+            """.trimIndent(),
+            arrayOf(localAccountId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        ProfileAvatarContact(
+                            identityRef = cursor.getString(0),
+                            serverOrigin = cursor.getString(1),
+                            remoteUserId = cursor.getString(2),
+                            displayName = cursor.getString(3),
+                            allowed = false
+                        )
+                    )
+                }
+            }
+        }
+        knownContacts.forEach { contact ->
+            saveProfileAvatarContact(
+                ownerIdentityRef = ownerIdentityRef,
+                contactIdentityRef = contact.identityRef,
+                serverOrigin = contact.serverOrigin,
+                remoteUserId = contact.remoteUserId,
+                displayName = contact.displayName
+            )
+        }
+    }
+
     fun profileAvatarContacts(ownerIdentityRef: String): List<ProfileAvatarContact> =
         requireDatabase().rawQuery(
             """
@@ -1353,6 +1551,52 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             remoteUserId = cursor.getString(2),
                             displayName = cursor.getString(3),
                             allowed = cursor.getInt(4) != 0
+                        )
+                    )
+                }
+            }
+        }
+
+    fun profileAvatarContactDiscoveryDiagnostics(
+        ownerIdentityRef: String,
+        localAccountId: String
+    ): List<ProfileAvatarContactDiscoveryDiagnostic> =
+        requireDatabase().rawQuery(
+            """
+            SELECT conversation.conversation_id, conversation.title,
+                   conversation.route_server_origin, conversation.peer_remote_user_id,
+                   conversation.peer_identity_id, contact.display_name, contact.identity_ref,
+                   profile.contact_identity_ref, profile.allowed
+            FROM conversations conversation
+            LEFT JOIN contacts contact
+                ON RTRIM(contact.server_origin, '/') =
+                   RTRIM(conversation.route_server_origin, '/')
+                AND contact.remote_user_id = conversation.peer_remote_user_id
+            LEFT JOIN profile_avatar_contacts profile
+                ON profile.owner_identity_ref = ?
+                AND profile.contact_identity_ref = contact.identity_ref
+                AND RTRIM(profile.server_origin, '/') =
+                    RTRIM(conversation.route_server_origin, '/')
+            WHERE conversation.local_account_id = ?
+                AND conversation.kind = 'DIRECT'
+            ORDER BY conversation.title COLLATE NOCASE, conversation.conversation_id
+            """.trimIndent(),
+            arrayOf(ownerIdentityRef, localAccountId)
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val profileContactExists = !cursor.isNull(7)
+                    add(
+                        ProfileAvatarContactDiscoveryDiagnostic(
+                            conversationId = cursor.getString(0),
+                            conversationTitle = cursor.getString(1),
+                            serverOrigin = cursor.getString(2),
+                            remoteUserId = if (cursor.isNull(3)) null else cursor.getString(3),
+                            peerIdentityId = if (cursor.isNull(4)) null else cursor.getString(4),
+                            contactDisplayName = if (cursor.isNull(5)) null else cursor.getString(5),
+                            contactIdentityRef = if (cursor.isNull(6)) null else cursor.getString(6),
+                            profileContactExists = profileContactExists,
+                            allowed = if (profileContactExists) cursor.getInt(8) != 0 else null
                         )
                     )
                 }
@@ -1483,6 +1727,36 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0)?.takeIf(String::isNotBlank) else null
         }
+
+    fun setAccountIdentityRef(
+        serverOrigin: String,
+        remoteUserId: String,
+        identityRef: String
+    ) {
+        IdentityRef.validate(identityRef)
+        require(remoteUserId.isNotBlank()) { "La cuenta local del servidor es requerida." }
+        val normalizedOrigin = serverOrigin.trimEnd('/')
+        ensureServer(normalizedOrigin)
+        val database = requireDatabase()
+        database.insertWithOnConflict(
+            "accounts",
+            null,
+            ContentValues().apply {
+                put("server_origin", normalizedOrigin)
+                put("remote_user_id", remoteUserId)
+                put("verified_email", "")
+                put("identity_ref", identityRef)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE
+        )
+        val updated = database.update(
+            "accounts",
+            ContentValues().apply { put("identity_ref", identityRef) },
+            "server_origin = ? AND remote_user_id = ?",
+            arrayOf(normalizedOrigin, remoteUserId)
+        )
+        check(updated == 1) { "No se pudo asociar la identidad con la cuenta local." }
+    }
 
     fun saveConversation(
         conversationId: String,
@@ -2633,11 +2907,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
     fun senderDisplayName(conversationId: String, identityRef: String): String? =
         requireDatabase().rawQuery(
             """
-            SELECT c.display_name
+            SELECT COALESCE(
+                NULLIF(profile.local_name, ''),
+                CASE WHEN profile.username <> '' THEN '~ ' || profile.username END,
+                NULLIF(c.email, ''),
+                'Contacto'
+            )
             FROM conversation_members m
             JOIN contacts c
               ON c.identity_ref = m.identity_ref
              AND c.server_origin = m.server_origin
+            JOIN conversations conversation
+              ON conversation.conversation_id = m.conversation_id
+            LEFT JOIN contact_profiles profile
+              ON profile.local_account_id = conversation.local_account_id
+             AND profile.server_origin = c.server_origin
+             AND profile.remote_user_id = c.remote_user_id
             WHERE m.conversation_id = ? AND m.identity_ref = ?
             LIMIT 1
             """.trimIndent(),
@@ -2674,7 +2959,22 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     WHERE unread.conversation_id = c.conversation_id
                       AND unread.sender_is_local = 0
                       AND unread.deleted_for_everyone = 0
-                      AND unread.read_at IS NULL) AS unread_count
+                      AND unread.read_at IS NULL) AS unread_count,
+                   (SELECT profile.username FROM contact_profiles profile
+                    WHERE profile.local_account_id = c.local_account_id
+                      AND profile.server_origin = c.route_server_origin
+                      AND profile.remote_user_id = c.peer_remote_user_id
+                    LIMIT 1) AS peer_username,
+                   (SELECT profile.email FROM contact_profiles profile
+                    WHERE profile.local_account_id = c.local_account_id
+                      AND profile.server_origin = c.route_server_origin
+                      AND profile.remote_user_id = c.peer_remote_user_id
+                    LIMIT 1) AS peer_email,
+                   (SELECT profile.local_name FROM contact_profiles profile
+                    WHERE profile.local_account_id = c.local_account_id
+                      AND profile.server_origin = c.route_server_origin
+                      AND profile.remote_user_id = c.peer_remote_user_id
+                    LIMIT 1) AS local_contact_name
             FROM conversations c
             ${if (localAccountId == null) "" else "WHERE c.local_account_id = ?"}
             ORDER BY c.last_activity_at DESC
@@ -2686,11 +2986,23 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         return cursor.use { rows ->
             buildList {
                 while (rows.moveToNext()) {
+                    val group = rows.getString(2) == "GROUP"
+                    val username = if (rows.isNull(16)) null else rows.getString(16)
+                        .takeIf(String::isNotBlank)
+                    val email = if (rows.isNull(17)) null else rows.getString(17)
+                        .takeIf(String::isNotBlank)
+                    val localName = if (rows.isNull(18)) null else rows.getString(18)
+                        .takeIf(String::isNotBlank)
                     add(
                         LocalConversation(
                             id = rows.getString(0),
-                            title = rows.getString(1),
-                            group = rows.getString(2) == "GROUP",
+                            title = when {
+                                group -> rows.getString(1)
+                                localName != null -> localName
+                                username != null -> "~ $username"
+                                else -> email ?: "Contacto"
+                            },
+                            group = group,
                             lastMessage = if (rows.isNull(4)) null else rows.getString(4),
                             lastActivityAt = rows.getLong(3),
                             remoteUserId = if (rows.isNull(5)) null else rows.getString(5),
@@ -2703,7 +3015,10 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                             vibrationEnabled = rows.getInt(12) == 1,
                             videoCompressionMode = VideoCompressionMode.fromDatabase(rows.getString(13)),
                             audioTransferMode = AudioTransferMode.fromDatabase(rows.getString(14)),
-                            unreadCount = rows.getInt(15)
+                            unreadCount = rows.getInt(15),
+                            peerUsername = username,
+                            peerEmail = email,
+                            localContactName = localName
                         )
                     )
                 }
@@ -3643,6 +3958,8 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
             10 -> {
                 database.beginTransaction()
                 try {
+                    createContactProfiles(database)
+                    addContactProfileUsernameUpdatedAt(database)
                     database.version = DATABASE_VERSION
                     database.setTransactionSuccessful()
                 } finally {
@@ -3760,6 +4077,26 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
                     database.endTransaction()
                 }
             }
+            23 -> {
+                database.beginTransaction()
+                try {
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            24 -> {
+                database.beginTransaction()
+                try {
+                    createContactProfiles(database)
+                    addContactProfileUsernameUpdatedAt(database)
+                    database.version = DATABASE_VERSION
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
             DATABASE_VERSION -> Unit
             else -> throw IllegalStateException("La base local requiere una migración compatible.")
         }
@@ -3774,6 +4111,38 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
         createHistoryMessageChangeLog(database)
         createHistoryTransferTables(database)
         createCallLogs(database)
+        createContactProfiles(database)
+        addContactProfileUsernameUpdatedAt(database)
+    }
+
+    private fun createContactProfiles(database: SQLiteDatabase) {
+        database.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS contact_profiles (
+                local_account_id TEXT NOT NULL,
+                server_origin TEXT NOT NULL REFERENCES servers(server_origin) ON DELETE CASCADE,
+                remote_user_id TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                local_name TEXT,
+                username_updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(local_account_id, server_origin, remote_user_id)
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun addContactProfileUsernameUpdatedAt(database: SQLiteDatabase) {
+        val columns = database.rawQuery("PRAGMA table_info(contact_profiles)", null).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(cursor.getString(1))
+            }
+        }
+        if ("username_updated_at" !in columns) {
+            database.execSQL(
+                "ALTER TABLE contact_profiles ADD COLUMN username_updated_at INTEGER NOT NULL DEFAULT 0"
+            )
+        }
     }
 
     private fun createCallLogs(database: SQLiteDatabase) {
@@ -4471,7 +4840,7 @@ class SqlCipherChatStore(context: Context) : AutoCloseable {
 
     private companion object {
         const val DATABASE_NAME = "jchat-local.db"
-        const val DATABASE_VERSION = 23
+        const val DATABASE_VERSION = 25
         const val HISTORY_CHANGE_RETENTION_MILLIS = 7L * 24 * 60 * 60 * 1000
         const val DELETED_MESSAGE_PLACEHOLDER = "Este mensaje fue eliminado"
         const val DEFAULT_STICKER_PACK_NAME = "Mis stickers"

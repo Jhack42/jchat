@@ -1880,6 +1880,65 @@ fn handle_client_event(
                 }
             }
         }
+        ClientEvent::ProfileNamePublish {
+            username,
+            recipient_identity_refs,
+        } => {
+            let Some(owner_identity_ref) = principal.identity_ref.as_deref() else {
+                send_error(
+                    outbound,
+                    "forbidden",
+                    "La identidad autenticada no tiene referencia global",
+                );
+                return Ok(());
+            };
+            let Some(owner_user_id) = principal.user_id.as_ref() else {
+                send_error(outbound, "forbidden", "La cuenta autenticada no es válida");
+                return Ok(());
+            };
+            if !principal.can_profile
+                || !valid_profile_identity_ref(owner_identity_ref)
+                || !valid_public_username(&username)
+                || recipient_identity_refs.len() > 1_000
+                || recipient_identity_refs
+                    .iter()
+                    .any(|identity_ref| !valid_profile_identity_ref(identity_ref))
+            {
+                send_error(
+                    outbound,
+                    "invalid_profile_name",
+                    "La actualización del nombre de perfil no es válida",
+                );
+                return Ok(());
+            }
+
+            let event = ServerEvent::ProfileNameUpdated {
+                owner_identity_id: principal.identity_id,
+                owner_user_id: owner_user_id.clone(),
+                owner_identity_ref: owner_identity_ref.to_owned(),
+                username,
+                updated_at: now_millis(),
+            }
+            .json();
+            state
+                .connections
+                .deliver_identity(principal.identity_id, &event);
+            let mut recipients = recipient_identity_refs;
+            recipients.sort();
+            recipients.dedup();
+            recipients.retain(|identity_ref| identity_ref != owner_identity_ref);
+            let queued_recipients = recipients
+                .iter()
+                .map(|identity_ref| state.connections.deliver_identity_ref(identity_ref, &event))
+                .sum();
+            let _ = outbound.try_send(
+                ServerEvent::ProfileNameUpdateResult {
+                    status: "accepted",
+                    queued_recipients,
+                }
+                .json(),
+            );
+        }
         ClientEvent::ProfileAvatarPublish {
             manifest,
             signature,
@@ -3975,6 +4034,13 @@ fn valid_profile_identity_ref(value: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
         })
+}
+
+fn valid_public_username(value: &str) -> bool {
+    (3..=50).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn valid_profile_hash(value: &str) -> bool {

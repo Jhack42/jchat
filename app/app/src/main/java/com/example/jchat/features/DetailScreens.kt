@@ -53,6 +53,7 @@ import com.example.jchat.data.push.NotificationDiagnosticEvent
 import com.example.jchat.data.push.NotificationDiagnosticStore
 import com.example.jchat.data.auth.SavedAccount
 import com.example.jchat.data.local.ProfileAvatarContact
+import com.example.jchat.data.local.ProfileAvatarContactDiscoveryDiagnostic
 import com.example.jchat.data.local.SqlCipherChatStore
 import com.example.jchat.data.media.LocalProfileImageMetadata
 import com.example.jchat.data.media.LocalProfilePhotoStore
@@ -892,9 +893,15 @@ fun MyProfileScreen(
     profilePhotoRefreshKey: Int = 0,
     onBack: () -> Unit,
     onLocalProfilePhotoChanged: (LocalProfileImageMetadata?, Boolean) -> Unit = { _, _ -> },
-    onProfileSharingChanged: () -> Unit = {}
+    onProfileSharingChanged: () -> Unit = {},
+    onCopyProfileAvatarDiagnostic: (String, String?) -> String = { _, _ -> "" },
+    onResendProfileAvatarUpdate: () -> Unit = {},
+    onPrepareProfileAvatarContacts: suspend (String, String, String) -> String? =
+        { _, _, _ -> null },
+    onSaveUsername: suspend (String) -> Boolean
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val photoStore = remember(context, chatStore) { LocalProfilePhotoStore(context, chatStore) }
     var avatar by remember(account.id) { mutableStateOf<ImageBitmap?>(null) }
@@ -904,9 +911,20 @@ fun MyProfileScreen(
     var loading by remember(account.id) { mutableStateOf(true) }
     var savingPhoto by remember { mutableStateOf(false) }
     var errorMessage by remember(account.id) { mutableStateOf<String?>(null) }
+    var username by remember(account.id) { mutableStateOf(account.username) }
+    var savingUsername by remember(account.id) { mutableStateOf(false) }
+    var usernameMessage by remember(account.id) { mutableStateOf<String?>(null) }
+    var usernameError by remember(account.id) { mutableStateOf<String?>(null) }
+    var usernameDeliveryFailed by remember(account.id) { mutableStateOf(false) }
     var ownerIdentityRef by remember(account.id) { mutableStateOf<String?>(null) }
     var sharingEnabled by remember(account.id) { mutableStateOf(false) }
     var profileContacts by remember(account.id) { mutableStateOf<List<ProfileAvatarContact>>(emptyList()) }
+    var profileUpdateRequested by remember(account.id) { mutableStateOf(false) }
+    var contactDiscoveryDiagnostics by remember(account.id) {
+        mutableStateOf<List<ProfileAvatarContactDiscoveryDiagnostic>?>(null)
+    }
+    var loadingContactDiagnostics by remember(account.id) { mutableStateOf(false) }
+    var contactDiagnosticError by remember(account.id) { mutableStateOf<String?>(null) }
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -1181,8 +1199,13 @@ fun MyProfileScreen(
             }
             localPhoto.downloadError?.let { errorMessage = it }
             val settings = withContext(Dispatchers.IO) {
-                val identityRef = chatStore.accountIdentityRef(account.serverUrl, account.userId)
+                val identityRef = onPrepareProfileAvatarContacts(
+                    account.id,
+                    account.serverUrl,
+                    account.userId
+                ) ?: chatStore.accountIdentityRef(account.serverUrl, account.userId)
                 identityRef?.let {
+                    chatStore.syncProfileAvatarContactsFromChats(it, account.id)
                     Triple(
                         it,
                         chatStore.profileAvatarSharingEnabled(account.id, it),
@@ -1300,9 +1323,9 @@ fun MyProfileScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "@${account.username}",
+                    "Este es el nombre público que verán tus contactos.",
                     Modifier.padding(top = 4.dp),
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
@@ -1311,6 +1334,110 @@ fun MyProfileScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = {
+                        username = it
+                        usernameMessage = null
+                        usernameError = null
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp),
+                    label = { Text("Nombre de usuario") },
+                    prefix = { Text("~ ") },
+                    singleLine = true,
+                    enabled = !savingUsername
+                )
+                Text(
+                    "Usa de 3 a 50 letras, números o guiones bajos.",
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            savingUsername = true
+                            usernameError = null
+                            usernameMessage = null
+                            usernameDeliveryFailed = false
+                            try {
+                                val savedUsername = username.trim()
+                                val delivered = onSaveUsername(savedUsername)
+                                username = savedUsername
+                                usernameDeliveryFailed = !delivered
+                                usernameMessage = if (delivered) {
+                                    "Nombre actualizado y actualización enviada a Realtime."
+                                } else {
+                                    "Nombre guardado, pero no se pudo enviar la actualización a Realtime."
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (exception: Exception) {
+                                usernameError = exception.message
+                                    ?: "No se pudo actualizar el nombre de usuario."
+                            } finally {
+                                savingUsername = false
+                            }
+                        }
+                    },
+                    enabled = !savingUsername &&
+                        username.trim().matches(Regex("^[a-zA-Z0-9_]{3,50}$")) &&
+                        username.trim() != account.username,
+                    modifier = Modifier.padding(top = 8.dp)
+                ) {
+                    if (savingUsername) {
+                        CircularProgressIndicator(
+                            Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (savingUsername) "Guardando nombre…" else "Guardar nombre")
+                }
+                usernameMessage?.let { message ->
+                    Text(
+                        message,
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (usernameDeliveryFailed) {
+                    TextButton(
+                        enabled = !savingUsername,
+                        onClick = {
+                            scope.launch {
+                                savingUsername = true
+                                usernameError = null
+                                try {
+                                    val delivered = onSaveUsername(username.trim())
+                                    usernameDeliveryFailed = !delivered
+                                    usernameMessage = if (delivered) {
+                                        "Actualización enviada a Realtime."
+                                    } else {
+                                        "Realtime sigue sin aceptar la actualización."
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (exception: Exception) {
+                                    usernameError = exception.message
+                                        ?: "No se pudo reenviar la actualización del nombre."
+                                } finally {
+                                    savingUsername = false
+                                }
+                            }
+                        }
+                    ) { Text("Reintentar envío") }
+                }
+                usernameError?.let { error ->
+                    Text(
+                        error,
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 Text(
                     "Las fotos se guardan en este dispositivo. El servidor Realtime solo retransmite actualizaciones a contactos autorizados.",
                     Modifier.padding(top = 12.dp),
@@ -1335,9 +1462,13 @@ fun MyProfileScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Compartir foto de perfil", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "Autoriza contactos individualmente para recibir la foto.",
+                            "Compartir foto con los contactos seleccionados",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            if (sharingEnabled) "Compartir está activado."
+                            else "Compartir está desactivado; puedes preparar la selección.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1361,39 +1492,298 @@ fun MyProfileScreen(
                         }
                     )
                 }
-                profileContacts.forEach { contact ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(contact.displayName, style = MaterialTheme.typography.bodyMedium)
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Contactos",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "${profileContacts.count { it.allowed }} de ${profileContacts.size} seleccionados",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "Seleccionar todos",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Checkbox(
+                                    checked = profileContacts.isNotEmpty() &&
+                                        profileContacts.all { it.allowed },
+                                    enabled = ownerIdentityRef != null && profileContacts.isNotEmpty(),
+                                    onCheckedChange = { selectAll ->
+                                        val ownerRef = ownerIdentityRef ?: return@Checkbox
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                profileContacts
+                                                    .filter { it.allowed != selectAll }
+                                                    .forEach { contact ->
+                                                        chatStore.setProfileAvatarContactAllowed(
+                                                            ownerRef,
+                                                            contact.identityRef,
+                                                            selectAll
+                                                        )
+                                                    }
+                                            }
+                                            profileContacts = profileContacts.map {
+                                                it.copy(allowed = selectAll)
+                                            }
+                                            onProfileSharingChanged()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        if (profileContacts.isEmpty()) {
                             Text(
-                                contact.identityRef.takeLast(12),
+                                "No se encontraron contactos con identidad JChat en tus chats directos.",
+                                Modifier.padding(vertical = 8.dp),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        }
-                        Switch(
-                            checked = contact.allowed,
-                            enabled = sharingEnabled,
-                            onCheckedChange = { allowed ->
-                                val ownerRef = ownerIdentityRef ?: return@Switch
-                                scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        chatStore.setProfileAvatarContactAllowed(
-                                            ownerRef,
-                                            contact.identityRef,
-                                            allowed
+                        } else {
+                            profileContacts.forEach { contact ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = contact.allowed,
+                                        enabled = ownerIdentityRef != null,
+                                        onCheckedChange = { allowed ->
+                                            val ownerRef = ownerIdentityRef ?: return@Checkbox
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) {
+                                                    chatStore.setProfileAvatarContactAllowed(
+                                                        ownerRef,
+                                                        contact.identityRef,
+                                                        allowed
+                                                    )
+                                                }
+                                                profileContacts = profileContacts.map {
+                                                    if (it.identityRef == contact.identityRef) {
+                                                        it.copy(allowed = allowed)
+                                                    } else {
+                                                        it
+                                                    }
+                                                }
+                                                onProfileSharingChanged()
+                                            }
+                                        }
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text(contact.displayName, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            contact.identityRef.takeLast(12),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    profileContacts = profileContacts.map {
-                                        if (it.identityRef == contact.identityRef) it.copy(allowed = allowed) else it
-                                    }
-                                    onProfileSharingChanged()
                                 }
                             }
-                        )
+                        }
+                    }
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                    enabled = !loadingContactDiagnostics,
+                    onClick = {
+                        if (contactDiscoveryDiagnostics != null) {
+                            contactDiscoveryDiagnostics = null
+                            contactDiagnosticError = null
+                        } else {
+                            loadingContactDiagnostics = true
+                            contactDiagnosticError = null
+                            scope.launch {
+                                try {
+                                    contactDiscoveryDiagnostics = withContext(Dispatchers.IO) {
+                                        chatStore.profileAvatarContactDiscoveryDiagnostics(
+                                            ownerIdentityRef.orEmpty(),
+                                            account.id
+                                        )
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (exception: Exception) {
+                                    contactDiagnosticError = exception.message
+                                        ?: "No se pudo consultar la detección de contactos."
+                                } finally {
+                                    loadingContactDiagnostics = false
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    if (loadingContactDiagnostics) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (contactDiscoveryDiagnostics == null) {
+                            "Ver diagnóstico de detección"
+                        } else {
+                            "Ocultar diagnóstico de detección"
+                        }
+                    )
+                }
+                contactDiagnosticError?.let { message ->
+                    Text(
+                        message,
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                contactDiscoveryDiagnostics?.let { diagnostics ->
+                    val matchedIdentityRefs = diagnostics.mapNotNull {
+                        it.contactIdentityRef
+                    }.toSet()
+                    val noContactMapping = diagnostics.count {
+                        it.contactIdentityRef == null
+                    }
+                    val noProfileEntry = diagnostics.count {
+                        it.contactIdentityRef != null && !it.profileContactExists
+                    }
+                    val registeredProfileRefs = diagnostics
+                        .filter { it.profileContactExists }
+                        .mapNotNull { it.contactIdentityRef }
+                        .toSet()
+                    val orphanProfileContacts = profileContacts.filter {
+                        it.identityRef !in matchedIdentityRefs
+                    }
+                    Card(
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp)
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                "Resultado interno de detección",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                "Identidad propia: ${ownerIdentityRef ?: "no disponible"}"
+                            )
+                            Text("Chats directos revisados: ${diagnostics.size}")
+                            Text(
+                                "Con identidad en contacts: " +
+                                    "${diagnostics.count { it.contactIdentityRef != null }}"
+                            )
+                            Text("Sin identidad asociada: $noContactMapping")
+                            Text("Sin registro en profile_avatar_contacts: $noProfileEntry")
+                            Text("Identidades registradas para compartir: ${registeredProfileRefs.size}")
+                            Text("Registros sin chat directo coincidente: ${orphanProfileContacts.size}")
+                            if (diagnostics.isEmpty()) {
+                                Text(
+                                    "No se encontraron conversaciones directas para esta cuenta.",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                diagnostics.forEachIndexed { index, diagnostic ->
+                                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                                    Text(
+                                        "${index + 1}. ${diagnostic.conversationTitle}",
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text("conversation_id=${diagnostic.conversationId}")
+                                    Text("server_origin=${diagnostic.serverOrigin}")
+                                    Text(
+                                        "remote_user_id=${diagnostic.remoteUserId ?: "null"}; " +
+                                            "peer_identity_id=${diagnostic.peerIdentityId ?: "null"}"
+                                    )
+                                    Text(
+                                        "contacts: ${diagnostic.contactDisplayName ?: "sin coincidencia"}; " +
+                                            "identity_ref=${diagnostic.contactIdentityRef ?: "null"}"
+                                    )
+                                    Text(
+                                        "profile_avatar_contacts: " +
+                                            if (!diagnostic.profileContactExists) {
+                                                "no existe"
+                                            } else {
+                                                "existe; seleccionado=${diagnostic.allowed}"
+                                            }
+                                    )
+                                }
+                            }
+                            if (orphanProfileContacts.isNotEmpty()) {
+                                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                                Text("Registros de perfil sin chat directo:")
+                                orphanProfileContacts.forEach { contact ->
+                                    Text(
+                                        "${contact.displayName}: identity_ref=${contact.identityRef}; " +
+                                            "server_origin=${contact.serverOrigin}"
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                onClick = {
+                                    clipboardManager.setText(
+                                        AnnotatedString(
+                                            buildProfileContactDiscoveryReport(
+                                                ownerIdentityRef,
+                                                diagnostics,
+                                                profileContacts
+                                            )
+                                        )
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Diagnóstico copiado al portapapeles",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            ) {
+                                Text("Copiar diagnóstico al portapapeles")
+                            }
+                        }
+                    }
+                }
+                Button(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
+                    enabled = sharingEnabled && profileContacts.any { it.allowed },
+                    onClick = {
+                        profileUpdateRequested = true
+                        onResendProfileAvatarUpdate()
+                    }
+                ) {
+                    Text("Reenviar actualización ahora")
+                }
+                if (profileUpdateRequested) {
+                    Text(
+                        "Intento iniciado. Copia el diagnóstico para revisar los estados que responda Realtime.",
+                        Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (sharingEnabled && profileUpdateRequested) {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                        onClick = {
+                            scope.launch {
+                                val diagnostic = withContext(Dispatchers.IO) {
+                                    onCopyProfileAvatarDiagnostic(account.id, ownerIdentityRef)
+                                }
+                                clipboardManager.setText(AnnotatedString(diagnostic))
+                                Toast.makeText(
+                                    context,
+                                    "Diagnóstico de foto copiado",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    ) {
+                        Text("Copiar detalles de actualización")
                     }
                 }
                 errorMessage?.let { error ->
@@ -1404,6 +1794,60 @@ fun MyProfileScreen(
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
+            }
+        }
+    }
+}
+
+private fun buildProfileContactDiscoveryReport(
+    ownerIdentityRef: String?,
+    diagnostics: List<ProfileAvatarContactDiscoveryDiagnostic>,
+    profileContacts: List<ProfileAvatarContact>
+): String {
+    val matchedIdentityRefs = diagnostics.mapNotNull {
+        it.contactIdentityRef
+    }.toSet()
+    val noContactMapping = diagnostics.count { it.contactIdentityRef == null }
+    val noProfileEntry = diagnostics.count {
+        it.contactIdentityRef != null && !it.profileContactExists
+    }
+    val registeredProfileRefs = diagnostics
+        .filter { it.profileContactExists }
+        .mapNotNull { it.contactIdentityRef }
+        .toSet()
+    val orphanProfileContacts = profileContacts.filter {
+        it.identityRef !in matchedIdentityRefs
+    }
+
+    return buildString {
+        appendLine("JChat - diagnóstico de detección de contactos")
+        appendLine("owner_identity_ref=${ownerIdentityRef ?: "no disponible"}")
+        appendLine("direct_chats=${diagnostics.size}")
+        appendLine("chats_without_contact_identity=$noContactMapping")
+        appendLine("chats_without_profile_contact=$noProfileEntry")
+        appendLine("registered_profile_identities=${registeredProfileRefs.size}")
+        appendLine("profile_contacts_without_direct_chat=${orphanProfileContacts.size}")
+        diagnostics.forEachIndexed { index, diagnostic ->
+            appendLine()
+            appendLine("chat_${index + 1}:")
+            appendLine("conversation_id=${diagnostic.conversationId}")
+            appendLine("title=${diagnostic.conversationTitle}")
+            appendLine("server_origin=${diagnostic.serverOrigin}")
+            appendLine("remote_user_id=${diagnostic.remoteUserId ?: "null"}")
+            appendLine("peer_identity_id=${diagnostic.peerIdentityId ?: "null"}")
+            appendLine("contact_display_name=${diagnostic.contactDisplayName ?: "null"}")
+            appendLine("contact_identity_ref=${diagnostic.contactIdentityRef ?: "null"}")
+            appendLine("profile_contact_exists=${diagnostic.profileContactExists}")
+            appendLine("profile_contact_allowed=${diagnostic.allowed ?: "unknown"}")
+        }
+        if (orphanProfileContacts.isNotEmpty()) {
+            appendLine()
+            appendLine("profile_contacts_without_direct_chat_details:")
+            orphanProfileContacts.forEach { contact ->
+                appendLine(
+                    "${contact.displayName} | identity_ref=${contact.identityRef} | " +
+                        "server_origin=${contact.serverOrigin} | allowed=${contact.allowed}"
+                )
             }
         }
     }

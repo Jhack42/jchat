@@ -8,6 +8,7 @@ import jakarta.transaction.Transactional;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.core.Context;
@@ -25,6 +26,7 @@ import org.benchmark.identity.RealtimeRevocationService;
 import org.benchmark.identity.SessionRevocationConfirmationService;
 import org.jboss.logging.Logger;
 
+import java.time.LocalDateTime;
 import java.util.Map;
 import java.util.UUID;
 
@@ -110,6 +112,63 @@ public class MobileAuthController {
     @Path("/check")
     public Response check(@Context HttpHeaders headers) {
         return support.check(headers, true);
+    }
+
+    @PUT
+    @Path("/username")
+    @Transactional
+    public Response updateUsername(
+            @Context HttpHeaders headers,
+            UsernameUpdateRequest request) {
+        String token = support.bearerToken(headers);
+        if (token == null || !auth.isMobileSession(token)) {
+            return support.error(401, "Se requiere una sesión activa de la app móvil");
+        }
+        UserAccount current = auth.currentUser(token).orElse(null);
+        if (current == null) {
+            return support.error(401, "Autenticación requerida");
+        }
+
+        String username = request == null || request.username() == null
+                ? ""
+                : request.username().trim();
+        if (!username.matches("^[a-zA-Z0-9_]{3,50}$")) {
+            return support.error(
+                    400,
+                    "El nombre de usuario debe tener entre 3 y 50 caracteres y usar solo letras, números o guiones bajos");
+        }
+
+        UserAccount user = entityManager.find(
+                UserAccount.class,
+                current.id,
+                LockModeType.PESSIMISTIC_WRITE);
+        if (user == null) {
+            return support.error(401, "La cuenta ya no está disponible");
+        }
+        if (!username.equals(user.username)) {
+            boolean alreadyTaken = !entityManager.createQuery(
+                            "SELECT u.id FROM UserAccount u "
+                                    + "WHERE LOWER(u.username) = LOWER(:username) AND u.id <> :userId",
+                            Long.class)
+                    .setParameter("username", username)
+                    .setParameter("userId", user.id)
+                    .setMaxResults(1)
+                    .getResultList()
+                    .isEmpty();
+            if (alreadyTaken) {
+                return support.error(409, "Ese nombre de usuario ya está en uso");
+            }
+            user.username = username;
+            user.updatedAt = LocalDateTime.now();
+            user.updatedBy = "MOBILE";
+            entityManager.flush();
+        }
+
+        return Response.ok(Map.of(
+                        "success", true,
+                        "user", auth.userDto(user, true)))
+                .header("Cache-Control", "no-store")
+                .build();
     }
 
     @GET
@@ -286,6 +345,9 @@ public class MobileAuthController {
     }
 
     public record QrApprovalRequest(String challengeId, String secret) {
+    }
+
+    public record UsernameUpdateRequest(String username) {
     }
 
     @POST
